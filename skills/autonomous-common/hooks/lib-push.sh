@@ -1215,7 +1215,8 @@ _push_git_operation_index() {
   local j=$((git_index + 1)) option rc
 
   _push_token_static_value "$git_index" || return 1
-  [[ "$_PUSH_STATIC_VALUE" == "git" ]] || return 1
+  # git by any path (`/usr/bin/git`), [INV-153].
+  [[ "${_PUSH_STATIC_VALUE##*/}" == "git" ]] || return 1
 
   while (( j < end )); do
     if _push_skip_redirection "$j" "$end"; then
@@ -1319,7 +1320,7 @@ _push_segment_git_start() {
       '!'|if|then|elif|else|do|while|until|'{')
         ((j++))
         ;;
-      git)
+      git|*/git)
         if _push_git_operation_index "$j" "$end"; then
           _PUSH_GIT_INDEX="$j"
           return 0
@@ -1504,6 +1505,21 @@ _PUSH_CTX_MAX_DIRS=8
 
 _push_ctx_reset() {
   local physical i
+  if (( ${_PUSH_NEST_INHERIT:-0} == 1 )); then
+    # Command text run by a shell or eval ([INV-153]) starts from the outer
+    # walk's directories, branch and configuration state (this runs in the
+    # subshell that parses the nested text, so the outer state is a copy).
+    _PUSH_CTX_SEEN=("${_PUSH_CTX_DIRS[@]}")
+    _PUSH_CTX_OR=0
+    _PUSH_CTX_STACK_DIRS=()
+    _PUSH_CTX_STACK_SEEN=()
+    _PUSH_CTX_STACK_OR=()
+    _PUSH_CTX_USED=0
+    (( ${_PUSH_NEST_DIR_UNKNOWN:-0} == 0 )) || _push_ctx_set_unknown
+    (( ${_PUSH_NEST_CONFIG_UNKNOWN:-0} == 0 )) || _PUSH_CTX_CONFIG_CHANGED=1
+    _push_ctx_scan_loops
+    return 0
+  fi
   _PUSH_CTX_DIRS=()
   _PUSH_CTX_UNKNOWN=0
   physical=$(pwd -P 2>/dev/null) || physical=""
@@ -1532,8 +1548,13 @@ _push_ctx_reset() {
   _PUSH_CTX_RAN_COMMAND=0
   _PUSH_FACT_DIR=""
   _PUSH_FACT_RC=2
-  # A loop, `case` or function body may run again after a later `cd` or
-  # branch switch, wherever its keyword sits (push segments included).
+  _push_ctx_scan_loops
+}
+
+# A loop, `case` or function body may run again after a later `cd` or branch
+# switch, wherever its keyword sits (push segments included).
+_push_ctx_scan_loops() {
+  local i
   _PUSH_CTX_HAS_LOOP=0
   for ((i = 0; i < ${#_PUSH_TOKEN_VALUES[@]}; i++)); do
     _push_token_unquoted_static_value "$i" || continue
@@ -1978,7 +1999,7 @@ _push_token_is_assignment_word() {
 
 # Update the walk state for one segment that is not a git push.
 _push_ctx_segment() {
-  local start="$1" end="$2" terminator="$3"
+  local start="$1" end="$2" terminator="$3" nested_effects="${4:-}"
   local i word dir resolved keyword=0 command_index
   local -a moved=()
 
@@ -2109,13 +2130,21 @@ _push_ctx_segment() {
       wrapper=1
       ;;
   esac
+  if [[ -n "$nested_effects" ]]; then
+    # The command text this segment runs was parsed in full ([INV-153]).
+    local nested_head nested_config
+    read -r nested_head nested_config <<<"$nested_effects"
+    (( nested_head + nested_config == 0 )) ||
+      _push_ctx_git_changes "$nested_head" "$nested_config"
+  fi
   for ((i = command_index + 1; i < end; i++)); do
     if ! _push_token_static_value "$i"; then
       (( wrapper == 0 )) || { _push_ctx_git_changes 1 1; return 0; }
       continue
     fi
+    [[ -n "$nested_effects" ]] && continue
     if [[ "${_PUSH_TOKEN_QUOTES[i]:-}" != "unquoted" &&
-      "$_PUSH_STATIC_VALUE" =~ (^|[^A-Za-z0-9_.-])git([^A-Za-z0-9_-]|$) ]]; then
+      "$_PUSH_STATIC_VALUE" =~ (^|[^A-Za-z0-9_.-])(git|gh)([^A-Za-z0-9_-]|$) ]]; then
       _push_ctx_git_changes 1 1
       return 0
     fi
@@ -2462,6 +2491,426 @@ _push_contextual_refs() {
   return 0
 }
 
+# ---------------------------------------------------------------------------
+# Command text a segment hands to a shell or `eval` ([INV-153], issue #573):
+# `bash -c '…'` (any shell, bundled `-lc`, under any wrapper), `su` /
+# `runuser` / `flock` / `script` `-c '…'`, `watch …` (run through `sh -c`),
+# `eval …`, and a here-string that is a shell's script (`bash <<< '…'`). Such
+# text is parsed like a top-level command, recursively, after the same
+# comment / heredoc / substitution handling the hook applies at the top.
+# Only the segment's own command — after keywords, assignments and wrapper
+# commands — is considered, so `printf '%s' bash -c '…'` stays data. Heredocs
+# and pipes into a shell are handled by the executable-data checks.
+
+_PUSH_NEST_MAX_DEPTH=3
+_PUSH_NEST_MAX_TEXTS=16
+
+# Does the raw command mention anything that can run nested command text?
+# A cheap gate so ordinary commands skip the per-segment scan, and so the
+# hook does not exit early on text with no literal `push` in it.
+_push_command_may_nest() {
+  [[ "$1" == *'<<<'* ]] && return 0
+  [[ "$1" =~ (^|[^A-Za-z0-9_.-])(bash|sh|zsh|dash|ksh|mksh|ash|fish|eval|su|runuser|flock|script|watch)([^A-Za-z0-9_.-]|$) ]]
+}
+
+# _push_nested_add <index>: record the word at <index> as nested command text.
+# A word the parser cannot decode statically is recorded raw: its expansions
+# stay non-static tokens in the nested parse, so an expansion in command
+# position there is unknown.
+_push_nested_add() {
+  local index="$1"
+  if _push_token_static_value "$index"; then
+    _PUSH_NESTED_TEXT+=("$_PUSH_STATIC_VALUE")
+  elif [[ "${_PUSH_TOKEN_ANSI[index]:-0}" != "0" ]]; then
+    # ANSI-C quoting (`$'…\n…'`) is not decoded here: unknown.
+    _PUSH_NESTED_UNREADABLE=1
+  else
+    _push_ctx_plain_word "${_PUSH_TOKEN_VALUES[index]:-}"
+    _PUSH_NESTED_TEXT+=("$_PUSH_PLAIN_WORD")
+    _PUSH_NESTED_EXPANDS=1
+  fi
+}
+
+# Executable name of the word at <index> (any quoting, by basename), or fail.
+_push_nested_word() {
+  local index="$1"
+  [[ "${_PUSH_TOKEN_TYPES[index]:-}" == "word" ]] || return 1
+  if _push_token_static_value "$index"; then
+    _PUSH_NESTED_WORD="${_PUSH_STATIC_VALUE##*/}"
+    return 0
+  fi
+  return 1
+}
+
+# _push_nested_shell_options <first> <end> <shell>: after a shell word, find
+# the `-c` command text: the first operand after all options (`bash -c -e
+# 'cmd'`, `bash -c -- 'cmd'`). Also fish `-C` / `--init-command`. With no `-c`
+# the first operand is a script file and stdin is not read; with neither, a
+# here-string on stdin is the script. `-n` (no execution) runs nothing.
+# Sets _PUSH_NESTED_SHELL_STDIN=1 when stdin is the script.
+_push_nested_shell_options() {
+  local j="$1" end="$2" shell="$3" tok cflag=0 noexec=0 done_opts=0
+  _PUSH_NESTED_SHELL_STDIN=0
+  while (( j < end )); do
+    if _push_skip_redirection "$j" "$end"; then
+      j="$_PUSH_AFTER_REDIRECTION"
+      continue
+    fi
+    if ! _push_token_static_value "$j"; then
+      (( cflag == 1 && noexec == 0 )) && _push_nested_add "$j"
+      (( cflag == 1 )) || _PUSH_NESTED_UNREADABLE=1
+      return 0
+    fi
+    tok="$_PUSH_STATIC_VALUE"
+    if (( done_opts == 0 )); then
+      case "$tok" in
+        --) done_opts=1; j=$((j + 1)); continue ;;
+        --command=*|--init-command=*)
+          (( noexec == 0 )) && _PUSH_NESTED_TEXT+=("${tok#*=}")
+          j=$((j + 1)); continue
+          ;;
+        --command|--init-command|-C)
+          if [[ "$shell" == fish ]]; then
+            (( j + 1 < end && noexec == 0 )) && _push_nested_add "$((j + 1))"
+            j=$((j + 2)); continue
+          fi
+          ;;
+        --noexec) noexec=1; j=$((j + 1)); continue ;;
+        -o|+o|-O|+O|--rcfile|--init-file) j=$((j + 2)); continue ;;
+        --*) j=$((j + 1)); continue ;;
+        -*|+*)
+          [[ "$tok" == -*c* ]] && cflag=1
+          [[ "$tok" == -*n* && "$tok" != --* ]] && noexec=1
+          j=$((j + 1)); continue
+          ;;
+      esac
+    fi
+    # First operand: the command text with -c, else a script file.
+    if (( cflag == 1 )); then
+      (( noexec == 0 )) && _push_nested_add "$j"
+    fi
+    return 0
+  done
+  (( cflag == 1 || noexec == 1 )) || _PUSH_NESTED_SHELL_STDIN=1
+  return 0
+}
+
+# _push_nested_cflag_options <first> <end>: `su` / `runuser` / `flock` /
+# `script` take their command text from `-c` / `--command` (`--command=…`,
+# a bundled `-qc`).
+_push_nested_cflag_options() {
+  local j="$1" end="$2" tok
+  for ((; j < end; j++)); do
+    if ! _push_token_static_value "$j"; then
+      _push_ctx_plain_word "${_PUSH_TOKEN_VALUES[j]:-}"
+      case "$_PUSH_PLAIN_WORD" in
+        --command=*|--session-command=*)
+          _PUSH_NESTED_TEXT+=("${_PUSH_PLAIN_WORD#*=}")
+          [[ "${_PUSH_TOKEN_VALUES[j]:-}" == *[\$\`]* ]] && _PUSH_NESTED_EXPANDS=1
+          ;;
+      esac
+      continue
+    fi
+    tok="$_PUSH_STATIC_VALUE"
+    case "$tok" in
+      --command=*|--session-command=*) _PUSH_NESTED_TEXT+=("${tok#*=}") ;;
+      --command|--session-command|-c)
+        (( j + 1 < end )) && _push_nested_add "$((j + 1))"
+        j=$((j + 1))
+        ;;
+      --*) ;;
+      -*c*) (( j + 1 < end )) && _push_nested_add "$((j + 1))"; j=$((j + 1)) ;;
+    esac
+  done
+}
+
+# Collect the command text segment [start, end) executes into
+# _PUSH_NESTED_TEXT, with _PUSH_NESTED_DIR_FLAG (directory unknown) and
+# _PUSH_NESTED_CONFIG_FLAG (environment or configuration unknown) for the
+# context it runs in, and _PUSH_NESTED_UNREADABLE when it cannot be decoded.
+_push_nested_collect() {
+  local start="$1" end="$2" i j word value herestring="" herestring_dynamic=0
+  local xargs_replace=""
+  _PUSH_NESTED_TEXT=()
+  _PUSH_NESTED_EXPANDS=0
+  _PUSH_NESTED_UNREADABLE=0
+  _PUSH_NESTED_DIR_FLAG=0
+  _PUSH_NESTED_CONFIG_FLAG=0
+  _PUSH_NESTED_SHELL_STDIN=0
+
+  # A here-string anywhere in the segment is the shell's stdin: `<<< w`,
+  # `0<<< w`, attached `<<<w` or `bash<<<w`.
+  for ((i = start; i < end; i++)); do
+    value="${_PUSH_TOKEN_VALUES[i]:-}"
+    _push_ctx_plain_word "$value"
+    case "$_PUSH_PLAIN_WORD" in
+      '<<<'|0'<<<')
+        if (( i + 1 < end )); then
+          if _push_token_static_value "$((i + 1))"; then
+            herestring="$_PUSH_STATIC_VALUE"
+          else
+            _push_ctx_plain_word "${_PUSH_TOKEN_VALUES[i + 1]:-}"
+            herestring="$_PUSH_PLAIN_WORD"
+            herestring_dynamic=1
+          fi
+        fi
+        ;;
+      *'<<<'*)
+        herestring="${_PUSH_PLAIN_WORD#*<<<}"
+        [[ "$value" == *[\$\`]* ]] && herestring_dynamic=1
+        # `bash<<<w`: the command word is glued to the redirection.
+        [[ "${_PUSH_PLAIN_WORD%%<<<*}" =~ (^|/)(bash|sh|zsh|dash|ksh|mksh|ash|fish)$ ]] &&
+          _PUSH_NESTED_SHELL_STDIN=1
+        ;;
+    esac
+  done
+
+  # Walk to the segment's command, through keywords, assignments, leading
+  # redirections and wrapper commands.
+  i="$start"
+  while (( i < end )); do
+    if _push_skip_redirection "$i" "$end"; then
+      i="$_PUSH_AFTER_REDIRECTION"
+      continue
+    fi
+    if _push_token_is_assignment_word "$i"; then
+      if _push_ctx_sensitive_assignment "${_PUSH_TOKEN_VALUES[i]}"; then
+        _PUSH_NESTED_DIR_FLAG=1
+        _PUSH_NESTED_CONFIG_FLAG=1
+      fi
+      i=$((i + 1))
+      continue
+    fi
+    _push_nested_word "$i" || break
+    word="$_PUSH_NESTED_WORD"
+    case "$word" in
+      '!'|'{'|'}'|if|then|elif|else|do|while|until|time|nohup|setsid|unbuffer|\
+        builtin|command|exec)
+        i=$((i + 1))
+        while (( i < end )) && _push_token_static_value "$i" &&
+          [[ "$_PUSH_STATIC_VALUE" == -* ]]; do
+          i=$((i + 1))
+        done
+        continue
+        ;;
+      env|sudo|doas|nice|ionice|stdbuf|timeout|chrt|taskset|xargs|strace|ltrace)
+        [[ "$word" == sudo || "$word" == doas ]] && _PUSH_NESTED_CONFIG_FLAG=1
+        i=$((i + 1))
+        while (( i < end )); do
+          if _push_token_is_assignment_word "$i"; then
+            if _push_ctx_sensitive_assignment "${_PUSH_TOKEN_VALUES[i]}"; then
+              _PUSH_NESTED_DIR_FLAG=1
+              _PUSH_NESTED_CONFIG_FLAG=1
+            fi
+            i=$((i + 1))
+            continue
+          fi
+          _push_token_static_value "$i" || break
+          value="$_PUSH_STATIC_VALUE"
+          case "$word:$value" in
+            *:-C|*:-C?*|*:--chdir|*:--chdir=*|*:-D|*:--chdir*|*:-i|*:--login|\
+              *:-H|*:--set-home|*:--ignore-environment|*:-u|*:-u?*|*:--unset|\
+              *:--unset=*|*:-E|*:--preserve-env*)
+              [[ "$word" == xargs ]] || { _PUSH_NESTED_DIR_FLAG=1; _PUSH_NESTED_CONFIG_FLAG=1; }
+              ;;
+          esac
+          case "$word:$value" in
+            xargs:-I|xargs:--replace)
+              (( i + 1 < end )) && _push_token_static_value "$((i + 1))" &&
+                xargs_replace="$_PUSH_STATIC_VALUE"
+              i=$((i + 2)); continue
+              ;;
+            xargs:-I?*|xargs:--replace=*) xargs_replace="${value#-I}"; xargs_replace="${xargs_replace#--replace=}" ;;
+            xargs:-i) xargs_replace="{}" ;;
+            env:-u|env:-C|env:-S|env:--split-string|sudo:-u|sudo:-g|sudo:-C|sudo:-D|\
+              sudo:-h|sudo:-p|sudo:-r|sudo:-t|sudo:-U|doas:-u|nice:-n|ionice:-c|\
+              ionice:-n|stdbuf:-i|stdbuf:-o|stdbuf:-e|timeout:-k|timeout:-s|\
+              xargs:-n|xargs:-P|xargs:-d|xargs:-E|xargs:-L|xargs:-s|xargs:-a|\
+              strace:-o|strace:-e|strace:-p)
+              i=$((i + 2)); continue
+              ;;
+            *:-*) i=$((i + 1)); continue ;;
+          esac
+          # A wrapper's own positional (timeout DURATION, chrt PRIO,
+          # taskset MASK) precedes the command.
+          case "$word" in
+            timeout|chrt|taskset) i=$((i + 1)) ;;
+          esac
+          break
+        done
+        continue
+        ;;
+    esac
+    break
+  done
+  (( i < end )) || return 0
+  _push_nested_word "$i" || {
+    # The command word itself cannot be decoded: it may be a shell.
+    _PUSH_NESTED_UNREADABLE=1
+    return 0
+  }
+  word="$_PUSH_NESTED_WORD"
+  case "$word" in
+    bash|sh|zsh|dash|ksh|mksh|ash|fish)
+      _push_nested_shell_options "$((i + 1))" "$end" "$word"
+      ;;
+    su|runuser)
+      _PUSH_NESTED_CONFIG_FLAG=1
+      for ((j = i + 1; j < end; j++)); do
+        _push_token_static_value "$j" || continue
+        case "$_PUSH_STATIC_VALUE" in
+          -|-l|--login) _PUSH_NESTED_DIR_FLAG=1 ;;
+        esac
+      done
+      _push_nested_cflag_options "$((i + 1))" "$end"
+      ;;
+    flock|script)
+      _push_nested_cflag_options "$((i + 1))" "$end"
+      ;;
+    watch)
+      # watch runs its operands through `sh -c` (or execs them with -x).
+      value=""
+      for ((j = i + 1; j < end; j++)); do
+        if ! _push_token_static_value "$j"; then
+          _push_ctx_plain_word "${_PUSH_TOKEN_VALUES[j]:-}"
+          value+="${value:+ }$_PUSH_PLAIN_WORD"
+          _PUSH_NESTED_EXPANDS=1
+          continue
+        fi
+        if [[ -z "$value" ]]; then
+          case "$_PUSH_STATIC_VALUE" in
+            -n|--interval|-q|--equexit) j=$((j + 1)); continue ;;
+            -*) continue ;;
+          esac
+        fi
+        value+="${value:+ }$_PUSH_STATIC_VALUE"
+      done
+      [[ -n "$value" ]] && _PUSH_NESTED_TEXT+=("$value")
+      ;;
+    eval)
+      # eval joins its operands with spaces and runs the result here.
+      value=""
+      for ((j = i + 1; j < end; j++)); do
+        if _push_token_static_value "$j"; then
+          value+="${value:+ }$_PUSH_STATIC_VALUE"
+        else
+          _push_ctx_plain_word "${_PUSH_TOKEN_VALUES[j]:-}"
+          value+="${value:+ }$_PUSH_PLAIN_WORD"
+          _PUSH_NESTED_EXPANDS=1
+        fi
+      done
+      [[ -n "$value" ]] && _PUSH_NESTED_TEXT+=("$value")
+      ;;
+  esac
+  if (( _PUSH_NESTED_SHELL_STDIN == 1 )) && [[ -n "$herestring" ]]; then
+    _PUSH_NESTED_TEXT+=("$herestring")
+    (( herestring_dynamic == 0 )) || _PUSH_NESTED_EXPANDS=1
+  fi
+  # `xargs -I R sh -c '…R…'` substitutes its input into the command text.
+  if [[ -n "$xargs_replace" ]]; then
+    for value in "${_PUSH_NESTED_TEXT[@]}"; do
+      [[ "$value" == *"$xargs_replace"* ]] && _PUSH_NESTED_UNREADABLE=1
+    done
+  fi
+  return 0
+}
+
+# Emit the destinations of the command text segment [start, end) runs, and
+# set _PUSH_NESTED_RC: 0 a nested push was parsed, 1 none, 2 unknown.
+# Runs in the caller's shell (it advances the lazy walk); each nested parse
+# runs in a subshell so its tokens and walk state stay separate.
+_push_nested_segment_refs() {
+  local start="$1" end="$2" k text out rc strip_rc depth="${_PUSH_NEST_DEPTH:-0}"
+  _PUSH_NESTED_RC=1
+  _PUSH_NESTED_PARSED=0
+  _push_nested_collect "$start" "$end"
+  (( _PUSH_NESTED_UNREADABLE == 0 )) || _PUSH_NESTED_RC=2
+  (( _PUSH_NESTED_UNREADABLE == 0 && _PUSH_NESTED_EXPANDS == 0 )) || _PUSH_NESTED_PARSED=0
+  (( ${#_PUSH_NESTED_TEXT[@]} > 0 )) || return 0
+  if (( depth >= _PUSH_NEST_MAX_DEPTH || ${#_PUSH_NESTED_TEXT[@]} > _PUSH_NEST_MAX_TEXTS )); then
+    _PUSH_NESTED_RC=2
+    return 0
+  fi
+  _push_ctx_catch_up
+  _PUSH_NESTED_EFFECT_HEAD=0
+  _PUSH_NESTED_EFFECT_CONFIG=0
+  _PUSH_NESTED_PARSED=1
+  for ((k = 0; k < ${#_PUSH_NESTED_TEXT[@]}; k++)); do
+    text="${_PUSH_NESTED_TEXT[k]}"
+    # The same preprocessing the hook applies at the top level.
+    if out=$(_strip_shell_non_executable_regions "$text"); then
+      text="$out"
+    else
+      strip_rc=$?
+      (( strip_rc == 2 )) && text="$out"
+    fi
+    if [[ "$text" == *'$('* || "$text" == *'`'* || "$text" == *'<('* || "$text" == *'>('* ]]; then
+      # Substitution bodies are not walked for their effects.
+      _PUSH_NESTED_PARSED=0
+      if _shell_substitutions_contain_git_operation "push" "$text"; then
+        _PUSH_NESTED_RC=2
+        continue
+      fi
+    fi
+    # The subshell prints the nested destinations, then one record line:
+    # <US>rc head-changed config-changed.
+    out=$(
+      _PUSH_NEST_DEPTH=$((depth + 1))
+      _PUSH_NEST_INHERIT=1
+      _PUSH_NEST_DIR_UNKNOWN="$_PUSH_NESTED_DIR_FLAG"
+      _PUSH_NEST_CONFIG_UNKNOWN="$_PUSH_NESTED_CONFIG_FLAG"
+      unset _PUSH_PREPARED_COMMAND
+      if parse_push_target_refspec "$text"; then
+        rc=0
+      else
+        rc=$?
+      fi
+      _push_ctx_catch_up
+      printf '\037%s %s %s\n' "$rc" "$_PUSH_CTX_HEAD_CHANGED" "$_PUSH_CTX_CONFIG_CHANGED"
+    )
+    local record="${out##*$'\037'}" effect_head effect_config
+    out="${out%$'\037'*}"
+    out="${out%$'\n'}"
+    read -r rc effect_head effect_config <<<"$record"
+    [[ "$rc" =~ ^[0-2]$ ]] || { _PUSH_NESTED_RC=2; _PUSH_NESTED_PARSED=0; continue; }
+    (( ${effect_head:-1} == 0 )) || _PUSH_NESTED_EFFECT_HEAD=1
+    (( ${effect_config:-1} == 0 )) || _PUSH_NESTED_EFFECT_CONFIG=1
+    if (( rc == 0 || rc == 2 )); then
+      [[ -n "$out" ]] && printf '%s\n' "$out"
+      # The nested push may read the walk's state; a later loop iteration
+      # could change it.
+      _PUSH_CTX_USED=1
+      if (( rc == 2 )); then
+        _PUSH_NESTED_RC=2
+      elif (( _PUSH_NESTED_RC == 1 )); then
+        _PUSH_NESTED_RC=0
+      fi
+    fi
+  done
+}
+
+# Is the command word of segment [start, end) — after keywords, assignments
+# and redirections — an expansion or otherwise not a static word?
+_push_segment_command_is_dynamic() {
+  local i="$1" end="$2"
+  while (( i < end )); do
+    if _push_skip_redirection "$i" "$end"; then
+      i="$_PUSH_AFTER_REDIRECTION"
+      continue
+    fi
+    if _push_token_is_assignment_word "$i"; then
+      i=$((i + 1))
+      continue
+    fi
+    _push_token_static_value "$i" || return 0
+    case "$_PUSH_STATIC_VALUE" in
+      '!'|'{'|'}'|'if'|'then'|'elif'|'else'|'fi'|'do'|'done'|'while'|'until'|'time'|'esac') i=$((i + 1)) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
 # The walk is lazy: parse_push_target_refspec queues each non-push segment
 # and operator, and the queue is replayed only when a push actually needs a
 # directory (and, at the end, to finish the loop check). Commands with no
@@ -2471,16 +2920,21 @@ _push_ctx_queue_reset() {
   _PUSH_CTXQ_START=()
   _PUSH_CTXQ_END=()
   _PUSH_CTXQ_TERM=()
+  _PUSH_CTXQ_NESTED=()
   _PUSH_CTXQ_NEXT=0
   _PUSH_CTX_READY=0
 }
 
-# _push_ctx_enqueue <seg|op> <start> <end> <terminator>
+# _push_ctx_enqueue <seg|op> <start> <end> <terminator> [<nested-effects>]
+# <nested-effects> ("<head> <config>") marks a segment whose executed command
+# text was parsed in full: the walk applies those effects instead of treating
+# its quoted git text as opaque.
 _push_ctx_enqueue() {
   _PUSH_CTXQ_KIND+=("$1")
   _PUSH_CTXQ_START+=("$2")
   _PUSH_CTXQ_END+=("$3")
   _PUSH_CTXQ_TERM+=("$4")
+  _PUSH_CTXQ_NESTED+=("${5:-}")
 }
 
 # Bring the walk state up to date with everything queued so far.
@@ -2493,7 +2947,7 @@ _push_ctx_catch_up() {
   for ((k = _PUSH_CTXQ_NEXT; k < ${#_PUSH_CTXQ_KIND[@]}; k++)); do
     if [[ "${_PUSH_CTXQ_KIND[k]}" == "seg" ]]; then
       _push_ctx_segment "${_PUSH_CTXQ_START[k]}" "${_PUSH_CTXQ_END[k]}" \
-        "${_PUSH_CTXQ_TERM[k]}"
+        "${_PUSH_CTXQ_TERM[k]}" "${_PUSH_CTXQ_NESTED[k]:-}"
     else
       _push_ctx_operator "${_PUSH_CTXQ_TERM[k]}"
     fi
@@ -2534,10 +2988,11 @@ parse_push_target_refspec() {
   local tok decoded r src dst terminator
   local segment_start=0 segment_end i j n rc redirect_rc
   local found_remote saw_all saw_mirror saw_tags_flag refless options_done dispatch
-  local matched=0 unknown=0
+  local matched=0 unknown=0 may_nest=0 nested_effects
   local -a refspecs src_only
   _push_prepare_command_tokens "$command"
   _push_ctx_queue_reset
+  _push_command_may_nest "$command" && may_nest=1
   n=${#_PUSH_TOKEN_VALUES[@]}
 
   for ((segment_end = 0; segment_end <= n; segment_end++)); do
@@ -2558,7 +3013,26 @@ parse_push_target_refspec() {
       if (( rc == 2 )); then
         unknown=1
       elif (( rc == 1 )); then
-        _push_ctx_enqueue seg "$segment_start" "$segment_end" "$terminator"
+        if (( ${_PUSH_NEST_DEPTH:-0} > 0 )) &&
+          _push_segment_command_is_dynamic "$segment_start" "$segment_end"; then
+          # In text a shell runs, `$1` / `"$@"` / `$CMD` in command position
+          # is whatever the child expands it to ([INV-153]).
+          matched=1
+          unknown=1
+        fi
+        nested_effects=""
+        if (( may_nest == 1 )); then
+          _push_nested_segment_refs "$segment_start" "$segment_end"
+          case "$_PUSH_NESTED_RC" in
+            0) matched=1 ;;
+            2) matched=1; unknown=1 ;;
+          esac
+          if (( _PUSH_NESTED_PARSED == 1 && ${#_PUSH_NESTED_TEXT[@]} > 0 )); then
+            nested_effects="$_PUSH_NESTED_EFFECT_HEAD $_PUSH_NESTED_EFFECT_CONFIG"
+          fi
+        fi
+        _push_ctx_enqueue seg "$segment_start" "$segment_end" "$terminator" \
+          "$nested_effects"
       else
       i="$_PUSH_GIT_INDEX"
       j=$((_PUSH_OPERATION_INDEX + 1))

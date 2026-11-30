@@ -78,7 +78,10 @@ fi
 # structured second opinion when a cheap conservative scan still sees literal
 # push-shaped text or data can flow into an executable consumer. Expansion-only
 # input reuses the resolver's substitution-aware negative result.
+# Command text a shell or eval runs ([INV-153]) may push without a literal
+# `push` here (`bash -c "$CMD"`), so it always reaches the parser.
 if (( resolve_rc == 1 )) &&
+  ! _push_command_may_nest "$command" &&
   ! _conservative_shell_text_contains_git_operation "push" "$command"; then
   [[ "$command" == *'|'* ]] || exit 0
   if ! _push_shell_text_may_contain_executable_push_data "$command" ||

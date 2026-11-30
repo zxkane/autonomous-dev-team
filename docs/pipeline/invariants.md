@@ -10352,9 +10352,8 @@ cannot see inside them ([INV-17]). The walk models the shell spellings listed
 above (quoting, backslashes, globs, braces, redirections); a construct it does
 not model — and an adversarial agent can always write one — is caught only by
 Layer 2, which reads the refs git actually sends. `sudo` without `-H` / `-i` may read another
-user's global configuration. Push commands inside quoted strings — `bash -c
-"git push …"`, `eval 'cd X && git push'` — were outside this parser before
-#569 and still are.
+user's global configuration. Push commands inside text a shell or `eval`
+runs are parsed since #573 ([INV-153]).
 
 **Why**: issue #569. The parser read `git rev-parse --abbrev-ref HEAD` once in
 the hook's cwd, so with the session on `main`, `git -C <feature worktree> push`
@@ -10386,3 +10385,75 @@ could not be proven. Layer 2 reads git's pre-push stdin and is unaffected.
 **Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..29`, 252
 assertions; 153 of them fail against the hooks before this change), plus the
 unchanged `tests/unit/test-block-push-regex.sh` (410 assertions).
+
+## INV-153: Layer-1 trunk protection parses command text a shell or eval runs as if it were written at the top level
+
+_Triage (issue #236): [machine-checked: tests/unit/test-block-push-nested-shell.sh]_
+
+**Rule**: when a segment's own command — after keywords, assignments,
+redirections and wrapper commands (`timeout`, `env`, `nice`, `nohup`,
+`sudo`, `xargs`, `time`, …) — hands command text to a shell, that text is
+parsed by `parse_push_target_refspec` like a top-level command and its
+destinations are the segment's destinations. The executable is recognised by
+basename in any quoting (`"/bin/bash"`). The forms are:
+
+- a shell (`bash`, `sh`, `zsh`, `dash`, `ksh`, `mksh`, `ash`, `fish`) with
+  `-c` (also bundled `-lc`, `-ec`): the first operand after all options
+  (`bash -c -e 'cmd'`, `bash -c -- 'cmd'`); fish `-C` / `--init-command`. A
+  shell with neither `-c` nor a script operand runs a here-string on its
+  stdin (`bash <<< 'cmd'`, `bash<<<'cmd'`, `<<< 'cmd' bash`, `0<<<`); with `-c`
+  or a script, the here-string is data. `-n` (no execution) runs nothing;
+- `su` / `runuser` / `flock` / `script` with `-c` / `--command` /
+  `--command=…`;
+- `watch` (its operands, run through `sh -c`);
+- `eval` (its operands joined with spaces).
+
+Nested text gets the same comment / heredoc / substitution handling as the
+top level and is parsed in a subshell, up to 3 levels deep and 16 texts per
+segment; beyond that the destination is unknown. It starts from the outer
+walk's directories, branch and configuration state ([INV-152]); `env -C` /
+`-i` / `-u`, `sudo -i` / `-H`, `su -` / `-l`, and sensitive assignments make
+its directory or configuration unknown, and `su` / `runuser` / `sudo` /
+`doas` always make the configuration unknown (another user's). The nested
+parse reports whether it switched branch or changed push configuration, and
+the outer walk applies exactly that (a segment whose text could not be parsed
+in full keeps the [INV-152] rule that quoted text naming git or gh changes
+both). A nested push marks the walk as used, so a loop around it is judged
+as for a top-level push.
+
+Unknown (exit 2): an executable word that cannot be decoded; ANSI-C quoted
+text; in nested text, an expansion in command position (`bash -c '$1' _ …`,
+`'"$@"'`, `bash -c "$CMD"`, `eval "$X"`), because the child shell runs
+whatever it expands to; `xargs -I R` whose replacement string appears in the
+command text; a substitution in nested text that contains a push.
+
+git itself is recognised by basename at every level (`/usr/bin/git push`),
+in `_push_git_operation_index`, `_push_segment_git_start` and
+`_git_command_tokens_contain_operation`.
+
+The hook's early exit for commands with no literal push text does not apply
+when the command can run nested text (`_push_command_may_nest`), so
+`bash -c "$CMD"` reaches the parser.
+
+**Residual (deliberate)**: an expansion in argument position of a `-c` string
+(`bash -c "echo $X"`) is re-parsed by the child shell but its value is not
+inspected. A script file run by a shell (`bash script.sh`, also with a
+here-string on its stdin) is a program, outside a static guard ([INV-17]).
+A nested push gets the trunk check but not [INV-148] destination scoping: a
+nested push to a separate repository's `main` is blocked.
+
+**Why**: issue #573. The quoted command text was one opaque word, so `bash -c
+"git push origin main"`, `sh -c '…'`, `eval '…'`, `timeout 60 bash -c '…'`,
+`bash <<< '…'`, `su -c '…'`, `xargs sh -c '…'`, `watch '…'`, `flock -c` and
+`script -c` all pushed the trunk while the hook exited 0. A design review also
+found `/usr/bin/git push origin main` at the top level passing for the same
+reason (git matched only as the exact word).
+
+**Producer**: `lib-push.sh::_push_nested_collect`, `_push_nested_segment_refs`,
+`_push_segment_command_is_dynamic`, `_push_command_may_nest`, nested mode of
+`_push_ctx_reset`. **Consumer**: `block-push-to-main.sh` (Layer 1).
+**Status**: **ENFORCED**.
+**Test**: `tests/unit/test-block-push-nested-shell.sh` (`TC-NSP-01..09`, 86
+assertions; 60 of them fail against the hooks before this change), plus the
+unchanged `test-block-push-regex.sh` (410) and
+`test-block-push-target-context.sh` (252).
