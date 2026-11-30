@@ -163,38 +163,44 @@ if [[ -n "$push_dir" ]] && remote_operand=$(parse_push_remote_operand "$push_com
   target_url=$(push_destination_url "$push_dir" "$remote_operand") || target_url=""
 fi
 
-# Out of scope only when the destination is known AND the anchor is READABLE and
-# owns no such remote. `anchor_owns_destination` returns 2 for an unreadable or
-# remote-less anchor — distinct from its 1 ("read fine, not mine") — because a
-# guard whose protected set is unknown must protect everything, or an unreadable
-# anchor would become a blanket opt-out.
+# Out of scope only when the destination is known. A remote with several push URLs is pushed to every one ([INV-152]), so each
+# URL must be out of scope (the anchor read fine and owns no such remote) or
+# named in PUSH_ALLOWED_REMOTE_URLS — the explicit, auditable opt-out for a
+# destination that IS this project's own trunk but which an operator has
+# decided may be pushed directly (see autonomous.conf.example). It is
+# deliberately an allowlist of specific destinations, never a boolean "disable
+# trunk protection" switch. `anchor_owns_destination` returns 2 for an
+# unreadable or remote-less anchor — distinct from its 1 ("read fine, not
+# mine") — because a guard whose protected set is unknown must protect
+# everything.
 if [[ -n "$target_url" ]]; then
-  anchor_owns_rc=0
-  anchor_owns_destination "$anchor_dir" "$target_url" || anchor_owns_rc=$?
-  if (( anchor_owns_rc == 1 )); then
+  _allowed_list=()
+  if [[ -n "${PUSH_ALLOWED_REMOTE_URLS:-}" ]]; then
+    # `set -f` for the word-split: an entry holding a glob metachar must stay a
+    # literal URL, never expand against the hook's cwd.
+    set -f
+    # shellcheck disable=SC2206 # deliberate word-split of a space-separated list
+    _allowed_list=($PUSH_ALLOWED_REMOTE_URLS)
+    set +f
+  fi
+  every_url_exempt=1
+  while IFS= read -r url; do
+    anchor_owns_rc=0
+    anchor_owns_destination "$anchor_dir" "$url" || anchor_owns_rc=$?
+    (( anchor_owns_rc == 1 )) && continue
+    url_allowed=0
+    for _allowed in "${_allowed_list[@]}"; do
+      _allowed_canon=$(canonical_remote_url "$_allowed")
+      if [[ -n "$_allowed_canon" && "$url" == "$_allowed_canon" ]]; then
+        url_allowed=1
+        break
+      fi
+    done
+    (( url_allowed == 1 )) || every_url_exempt=0
+  done <<<"$target_url"
+  if (( every_url_exempt == 1 )); then
     exit 0
   fi
-fi
-
-# Same destination (or an unresolvable one) — the trunk check below applies.
-# PUSH_ALLOWED_REMOTE_URLS is the explicit, auditable opt-out for the residual
-# case the URL comparison cannot infer: a destination that IS this project's
-# own trunk but which an operator has decided may be pushed directly (see
-# autonomous.conf.example). It is deliberately an allowlist of specific
-# destinations, never a boolean "disable trunk protection" switch.
-if [[ -n "${PUSH_ALLOWED_REMOTE_URLS:-}" && -n "$target_url" ]]; then
-  # `set -f` for the word-split: an entry holding a glob metachar must stay a
-  # literal URL, never expand against the hook's cwd.
-  set -f
-  # shellcheck disable=SC2206 # deliberate word-split of a space-separated list
-  _allowed_list=($PUSH_ALLOWED_REMOTE_URLS)
-  set +f
-  for _allowed in "${_allowed_list[@]}"; do
-    _allowed_canon=$(canonical_remote_url "$_allowed")
-    if [[ -n "$_allowed_canon" && "$target_url" == "$_allowed_canon" ]]; then
-      exit 0
-    fi
-  done
 fi
 
 # Parse the destination ref(s) the push would write to. Block if any of
@@ -208,11 +214,23 @@ if (( parse_rc == 2 )); then
 fi
 
 if (( should_block == 1 )); then
+  unknown_note=""
+  read_trunk_ref=$(( parsed_trunk_ref || large_static_trunk_push ))
+  while IFS= read -r ref; do
+    [[ -n "$ref" ]] && is_trunk_ref "$ref" "$trunk" && read_trunk_ref=1
+  done <<<"$parsed_refs"
+  if (( read_trunk_ref == 0 )); then
+    # [INV-152]: no destination read as the trunk, but one could not be
+    # proven. Say so, so the agent fixes the command rather than the branch.
+    unknown_note="
+The hook could not prove where this push writes, so it treats it as a push to \`${trunk}\`. Name the repository with a literal path (\`git -C <dir>\` or \`cd <dir> && git push\`), avoid switching branches or directories in the same command, or give an explicit destination: \`git push origin <src>:<branch>\`.
+"
+  fi
   cat >&2 <<EOF
 ## BLOCKED - Direct Push to \`${trunk}\`
 
 Pushing directly to \`${trunk}\` is **not allowed**. All changes must go through a Pull Request.
-
+${unknown_note}
 ### Required Workflow:
 1. Create a worktree: \`git worktree add .worktrees/feat/<name> -b feat/<name>\`
 2. Enter the worktree: \`cd .worktrees/feat/<name>\`

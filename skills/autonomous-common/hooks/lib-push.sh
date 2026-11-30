@@ -18,9 +18,13 @@
 # parsed, 1 when no executable push was found, and 2 when a possible executable
 # push or one of its destinations could not be determined.
 #
-# Handles:
-#   git push                                → <current_branch>
+# Handles (<current_branch> and remapping are read in the directory each push
+# runs in — `cd <literal> &&`, `git -C <literal>` — see [INV-152]):
+#   git push                                → <current_branch> (or push.default's target)
 #   git push origin                         → <current_branch>
+#   git push origin HEAD / @ / +HEAD        → <current_branch>
+#   git push origin +main                   → main
+#   git push origin : / +:                  → __ALL__ (matching push)
 #   git push origin feat/foo                → feat/foo
 #   git push -u origin feat/foo             → feat/foo
 #   git push origin feat/foo:bar            → bar
@@ -1471,15 +1475,755 @@ _push_token_is_single_shell_word() {
       [[ "${_PUSH_TOKEN_QUOTES[index]:-}" == "double" ]]; }
 }
 
+# ---------------------------------------------------------------------------
+# Push context (issue #569, [INV-152]). Some destinations depend on the
+# repository a push runs in: a push with no refspec, a `HEAD` / `@` source,
+# and a source-only refspec (no `:dst`), which repository configuration can
+# remap. Those are resolved against the directory that push segment runs in,
+# never the hook's own cwd.
+#
+# The walk is an allowlist. The directories (and branch) stay known only
+# through forms it models: a plain `cd <literal>`, a git invocation with no
+# effect on the branch or push configuration, `git checkout -b` / `git switch
+# -c` with a literal name (bound to the directories it ran in), and ordinary
+# external commands that run no git (they cannot change the shell's directory
+# or environment). Anything else that could — a shell builtin that changes
+# state, a quoted or dynamic command name, a loop, `case` or function together
+# with a directory or branch change — makes the state unknown, and every
+# repository-dependent destination then fails closed. Every directory a push
+# may run in is tracked: a `cd` that can fail or be skipped leaves the earlier
+# directories possible.
+#
+# Repository configuration is not modelled. A non-default `push.default`, any
+# `remote.<name>.push` or `remote.<name>.mirror`, or legacy `remotes/` /
+# `branches/` files make such a destination unknown; with default
+# configuration git writes the source's own name and a refspec-less push
+# writes the current branch.
+
+_PUSH_CTX_MAX_DIRS=8
+
+_push_ctx_reset() {
+  local physical i
+  _PUSH_CTX_DIRS=()
+  _PUSH_CTX_UNKNOWN=0
+  physical=$(pwd -P 2>/dev/null) || physical=""
+  # Track the shell's logical $PWD so `cd ..` after a symlinked `cd` resolves
+  # like bash does; fall back to the physical path when $PWD is stale.
+  if [[ -n "${PWD:-}" && "$PWD" == /* && -n "$physical" ]] &&
+    [[ "$(builtin cd -P -- "$PWD" 2>/dev/null && builtin pwd -P)" == "$physical" ]]; then
+    _PUSH_CTX_DIRS=("$PWD")
+  elif [[ -n "$physical" ]]; then
+    _PUSH_CTX_DIRS=("$physical")
+  else
+    _PUSH_CTX_UNKNOWN=1
+  fi
+  [[ "${_PUSH_CTX_DIRS[0]:-}" != *$'\n'* ]] || _push_ctx_set_unknown
+  _PUSH_CTX_SEEN=("${_PUSH_CTX_DIRS[@]}")
+  _PUSH_CTX_OR=0
+  _PUSH_CTX_STACK_DIRS=()
+  _PUSH_CTX_STACK_SEEN=()
+  _PUSH_CTX_STACK_OR=()
+  _PUSH_CTX_HEAD_CHANGED=0
+  _PUSH_CTX_CONFIG_CHANGED=0
+  _PUSH_CTX_BRANCH=""
+  _PUSH_CTX_BRANCH_DIRS=()
+  _PUSH_CTX_EVENT=0
+  _PUSH_CTX_USED=0
+  _PUSH_FACT_DIR=""
+  _PUSH_FACT_RC=2
+  # A loop, `case` or function body may run again after a later `cd` or
+  # branch switch, wherever its keyword sits (push segments included).
+  _PUSH_CTX_HAS_LOOP=0
+  for ((i = 0; i < ${#_PUSH_TOKEN_VALUES[@]}; i++)); do
+    _push_token_unquoted_static_value "$i" || continue
+    case "$_PUSH_STATIC_VALUE" in
+      for|while|until|select|case|function)
+        _PUSH_CTX_HAS_LOOP=1
+        break
+        ;;
+    esac
+  done
+  for ((i = 0; i + 1 < ${#_PUSH_TOKEN_VALUES[@]}; i++)); do
+    # `f()` defines a function.
+    if [[ "${_PUSH_TOKEN_TYPES[i]}" == "operator" && "${_PUSH_TOKEN_VALUES[i]}" == "(" &&
+      "${_PUSH_TOKEN_TYPES[i + 1]}" == "operator" && "${_PUSH_TOKEN_VALUES[i + 1]}" == ")" ]]; then
+      _PUSH_CTX_HAS_LOOP=1
+      break
+    fi
+  done
+}
+
+_push_ctx_set_unknown() {
+  _PUSH_CTX_UNKNOWN=1
+  _PUSH_CTX_DIRS=()
+  _PUSH_CTX_SEEN=()
+}
+
+# _push_ctx_union <array-name> <dir>... — add directories to the named array,
+# skipping duplicates. Past the cap the state becomes unknown.
+_push_ctx_union() {
+  local name="$1" dir have
+  shift
+  local -n _arr="$name"
+  (( _PUSH_CTX_UNKNOWN == 0 )) || return 0
+  for dir in "$@"; do
+    for have in "${_arr[@]}"; do
+      [[ "$have" == "$dir" ]] && continue 2
+    done
+    _arr+=("$dir")
+    if (( ${#_arr[@]} > _PUSH_CTX_MAX_DIRS )); then
+      _push_ctx_set_unknown
+      return 0
+    fi
+  done
+}
+
+# A branch created by `checkout -b` holds only while its and-or list is
+# certain to have run and the directory set is unchanged; afterwards the
+# checkout may or may not have happened.
+_push_ctx_forget_branch() {
+  if [[ -n "$_PUSH_CTX_BRANCH" ]]; then
+    _PUSH_CTX_BRANCH=""
+    _PUSH_CTX_BRANCH_DIRS=()
+    _PUSH_CTX_HEAD_CHANGED=1
+  fi
+}
+
+# Apply one shell operator. Within an and-or list a directory change holds
+# only while every operator so far is `&&`. After `||`, a pipe, or the end of
+# the list, every directory the list has been in is possible again: any
+# earlier command may have failed and skipped the rest, and a pipeline element
+# runs in a subshell. A `( … )` subshell restores the state it was entered
+# with. A `)` with no open `(` belongs to a `case` pattern.
+_push_ctx_operator() {
+  local op="$1" top
+  case "$op" in
+    '&&') ;;
+    '||'|'|'|'|&')
+      _PUSH_CTX_OR=1
+      _push_ctx_union _PUSH_CTX_DIRS "${_PUSH_CTX_SEEN[@]}"
+      _push_ctx_forget_branch
+      ;;
+    '(')
+      _PUSH_CTX_STACK_DIRS+=("$(printf '%s\n' "${_PUSH_CTX_DIRS[@]}")")
+      _PUSH_CTX_STACK_SEEN+=("$(printf '%s\n' "${_PUSH_CTX_SEEN[@]}")")
+      _PUSH_CTX_STACK_OR+=("$_PUSH_CTX_OR")
+      _PUSH_CTX_SEEN=("${_PUSH_CTX_DIRS[@]}")
+      _PUSH_CTX_OR=0
+      ;;
+    ')')
+      _push_ctx_forget_branch
+      top=$(( ${#_PUSH_CTX_STACK_OR[@]} - 1 ))
+      (( top >= 0 )) || return 0
+      if (( _PUSH_CTX_UNKNOWN == 0 )); then
+        mapfile -t _PUSH_CTX_DIRS <<<"${_PUSH_CTX_STACK_DIRS[top]}"
+        mapfile -t _PUSH_CTX_SEEN <<<"${_PUSH_CTX_STACK_SEEN[top]}"
+      fi
+      _PUSH_CTX_OR="${_PUSH_CTX_STACK_OR[top]}"
+      unset '_PUSH_CTX_STACK_DIRS[top]' '_PUSH_CTX_STACK_SEEN[top]' \
+        '_PUSH_CTX_STACK_OR[top]'
+      ;;
+    *)
+      _push_ctx_union _PUSH_CTX_DIRS "${_PUSH_CTX_SEEN[@]}"
+      _PUSH_CTX_SEEN=("${_PUSH_CTX_DIRS[@]}")
+      _PUSH_CTX_OR=0
+      _push_ctx_forget_branch
+      ;;
+  esac
+}
+
+# Resolve the literal directory operand at <index> against <base>. `cd` is
+# resolved logically (the result stays a logical path, like bash's $PWD);
+# `git -C` physically. Fails for a dynamic, globbed, or missing path, and for
+# a relative `cd` that CDPATH could redirect.
+_push_ctx_literal_dir() {
+  local index="$1" base="$2" mode="$3" value candidate
+  declare -F _canonical_existing_directory >/dev/null || return 1
+  declare -F _resolve_git_logical_absolute_path >/dev/null || return 1
+  _push_token_static_value "$index" || return 1
+  value="$_PUSH_STATIC_VALUE"
+  [[ -n "$value" ]] || return 1
+  if [[ "${_PUSH_TOKEN_QUOTES[index]:-}" == "unquoted" ]]; then
+    case "$value" in
+      \~) [[ -n "${HOME:-}" ]] || return 1; value="$HOME" ;;
+      \~/*) [[ -n "${HOME:-}" ]] || return 1; value="${HOME}${value:1}" ;;
+      \~*) return 1 ;;
+    esac
+    [[ "$value" != *[\*\?\[\]]* ]] || return 1
+  fi
+  if [[ "$mode" == "logical" && -n "${CDPATH:-}" ]]; then
+    case "$value" in
+      /*|.|..|./*|../*) ;;
+      *) return 1 ;;
+    esac
+  fi
+  if [[ "$value" == /* ]]; then
+    candidate="$value"
+  else
+    candidate="$base/$value"
+  fi
+  if [[ "$mode" == "logical" ]]; then
+    candidate=$(_resolve_git_logical_absolute_path "$candidate") || return 1
+    [[ -d "$candidate" ]] || return 1
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  _canonical_existing_directory "$candidate"
+}
+
+# Record a git invocation's effect: <head> and <config> are 0/1.
+_push_ctx_git_changes() {
+  _PUSH_CTX_EVENT=1
+  if (( $1 == 1 )); then
+    _PUSH_CTX_HEAD_CHANGED=1
+    _PUSH_CTX_BRANCH=""
+    _PUSH_CTX_BRANCH_DIRS=()
+  fi
+  (( $2 == 0 )) || _PUSH_CTX_CONFIG_CHANGED=1
+}
+
+# Record what a non-push git invocation at <index> may change before a later
+# push: the branch (HEAD_CHANGED) or push configuration (CONFIG_CHANGED).
+# <terminator> and the and-or state decide whether a `checkout -b <name>` is
+# certain; <command_position> says git is the segment's own command (not run
+# through a wrapper). An unknown subcommand may be an alias, so it may do both.
+_push_ctx_git_effect() {
+  local index="$1" end="$2" terminator="$3" command_position="$4"
+  local j=$(( $1 + 1 )) sub="" tok key positional=0 created="" head=0 config=0
+  local redirected=0
+  while (( j < end )); do
+    _push_token_unquoted_static_value "$j" || break
+    case "$_PUSH_STATIC_VALUE" in
+      -C|--git-dir|--work-tree|--namespace|--super-prefix|--exec-path)
+        redirected=1
+        j=$((j + 2))
+        continue
+        ;;
+      --git-dir=*|--work-tree=*|--namespace=*|--exec-path=*)
+        redirected=1
+        j=$((j + 1))
+        continue
+        ;;
+      -c|--config-env)
+        # A one-shot override is inert only for display/identity keys; others
+        # (core.fsmonitor, diff.external, …) can run commands.
+        key=""
+        _push_token_static_value "$((j + 1))" && key="${_PUSH_STATIC_VALUE,,}"
+        case "$key" in
+          color.*|user.*|advice.*|i18n.*) ;;
+          *) head=1; config=1 ;;
+        esac
+        j=$((j + 2))
+        continue
+        ;;
+      -*) j=$((j + 1)); continue ;;
+    esac
+    sub="$_PUSH_STATIC_VALUE"
+    break
+  done
+  if [[ -z "$sub" ]]; then
+    (( j < end )) || { (( head + config == 0 )) || _push_ctx_git_changes "$head" "$config"; return 0; }
+    _push_ctx_git_changes 1 1
+    return 0
+  fi
+  case "$sub" in
+    add|am|apply|blame|bundle|cat-file|check-ignore|cherry-pick|clean|\
+      commit|count-objects|describe|diff|fetch|for-each-ref|format-patch|\
+      fsck|gc|grep|help|log|ls-files|ls-remote|ls-tree|merge|merge-base|mv|\
+      name-rev|notes|pull|push|range-diff|reflog|reset|restore|revert|\
+      rev-list|rev-parse|rm|shortlog|show|show-ref|status|submodule|\
+      tag|verify-commit|verify-tag|version|whatchanged|worktree)
+      ;;
+    stash)
+      # `git stash branch <name>` creates and checks out a branch.
+      if _push_token_static_value "$((j + 1))" && [[ "$_PUSH_STATIC_VALUE" == "branch" ]]; then
+        head=1
+      elif (( j + 1 < end )) && ! _push_token_static_value "$((j + 1))"; then
+        head=1
+      fi
+      ;;
+    rebase)
+      # `git rebase <upstream> <branch>` checks out <branch> first.
+      for ((j = j + 1; j < end; j++)); do
+        _push_token_static_value "$j" || { positional=2; break; }
+        case "$_PUSH_STATIC_VALUE" in
+          --onto|-s|--strategy|-X|--strategy-option|-x|--exec) j=$((j + 1)) ;;
+          -*) ;;
+          *) positional=$((positional + 1)) ;;
+        esac
+      done
+      (( positional < 2 )) || head=1
+      ;;
+    branch)
+      for ((j = j + 1; j < end; j++)); do
+        _push_token_static_value "$j" || { head=1; break; }
+        case "$_PUSH_STATIC_VALUE" in
+          -m|-M|--move|-c|-C|--copy) head=1; break ;;
+        esac
+      done
+      ;;
+    symbolic-ref)
+      # One operand reads HEAD; two set it.
+      for ((j = j + 1; j < end; j++)); do
+        _push_token_static_value "$j" || { positional=2; break; }
+        [[ "$_PUSH_STATIC_VALUE" == -* ]] || positional=$((positional + 1))
+      done
+      (( positional < 2 )) || head=1
+      ;;
+    config)
+      # Reads have no effect; so does setting a key no push depends on
+      # (`git config user.email …`). Anything else may remap a push.
+      config=1
+      for ((j = j + 1; j < end; j++)); do
+        _push_token_static_value "$j" || break
+        tok="$_PUSH_STATIC_VALUE"
+        case "$tok" in
+          --get|--get-all|--get-regexp|--get-urlmatch|--list|-l|get|list)
+            config=0
+            break
+            ;;
+          --local|--worktree|--global|--system|set|--add|--replace-all) ;;
+          -*) break ;;
+          *)
+            case "${tok,,}" in
+              color.*|user.*|advice.*|i18n.*|commit.*|format.*|log.*|merge.*|\
+                pull.*|rerere.*|status.*|diff.*) config=0 ;;
+            esac
+            [[ "${tok,,}" == diff.external || "${tok,,}" == diff.*.command ]] &&
+              config=1
+            break
+            ;;
+        esac
+      done
+      ;;
+    remote)
+      # Only `git remote`, `git remote -v`, `show` and `get-url` read.
+      if (( j + 1 < end )); then
+        config=1
+        if _push_token_static_value "$((j + 1))"; then
+          case "$_PUSH_STATIC_VALUE" in
+            -v|--verbose) (( j + 2 < end )) || config=0 ;;
+            show|get-url) config=0 ;;
+          esac
+        fi
+      fi
+      ;;
+    checkout|switch)
+      # `checkout -b <name>` / `switch -c <name>` leave HEAD on <name>.
+      for ((j = j + 1; j < end; j++)); do
+        _push_token_static_value "$j" || break
+        tok="$_PUSH_STATIC_VALUE"
+        case "$sub:$tok" in
+          checkout:-b|checkout:-B|switch:-c|switch:-C|switch:--create|\
+            switch:--force-create)
+            _push_token_static_value "$((j + 1))" &&
+              created="$_PUSH_STATIC_VALUE"
+            break
+            ;;
+          *:-*) ;;
+          *) break ;;
+        esac
+      done
+      if [[ -n "$created" && "$created" != -* ]] &&
+        (( command_position == 1 && redirected == 0 && head + config == 0 )) &&
+        (( _PUSH_CTX_OR == 0 && _PUSH_CTX_UNKNOWN == 0 )) &&
+        [[ "$terminator" == "&&" ]]; then
+        local dir phys
+        _PUSH_CTX_BRANCH="$created"
+        _PUSH_CTX_BRANCH_DIRS=()
+        for dir in "${_PUSH_CTX_DIRS[@]}"; do
+          phys=$(_canonical_existing_directory "$dir") || { head=1; break; }
+          _PUSH_CTX_BRANCH_DIRS+=("$phys")
+        done
+        if (( head == 0 )); then
+          _PUSH_CTX_EVENT=1
+          return 0
+        fi
+      fi
+      head=1
+      ;;
+    bisect|update-ref)
+      head=1
+      ;;
+    *)
+      head=1
+      config=1
+      ;;
+  esac
+  (( head + config == 0 )) || _push_ctx_git_changes "$head" "$config"
+  return 0
+}
+
+# Is <name>=… an assignment whose effect outlives the segment and can redirect
+# git (repository, configuration, home) or cd (CDPATH)?
+_push_ctx_sensitive_assignment() {
+  case "$1" in
+    GIT_*=*|HOME=*|XDG_CONFIG_HOME=*|CDPATH=*|PWD=*|OLDPWD=*) return 0 ;;
+  esac
+  return 1
+}
+
+# Update the walk state for one segment that is not a git push.
+_push_ctx_segment() {
+  local start="$1" end="$2" terminator="$3"
+  local i word dir resolved keyword=0 command_index
+  local -a moved=()
+
+  (( _PUSH_CTX_UNKNOWN == 0 )) || return 0
+
+  # Find the command word, skipping leading keywords and assignments.
+  i="$start"
+  while (( i < end )); do
+    if [[ "${_PUSH_TOKEN_TYPES[i]:-}" == "word" &&
+      "${_PUSH_TOKEN_VALUES[i]:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+      if _push_ctx_sensitive_assignment "${_PUSH_TOKEN_VALUES[i]}"; then
+        _PUSH_CTX_EVENT=1
+        _push_ctx_set_unknown
+        return 0
+      fi
+      i=$((i + 1))
+      continue
+    fi
+    _push_token_unquoted_static_value "$i" || break
+    case "$_PUSH_STATIC_VALUE" in
+      '!'|'{'|'}'|'if'|'then'|'elif'|'else'|'fi'|'do'|'done'|'while'|'until'|\
+        'esac'|'time')
+        keyword=1
+        i=$((i + 1))
+        continue
+        ;;
+    esac
+    break
+  done
+  (( i < end )) || return 0
+  command_index="$i"
+
+  if ! _push_token_unquoted_static_value "$i"; then
+    # A quoted, escaped or expanded command name may be `cd`, `git`, …
+    _PUSH_CTX_EVENT=1
+    _push_ctx_set_unknown
+    return 0
+  fi
+  word="$_PUSH_STATIC_VALUE"
+
+  case "$word" in
+    cd)
+      _PUSH_CTX_EVENT=1
+      if (( keyword == 1 || i != start || end - start != 2 )) ||
+        ! _push_token_static_value "$((start + 1))" ||
+        [[ "$_PUSH_STATIC_VALUE" == -* ]]; then
+        _push_ctx_set_unknown
+        return 0
+      fi
+      for dir in "${_PUSH_CTX_DIRS[@]}"; do
+        if ! resolved=$(_push_ctx_literal_dir "$((start + 1))" "$dir" logical); then
+          _push_ctx_set_unknown
+          return 0
+        fi
+        moved+=("$resolved")
+      done
+      _push_ctx_forget_branch
+      if (( _PUSH_CTX_OR == 0 )) && [[ "$terminator" == "&&" ]]; then
+        _PUSH_CTX_DIRS=()
+      fi
+      _push_ctx_union _PUSH_CTX_DIRS "${moved[@]}"
+      _push_ctx_union _PUSH_CTX_SEEN "${_PUSH_CTX_DIRS[@]}"
+      return 0
+      ;;
+    pushd|popd|eval|source|.|export|declare|typeset|readonly|local|unset|\
+      shopt|enable|builtin|command|exec|alias|unalias|hash|trap|let|read|\
+      mapfile|readarray|getopts)
+      _PUSH_CTX_EVENT=1
+      _push_ctx_set_unknown
+      return 0
+      ;;
+    set)
+      # `set -a` exports later assignments; `set -P` makes `cd` physical.
+      for ((i = i + 1; i < end; i++)); do
+        _push_token_static_value "$i" || { _push_ctx_set_unknown; return 0; }
+        case "$_PUSH_STATIC_VALUE" in
+          -*a*|-*P*|+*|allexport|physical)
+            _PUSH_CTX_EVENT=1
+            _push_ctx_set_unknown
+            return 0
+            ;;
+        esac
+      done
+      return 0
+      ;;
+    printf)
+      # `printf -v NAME` assigns a shell variable.
+      for ((i = i + 1; i < end; i++)); do
+        _push_token_static_value "$i" || break
+        [[ "$_PUSH_STATIC_VALUE" == -v* ]] && { _push_ctx_set_unknown; return 0; }
+        [[ "$_PUSH_STATIC_VALUE" == -* ]] || break
+      done
+      ;;
+  esac
+
+  # git run directly or through any wrapper (`timeout`, `env`, `xargs`, …).
+  for ((i = command_index; i < end; i++)); do
+    _push_token_unquoted_static_value "$i" || continue
+    case "$_PUSH_STATIC_VALUE" in
+      git)
+        local at_command=0
+        (( i == command_index )) && at_command=1
+        _push_ctx_git_effect "$i" "$end" "$terminator" "$at_command"
+        return 0
+        ;;
+      gh)
+        if _push_token_static_value "$((i + 1))" &&
+          [[ "$_PUSH_STATIC_VALUE" == "pr" ]] &&
+          _push_token_static_value "$((i + 2))" &&
+          [[ "$_PUSH_STATIC_VALUE" == "checkout" ]]; then
+          _push_ctx_git_changes 1 0
+        fi
+        return 0
+        ;;
+    esac
+  done
+  return 0
+}
+
+# Directories one push segment runs in: the walk's directories with each
+# `git -C <literal>` applied (physically). Sets _PUSH_SEG_DIRS. Returns 2 when
+# the repository or its configuration cannot be determined: unknown walk
+# state, a prefix that changes directory or the environment git reads
+# (`env -C` / `-u` / `-i`, `sudo --chdir` / `-H` / `-i`, GIT_*=, HOME=), or a
+# git global option that does (`--git-dir`, `--work-tree`, `-c`,
+# `--config-env`, a dynamic `-C`).
+_push_ctx_push_dirs() {
+  local start="$1" git_index="$2" op_index="$3" j dir resolved rc
+  local -a dirs next
+  (( _PUSH_CTX_UNKNOWN == 0 )) || return 2
+  for ((j = start; j < git_index; j++)); do
+    _push_token_static_value "$j" || continue
+    _push_ctx_sensitive_assignment "$_PUSH_STATIC_VALUE" && return 2
+    case "$_PUSH_STATIC_VALUE" in
+      -C|-C?*|--chdir|--chdir=*|-H|--set-home|-i|--login|-u|-u?*|--unset|\
+        --unset=*|--ignore-environment|-E|--preserve-env|--preserve-env=*)
+        return 2
+        ;;
+    esac
+  done
+  dirs=("${_PUSH_CTX_DIRS[@]}")
+  j=$((git_index + 1))
+  while (( j < op_index )); do
+    if _push_skip_redirection "$j" "$op_index"; then
+      j="$_PUSH_AFTER_REDIRECTION"
+      continue
+    else
+      rc=$?
+      (( rc != 2 )) || return 2
+    fi
+    _push_token_static_value "$j" || return 2
+    case "$_PUSH_STATIC_VALUE" in
+      -C)
+        next=()
+        for dir in "${dirs[@]}"; do
+          resolved=$(_push_ctx_literal_dir "$((j + 1))" "$dir" physical) ||
+            return 2
+          next+=("$resolved")
+        done
+        dirs=("${next[@]}")
+        j=$((j + 2))
+        ;;
+      -C?*|-c|-c?*|--git-dir|--git-dir=*|--work-tree|--work-tree=*|\
+        --namespace|--namespace=*|--config-env|--config-env=*|--exec-path|\
+        --exec-path=*|--super-prefix|--super-prefix=*)
+        return 2
+        ;;
+      *) j=$((j + 1)) ;;
+    esac
+  done
+  (( ${#dirs[@]} > 0 )) || return 2
+  _PUSH_SEG_DIRS=("${dirs[@]}")
+}
+
+# Is the physical directory <dir> provably outside every git repository?
+# Walks up like git's discovery: a `.git` counts when it is a git directory or
+# a `gitdir:` file, and a bare layout counts too. git itself would then refuse
+# to push there, so such a directory writes nothing.
+_push_dir_outside_repo() {
+  local d="$1" line
+  [[ -z "${GIT_DIR:-}" ]] || return 1
+  while :; do
+    if [[ -d "$d/.git" ]]; then
+      [[ -f "$d/.git/HEAD" && -d "$d/.git/objects" && -d "$d/.git/refs" ]] &&
+        return 1
+    elif [[ -e "$d/.git" ]]; then
+      line=""
+      if IFS= read -r line <"$d/.git" 2>/dev/null; then
+        [[ "$line" == "gitdir: "* ]] && return 1
+      fi
+      [[ -f "$d/.git" ]] || return 1
+    fi
+    [[ -f "$d/HEAD" && -d "$d/objects" && -d "$d/refs" ]] && return 1
+    [[ "$d" == "/" || -z "$d" ]] && return 0
+    d="${d%/*}"
+    [[ -n "$d" ]] || d="/"
+  done
+}
+
+# Read the repository facts a push destination depends on. Returns 0 for a
+# readable repository with default push configuration, 1 when <dir> is
+# provably not a repository (a push there writes nothing), and 2 otherwise
+# (unreadable, or configuration that can remap the destination). Sets
+# _PUSH_FACT_BRANCH (empty when HEAD is detached) and _PUSH_FACT_ONBRANCH
+# (configuration that depends on the checked-out branch).
+_push_dir_facts() {
+  local dir="$1" out rc common head push_default remap line physical
+  # `git -C ""` means the current directory — never the one meant here.
+  [[ -n "$dir" ]] || return 2
+  if [[ "$dir" == "$_PUSH_FACT_DIR" ]]; then
+    return "$_PUSH_FACT_RC"
+  fi
+  _PUSH_FACT_DIR="$dir"
+  _PUSH_FACT_BRANCH=""
+  _PUSH_FACT_ONBRANCH=0
+  _PUSH_FACT_RC=2
+  # GIT_CONFIG changes only what `git config` reads, never what push uses.
+  if ! out=$(env -u GIT_CONFIG git -C "$dir" rev-parse --git-common-dir \
+    --symbolic-full-name HEAD 2>/dev/null); then
+    # Only a directory provably outside every repository writes nothing.
+    physical=$(_canonical_existing_directory "$dir") || return 2
+    if _push_dir_outside_repo "$physical"; then
+      _PUSH_FACT_RC=1
+      return 1
+    fi
+    return 2
+  fi
+  common="${out%%$'\n'*}"
+  head="${out#*$'\n'}"
+  [[ -n "$common" && "$common" != "$out" ]] || return 2
+  [[ "$common" == /* ]] || common="$dir/$common"
+  [[ "$head" == refs/heads/* ]] && _PUSH_FACT_BRANCH="${head#refs/heads/}"
+  # Legacy remote definitions can carry push mappings git still honors.
+  if [[ -n "$(find "$common/remotes" "$common/branches" -mindepth 1 \
+    -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+    return 2
+  fi
+  if out=$(env -u GIT_CONFIG git -C "$dir" config --get-regexp \
+    '^(push\.default|remote\..*\.(push|mirror)|includeif\.onbranch:.*)$' 2>/dev/null); then
+    rc=0
+  else
+    rc=$?
+  fi
+  (( rc <= 1 )) || return 2
+  remap=0
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    case "${line%% *}" in
+      push.default)
+        push_default="${line#push.default}"
+        push_default="${push_default# }"
+        case "${push_default,,}" in
+          simple|current) ;;
+          *) remap=1 ;;
+        esac
+        ;;
+      includeif.onbranch:*) _PUSH_FACT_ONBRANCH=1 ;;
+      *) remap=1 ;;
+    esac
+  done <<<"$out"
+  (( remap == 0 )) || return 2
+  _PUSH_FACT_RC=0
+}
+
+# Is the physical form of <dir> one the recorded `checkout -b` ran in?
+_push_ctx_branch_applies() {
+  local phys have
+  phys=$(_canonical_existing_directory "$1") || return 1
+  for have in "${_PUSH_CTX_BRANCH_DIRS[@]}"; do
+    [[ "$have" == "$phys" ]] && return 0
+  done
+  return 1
+}
+
+# Print the destinations of one push segment that depend on its repository.
+# Arguments: <refless> <source-only refspec>... (sources already stripped of
+# a leading `+`). Uses _PUSH_SEG_DIRS (unset when the directory is unknown).
+# Returns 2 when a destination cannot be proven.
+_push_contextual_refs() {
+  local refless="$1"
+  shift
+  local dir branch spec rc needs_branch=0
+  _PUSH_CTX_USED=1
+  [[ -n "${_PUSH_SEG_DIRS+x}" ]] || return 2
+  (( _PUSH_CTX_CONFIG_CHANGED == 0 )) || return 2
+  (( refless == 1 )) && needs_branch=1
+  for spec in "$@"; do
+    [[ "$spec" == "HEAD" || "$spec" == "@" ]] && needs_branch=1
+  done
+  if (( needs_branch == 1 && _PUSH_CTX_HEAD_CHANGED == 1 )) &&
+    [[ -z "$_PUSH_CTX_BRANCH" ]]; then
+    return 2
+  fi
+
+  for dir in "${_PUSH_SEG_DIRS[@]}"; do
+    if _push_dir_facts "$dir"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    (( rc == 1 )) && continue
+    (( rc == 0 )) || return 2
+    branch="$_PUSH_FACT_BRANCH"
+    if (( needs_branch == 1 )) && [[ -n "$_PUSH_CTX_BRANCH" ]]; then
+      # The recorded branch holds only where the checkout ran, and only when
+      # no configuration depends on which branch is checked out.
+      _push_ctx_branch_applies "$dir" || return 2
+      (( _PUSH_FACT_ONBRANCH == 0 )) || return 2
+      branch="$_PUSH_CTX_BRANCH"
+    fi
+    if (( needs_branch == 1 )); then
+      [[ -n "$branch" ]] || return 2
+    fi
+    (( refless == 1 )) && printf '%s\n' "$branch"
+    for spec in "$@"; do
+      [[ "$spec" == "HEAD" || "$spec" == "@" ]] && spec="$branch"
+      printf '%s\n' "$spec"
+    done
+  done
+  return 0
+}
+
+# Long and short `git push` options the parsers understand. Git accepts any
+# unambiguous prefix of a long option (`--mir` is `--mirror`), so an option
+# outside this list could be a bulk push or take a value, and is unknown.
+_push_option_is_known() {
+  case "$1" in
+    --all|--branches|--mirror|--tags|--follow-tags|--no-follow-tags|\
+      --delete|--dry-run|--porcelain|--force|--no-force|\
+      --force-with-lease|--force-with-lease=*|--no-force-with-lease|\
+      --force-if-includes|--no-force-if-includes|--atomic|--no-atomic|\
+      --signed|--signed=*|--no-signed|--set-upstream|--no-set-upstream|\
+      --thin|--no-thin|--quiet|--verbose|--progress|--no-progress|\
+      --prune|--no-prune|--verify|--no-verify|--ipv4|--ipv6|\
+      --recurse-submodules|--recurse-submodules=*|--no-recurse-submodules|\
+      --push-option=*|--receive-pack=*|--exec=*|--repo=*|--all=*|--mirror=*|\
+      --tags=*|-o?*)
+      return 0
+      ;;
+    --*) return 1 ;;
+    -*)
+      # Bundled short flags without values.
+      [[ "$1" =~ ^-[nfuqvd46]+$ ]]
+      return
+      ;;
+  esac
+  return 1
+}
+
 parse_push_target_refspec() {
   local command="$1"
-  local current_branch tok decoded r src dst terminator
+  local tok decoded r src dst terminator
   local segment_start=0 segment_end i j n rc redirect_rc
-  local found_remote saw_all saw_mirror saw_tags_flag
+  local found_remote saw_all saw_mirror saw_tags_flag refless options_done dispatch
   local matched=0 unknown=0
-  local -a refspecs
-  current_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+  local -a refspecs src_only
   _push_prepare_command_tokens "$command"
+  _push_ctx_reset
   n=${#_PUSH_TOKEN_VALUES[@]}
 
   for ((segment_end = 0; segment_end <= n; segment_end++)); do
@@ -1487,10 +2231,10 @@ parse_push_target_refspec() {
       [[ "${_PUSH_TOKEN_TYPES[segment_end]}" != "operator" ]]; then
       continue
     fi
+    terminator=""
+    (( segment_end < n )) &&
+      terminator="${_PUSH_TOKEN_VALUES[segment_end]}"
     if (( segment_start < segment_end )); then
-      terminator=""
-      (( segment_end < n )) &&
-        terminator="${_PUSH_TOKEN_VALUES[segment_end]}"
       if _push_segment_git_start \
         "$segment_start" "$segment_end" "$terminator"; then
         rc=0
@@ -1499,11 +2243,14 @@ parse_push_target_refspec() {
       fi
       if (( rc == 2 )); then
         unknown=1
-      elif (( rc == 0 )); then
+      elif (( rc == 1 )); then
+        _push_ctx_segment "$segment_start" "$segment_end" "$terminator"
+      else
       i="$_PUSH_GIT_INDEX"
       j=$((_PUSH_OPERATION_INDEX + 1))
       matched=1
       found_remote=0
+      options_done=0
       saw_all=0
       saw_mirror=0
       saw_tags_flag=0
@@ -1531,8 +2278,21 @@ parse_push_target_refspec() {
           continue
         fi
         tok="$_PUSH_STATIC_VALUE"
-        case "$tok" in
-          --all|--all=*) saw_all=1 ;;
+        if (( options_done == 0 )) && [[ "$tok" == "--" ]]; then
+          options_done=1
+          j=$((j + 1))
+          continue
+        fi
+        # An unquoted glob character may be expanded by the shell before git
+        # sees it, so the parsed text is not the ref git receives.
+        if [[ "${_PUSH_TOKEN_QUOTES[j]:-}" == "unquoted" && "$tok" == *[\*\?\[]* ]]; then
+          unknown=1
+        fi
+        # After `--` every token is an operand, whatever it looks like.
+        dispatch="$tok"
+        (( options_done == 0 )) || dispatch="operand:$tok"
+        case "$dispatch" in
+          --all|--all=*|--branches|--branches=*) saw_all=1 ;;
           --mirror|--mirror=*) saw_mirror=1 ;;
           --tags|--tags=*) saw_tags_flag=1 ;;
           --delete|-d) ;;
@@ -1542,6 +2302,8 @@ parse_push_target_refspec() {
             continue
             ;;
           -*)
+            # [INV-152]: an abbreviated or unknown option may be a bulk push.
+            _push_option_is_known "$tok" || unknown=1
             ;;
           *)
             if (( found_remote == 0 )); then
@@ -1579,28 +2341,47 @@ parse_push_target_refspec() {
         printf '%s\n' "__MIRROR__"
       elif (( saw_tags_flag == 1 && ${#refspecs[@]} == 0 )); then
         printf '%s\n' "__TAGS__"
-      elif (( ${#refspecs[@]} == 0 )); then
-        if [[ -n "$current_branch" && "$current_branch" != "HEAD" ]]; then
-          printf '%s\n' "$current_branch"
-        else
-          unknown=1
-        fi
       else
+        src_only=()
         for r in "${refspecs[@]}"; do
-          if [[ "$r" == *:* ]]; then
+          # A leading `+` only forces the update; the destination is the same.
+          r="${r#+}"
+          # A negative refspec only excludes refs.
+          [[ "$r" == ^* ]] && continue
+          if [[ "$r" == ":" ]]; then
+            # `:` pushes every matching branch, the trunk included.
+            printf '%s\n' "__ALL__"
+          elif [[ "$r" == *:* ]]; then
             dst="${r#*:}"
             src="${r%%:*}"
             [[ -z "$src" ]] && printf ':%s\n' "$dst" || printf '%s\n' "$dst"
           else
-            printf '%s\n' "$r"
+            src_only+=("$r")
           fi
         done
+        if (( ${#refspecs[@]} == 0 || ${#src_only[@]} > 0 )); then
+          refless=0
+          (( ${#refspecs[@]} == 0 )) && refless=1
+          unset _PUSH_SEG_DIRS
+          _push_ctx_push_dirs "$segment_start" "$i" "$_PUSH_OPERATION_INDEX" ||
+            unset _PUSH_SEG_DIRS
+          _push_contextual_refs "$refless" \
+            ${src_only[@]+"${src_only[@]}"} || unknown=1
+        fi
       fi
       fi
+    fi
+    if (( segment_end < n )); then
+      _push_ctx_operator "$terminator"
     fi
     segment_start=$((segment_end + 1))
   done
 
+  # A loop or function body may run again after a later `cd` or branch switch,
+  # so a destination read from the walk's state is not proven.
+  if (( _PUSH_CTX_HAS_LOOP == 1 && _PUSH_CTX_EVENT == 1 && _PUSH_CTX_USED == 1 )); then
+    unknown=1
+  fi
   (( _PUSH_TOKEN_MALFORMED == 0 )) || unknown=1
   (( unknown == 0 )) || return 2
   (( matched == 1 )) || return 1
@@ -1636,6 +2417,19 @@ is_trunk_ref() {
 
   # Strip leading `:` (delete form).
   ref="${ref#:}"
+
+  # A wildcard destination (`refs/heads/*`) writes the trunk when it matches
+  # it. Ref names cannot contain `?`, `[` or `\`, so `*` is the only special
+  # character and the unquoted glob below mirrors git's refspec match.
+  if [[ "$ref" == *'*'* ]]; then
+    # shellcheck disable=SC2053 # deliberate glob match against the pattern
+    [[ "refs/heads/$trunk" == $ref || "$trunk" == $ref ]] && return 0
+    return 1
+  fi
+
+  # `heads/<trunk>` is git's `refs/%s` shorthand for refs/heads/<trunk>
+  # ([INV-152]); normalize it before the comparisons below.
+  [[ "$ref" == heads/* ]] && ref="refs/$ref"
 
   # Bare trunk
   [[ "$ref" == "$trunk" ]] && return 0
@@ -1675,7 +2469,7 @@ is_trunk_ref() {
 # positional.
 parse_push_remote_operand() {
   local command="$1"
-  local operand="" decoded option terminator
+  local operand="" decoded option terminator options_done=0
   local n segment_start=0 segment_end i j rc pushes=0 found=0 redirect_rc
   _push_prepare_command_tokens "$command"
   n=${#_PUSH_TOKEN_VALUES[@]}
@@ -1699,7 +2493,7 @@ parse_push_remote_operand() {
       if (( rc == 0 )); then
       i="$_PUSH_GIT_INDEX"
       j=$((_PUSH_OPERATION_INDEX + 1))
-      ((pushes++))
+      pushes=$((pushes + 1))
       (( pushes <= 1 )) || return 1
       while (( j < segment_end )); do
         if _push_skip_redirection "$j" "$segment_end"; then
@@ -1711,6 +2505,12 @@ parse_push_remote_operand() {
         fi
         _push_token_static_value "$j" || return 1
         option="$_PUSH_STATIC_VALUE"
+        if (( options_done == 0 )) && [[ "$option" == "--" ]]; then
+          options_done=1
+          j=$((j + 1))
+          continue
+        fi
+        (( options_done == 0 )) || option="operand:$option"
         case "$option" in
           --repo)
             (( j + 1 < segment_end )) || return 1
@@ -1732,7 +2532,11 @@ parse_push_remote_operand() {
             j=$((j + 2))
             continue
             ;;
-          -*) ;;
+          -*)
+            # [INV-152]: an unknown or abbreviated option may consume the
+            # next token, so the remote operand would be misread.
+            _push_option_is_known "$option" || return 1
+            ;;
           *)
             _push_token_unquoted_static_value "$j" || return 1
             decoded="$_PUSH_STATIC_VALUE"
@@ -1851,13 +2655,16 @@ canonical_remote_url() {
 # ---------------------------------------------------------------------------
 # push_destination_url <repo-dir> <remote-operand>
 #
-# Echoes the canonical push-destination URL for a push issued from <repo-dir>
-# with <remote-operand> (a remote name, a literal URL, or empty for bare
-# `git push`), and returns 0. Returns 1 (empty output) when the destination
-# cannot be determined — callers MUST treat that as "unknown" and fail closed.
+# Echoes the canonical push-destination URL(s) for a push issued from
+# <repo-dir> with <remote-operand> (a remote name, a literal URL, or empty for
+# bare `git push`), one per line, and returns 0. A remote with several push
+# URLs is pushed to all of them, so every one is printed ([INV-152]). Returns
+# 1 when any destination cannot be determined — callers MUST treat that as
+# "unknown" and fail closed.
 #
 # Resolution order mirrors git's own:
-#   1. an operand that looks like a URL is the destination verbatim
+#   1. an operand that looks like a URL is the destination verbatim, unless
+#      `url.<base>.insteadOf` / `pushInsteadOf` could rewrite it (unknown)
 #   2. a named remote resolves via `git remote get-url --push` (which honors
 #      `remote.<name>.pushurl`)
 #   3. no operand → `branch.<b>.pushRemote`, else `remote.pushDefault`, else
@@ -1874,6 +2681,11 @@ push_destination_url() {
   if [[ -n "$operand" ]]; then
     # A literal URL (scheme form, or SSH shorthand `host:path`) is used as-is.
     if [[ "$operand" == *://* || "$operand" == *@*:* ]]; then
+      # A rewrite rule, or config that cannot be read, leaves it unknown.
+      local rewrite_rc=0
+      env -u GIT_CONFIG git -C "$repo_dir" config --get-regexp \
+        '^url\..*\.(push)?insteadof$' >/dev/null 2>&1 || rewrite_rc=$?
+      (( rewrite_rc == 1 )) || return 1
       canonical_remote_url "$operand"
       return
     fi
@@ -1895,10 +2707,15 @@ push_destination_url() {
 
   # A local path configured as a remote is still a distinct destination; it is
   # normalized like any other URL so comparison stays defined.
-  url=$(git -C "$repo_dir" remote get-url --push "$remote_name" 2>/dev/null) || return 1
-  [[ -n "$url" ]] || return 1
-
-  canonical_remote_url "$url"
+  local urls canonical
+  urls=$(git -C "$repo_dir" remote get-url --push --all "$remote_name" 2>/dev/null) ||
+    return 1
+  [[ -n "$urls" ]] || return 1
+  while IFS= read -r url; do
+    [[ -n "$url" ]] || return 1
+    canonical=$(canonical_remote_url "$url") || return 1
+    printf '%s\n' "$canonical"
+  done <<<"$urls"
 }
 
 # ---------------------------------------------------------------------------
@@ -1926,16 +2743,23 @@ anchor_owns_destination() {
 
   remotes=$(git -C "$anchor_dir" remote 2>/dev/null) || return 2
 
+  local urls
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
-    for url in \
-      "$(git -C "$anchor_dir" remote get-url --push "$name" 2>/dev/null)" \
-      "$(git -C "$anchor_dir" remote get-url "$name" 2>/dev/null)"; do
+    # Every fetch and push URL ([INV-152]): a project remote's second push URL
+    # is as much "this project" as its first. An unreadable one leaves the
+    # protected set unknown.
+    urls=$(git -C "$anchor_dir" remote get-url --push --all "$name" 2>/dev/null) ||
+      return 2
+    urls+=$'\n'
+    urls+=$(git -C "$anchor_dir" remote get-url --all "$name" 2>/dev/null) ||
+      return 2
+    while IFS= read -r url; do
       [[ -n "$url" ]] || continue
       canon=$(canonical_remote_url "$url") || continue
       seen=1
       [[ "$canon" != "$destination" ]] || return 0
-    done
+    done <<<"$urls"
   done <<<"$remotes"
 
   # Zero readable remote URLs means the protected set is undetermined.
