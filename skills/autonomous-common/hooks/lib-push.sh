@@ -2283,7 +2283,6 @@ _push_dir_facts() {
   _PUSH_FACT_BRANCH=""
   _PUSH_FACT_ONBRANCH=0
   _PUSH_FACT_PUSH_DEFAULT="simple"
-  _PUSH_FACT_SYMREFS=""
   _PUSH_FACT_RC=2
   # GIT_CONFIG changes only what `git config` reads, never what push uses.
   if ! out=$(env -u GIT_CONFIG git -C "$dir" rev-parse --git-common-dir \
@@ -2336,29 +2335,35 @@ _push_dir_facts() {
     esac
   done <<<"$out"
   (( remap == 0 )) || return 2
-  # Every symbolic ref under refs/: a named source that resolves to one
-  # writes the ref it points to.
-  if ! _PUSH_FACT_SYMREFS=$(env -u GIT_CONFIG git -C "$dir" for-each-ref \
-    --format='%(if)%(symref)%(then)%(refname)%(end)' refs 2>/dev/null); then
-    return 2
-  fi
   _PUSH_FACT_RC=0
 }
 
-# Could source <spec> resolve to one of the symbolic refs in
-# _PUSH_FACT_SYMREFS? Checks every full name git's ref lookup tries
-# (gitrevisions: <spec>, refs/<spec>, refs/tags/, refs/heads/,
-# refs/remotes/, refs/remotes/<spec>/HEAD).
-_push_fact_is_symref() {
-  local spec="$1" line candidate
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    for candidate in "$spec" "refs/$spec" "refs/tags/$spec" "refs/heads/$spec" \
-      "refs/remotes/$spec" "refs/remotes/$spec/HEAD"; do
-      [[ "$line" == "$candidate" ]] && return 0
-    done
-  done <<<"$_PUSH_FACT_SYMREFS"
-  return 1
+# Set _PUSH_RESOLVED_SPEC to the full ref a named push source <spec> writes
+# in <dir>, as git's own ref lookup resolves it (`heads/x`, a symbolic ref, a
+# case-folded name). Returns 0 with a refs/heads/* or refs/tags/* name; for a
+# source that does not exist yet (`checkout -b x && git push origin x`) keeps
+# <spec> when it is a plain branch name; returns 2 for anything else (a root
+# ref like ORIG_HEAD, a worktree namespace, revision syntax, a remote ref).
+_push_resolve_named_source() {
+  local dir="$1" spec="$2" full
+  _PUSH_RESOLVED_SPEC=""
+  if full=$(env -u GIT_CONFIG git -C "$dir" rev-parse --symbolic-full-name \
+    "$spec" -- 2>/dev/null); then
+    full="${full%%$'\n'*}"
+    case "$full" in
+      refs/heads/?*|refs/tags/?*) _PUSH_RESOLVED_SPEC="$full"; return 0 ;;
+    esac
+    return 2
+  fi
+  case "$spec" in
+    refs/heads/?*|refs/tags/?*) ;;
+    *[!A-Za-z0-9._/-]*|*..*|.*|*/.*|*/|-*|refs/*|heads/*|tags/*|worktrees/*|\
+      main-worktree/*)
+      return 2
+      ;;
+  esac
+  [[ "$spec" =~ ^[A-Z_]+$ ]] && return 2
+  _PUSH_RESOLVED_SPEC="$spec"
 }
 
 # Is the physical form of <dir> one the recorded `checkout -b` ran in?
@@ -2426,11 +2431,12 @@ _push_contextual_refs() {
     esac
     (( refless == 1 )) && printf '%s\n' "$branch"
     for spec in "$@"; do
-      [[ "$spec" == "HEAD" || "$spec" == "@" ]] && spec="$branch"
-      if [[ -n "$_PUSH_FACT_SYMREFS" ]] && _push_fact_is_symref "$spec"; then
-        return 2
+      if [[ "$spec" == "HEAD" || "$spec" == "@" ]]; then
+        printf '%s\n' "$branch"
+        continue
       fi
-      printf '%s\n' "$spec"
+      _push_resolve_named_source "$dir" "$spec" || return 2
+      printf '%s\n' "$_PUSH_RESOLVED_SPEC"
     done
   done
   return 0

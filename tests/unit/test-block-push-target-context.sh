@@ -439,6 +439,13 @@ block "$WT" "git push origin heads/alias"
 git -C "$WT" symbolic-ref refs/tags/talias refs/heads/main
 block "$WT" "git push origin talias"
 block "$WT" "git push origin tags/talias"
+for spec in ORIG_HEAD FETCH_HEAD main-worktree/HEAD "feat/x~1"; do
+  block "$WT" "git push origin $spec"
+done
+# git resolves a worktree's HEAD to that worktree's branch.
+allow "$WT" "git push origin worktrees/feat-x/HEAD"
+allow "$WT" "git push origin brand-new-branch"
+allow "$WT" "git push origin heads/feat/x"
 allow "$WT" "git push origin feat/x"
 allow "$WT" "mkdir -p a/b && git push origin feat/x"
 block "$MAIN" "touch $TMPDIR/plain/x && cd $TMPDIR/plain && git push origin feat/x"

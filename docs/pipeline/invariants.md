@@ -10312,8 +10312,12 @@ push unknown; any other value (`upstream`, `tracking`) makes every such
 destination unknown. Probes ignore `GIT_CONFIG`, which
 changes only what `git config` reads. With default configuration git writes a
 source-only refspec to its own name and a refspec-less push to the current
-branch — unless that name resolves (by git's ref lookup rules) to a symbolic ref
-anywhere under `refs/`, which writes the ref it points to and is unknown.
+branch. Each named source is resolved by git itself (`git rev-parse
+--symbolic-full-name`, which applies git's lookup rules and follows symbolic
+refs): a `refs/heads/*` or `refs/tags/*` result is the destination checked
+against the trunk; any other result (a root ref like `ORIG_HEAD`, a remote
+ref) is unknown; a source that does not exist yet keeps its name only when it
+is a plain branch name (`checkout -b x && git push origin x`).
 When git finds no repository and the directory's **physical** path is
 provably outside every repository (no valid `.git` or bare layout up to `/`,
 no `GIT_DIR`), an earlier command could still make it one before the push
@@ -10376,6 +10380,6 @@ walk, `_push_dir_facts`, `_push_contextual_refs`, `_push_option_is_known`;
 which also tells the agent when a push was blocked because its destination
 could not be proven. Layer 2 reads git's pre-push stdin and is unaffected.
 **Status**: **ENFORCED**.
-**Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..29`, 241
-assertions; 145 of them fail against the hooks before this change), plus the
+**Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..29`, 248
+assertions; 149 of them fail against the hooks before this change), plus the
 unchanged `tests/unit/test-block-push-regex.sh` (410 assertions).
