@@ -10271,7 +10271,10 @@ models:
   "git checkout main"`), an argument is a path into a `.git` directory
   (`> .git/HEAD`, `>.git/HEAD`), or a wrapper (`timeout`, `env`, `xargs`,
   `sh`, …) is given a dynamic word; git is recognised by basename
-  (`/usr/bin/git`). A `cd` into a `.git` directory is unknown.
+  (`/usr/bin/git`). A `cd` into a `.git` directory is unknown. Option and
+  path checks compare each word with quotes and backslashes removed, match
+  bundled short options (`-nO`, `-qu`), and treat a glob component that
+  could expand to `.git` (`.gi?`, `.*`) as one.
 - **`export` of names nothing here depends on** (`export CI=true`), and
   assignments to inert git variables (`GIT_TERMINAL_PROMPT`, `GIT_TRACE*`,
   `GIT_AUTHOR_*`, …, and `GIT_SSH_COMMAND` / `GIT_SSH` whose value is `ssh`
@@ -10366,6 +10369,6 @@ walk, `_push_dir_facts`, `_push_contextual_refs`, `_push_option_is_known`;
 which also tells the agent when a push was blocked because its destination
 could not be proven. Layer 2 reads git's pre-push stdin and is unaffected.
 **Status**: **ENFORCED**.
-**Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..27`, 219
+**Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..28`, 228
 assertions; 134 of them fail against the hooks before this change), plus the
 unchanged `tests/unit/test-block-push-regex.sh` (410 assertions).

@@ -412,6 +412,17 @@ for cmd in "GIT_SSH_COMMAND=\"ssh -F $TMPDIR/cfg\" git push" \
   block "$WT" "$cmd"
 done
 allow "$WT" "GIT_SSH_COMMAND=\"ssh -i k -o IdentitiesOnly=yes -p 22\" git push"
+
+echo "=== TC-PTC-28: escaped, bundled and globbed spellings ==="
+setup_pair
+for cmd in 'git fetch -q --upl\oad-pack=x origin && git push' \
+  "git grep -nOx hello && git push" "git ls-remote -qu x origin && git push" \
+  'echo x > \.git/HEAD && git push' "echo x > .gi?/HEAD && git push" \
+  "echo x > .*/HEAD && git push" 'git submodule $X && git push'; do
+  block "$MAIN" "$cmd"
+done
+allow "$WT" "rm -f *.log && git push origin feat/x"
+allow "$WT" "ls * && git push origin feat/x"
 block "$MAIN" "touch $TMPDIR/plain/x && cd $TMPDIR/plain && git push origin feat/x"
 
 echo "=== TC-PTC-22: the parser survives set -eu when called directly ==="

@@ -1741,23 +1741,27 @@ _push_ctx_git_effect() {
       rev-list|rev-parse|rm|shortlog|show|show-ref|status|submodule|\
       tag|verify-commit|verify-tag|version|whatchanged|worktree)
       # Options that make git run a command taken from its arguments. Match
-      # the raw token, so `--upload-pack='…'` counts whatever its quoting, and
-      # every unambiguous abbreviation (`--upl` … `--upload-pack`, `--op` …).
-      # A dynamic word in these subcommands could be such an option.
+      # the word with quotes and backslashes removed, so `--upload-pack='…'`
+      # and `--upl\oad-pack` count, with every unambiguous abbreviation
+      # (`--upl` … `--upload-pack`, `--op` …) and bundled short options
+      # (`-nO`, `-qu`). A dynamic word in these subcommands could be one.
       for ((j = j + 1; j < end; j++)); do
-        tok="${_PUSH_TOKEN_VALUES[j]:-}"
+        _push_ctx_plain_word "${_PUSH_TOKEN_VALUES[j]:-}"
+        tok="$_PUSH_PLAIN_WORD"
         case "$sub" in
-          fetch|pull|ls-remote|grep)
-            if ! _push_token_static_value "$j" &&
+          fetch|pull|ls-remote|grep|submodule)
+            if [[ "${_PUSH_TOKEN_VALUES[j]:-}" == *[\$\`]* ]] &&
               [[ "${_PUSH_TOKEN_QUOTES[j]:-}" != "single" ]]; then
-              [[ "$tok" == *'$'* || "$tok" == *'`'* ]] && { head=1; config=1; break; }
+              head=1
+              config=1
+              break
             fi
             ;;
         esac
         case "$sub:$tok" in
           fetch:--upl*|pull:--upl*|ls-remote:--upl*|\
-            ls-remote:-u|ls-remote:-u?*|grep:-O*|grep:--op*|\
-            submodule:foreach)
+            ls-remote:-u|ls-remote:-u?*|ls-remote:-[!-]*u*|grep:-O*|\
+            grep:-[!-]*O*|grep:--op*|submodule:foreach)
             head=1
             config=1
             break
@@ -1948,6 +1952,15 @@ _push_ctx_ssh_command_is_inert() {
   [[ -z "$expect" ]]
 }
 
+# Set _PUSH_PLAIN_WORD to <raw> with quote characters and backslashes
+# removed: the spelling that option and path checks compare against. (No
+# subshell: this runs for every word of every segment.)
+_push_ctx_plain_word() {
+  _PUSH_PLAIN_WORD="${1//\\/}"
+  _PUSH_PLAIN_WORD="${_PUSH_PLAIN_WORD//\"/}"
+  _PUSH_PLAIN_WORD="${_PUSH_PLAIN_WORD//\'/}"
+}
+
 # Is the raw token at <index> an assignment word (any quoting)?
 _push_token_is_assignment_word() {
   [[ "${_PUSH_TOKEN_TYPES[$1]:-}" == "word" &&
@@ -2099,12 +2112,27 @@ _push_ctx_segment() {
     fi
   done
   # A path into a `.git` directory, also with an attached redirection
-  # (`>.git/HEAD`, `1>.git/HEAD`) or in a dynamic word.
+  # (`>.git/HEAD`, `1>.git/HEAD`), escaped (`\.git`), or as a glob the shell
+  # may expand to it (`.gi?/HEAD`, `.*/HEAD`).
+  local plain component
+  local -a components
   for ((i = command_index + 1; i < end; i++)); do
-    if [[ "${_PUSH_TOKEN_VALUES[i]:-}" =~ (^|[^A-Za-z0-9_.-])\.git(/|$) ]]; then
+    _push_ctx_plain_word "${_PUSH_TOKEN_VALUES[i]:-}"
+    plain="$_PUSH_PLAIN_WORD"
+    if [[ "$plain" =~ (^|[^A-Za-z0-9_.-])\.git(/|$) ]]; then
       _push_ctx_git_changes 1 1
       return 0
     fi
+    [[ "$plain" == *[\*\?\[]* ]] || continue
+    IFS='/' read -r -a components <<<"${plain#*[<>=]}"
+    for component in "${components[@]}"; do
+      # A shell glob matches a leading dot only when written literally.
+      # shellcheck disable=SC2053 # deliberate glob match against the word
+      if [[ "$component" == .* && .git == $component ]]; then
+        _push_ctx_git_changes 1 1
+        return 0
+      fi
+    done
   done
 
   # git run directly or through any wrapper (`timeout`, `env`, `xargs`, …),

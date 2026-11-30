@@ -37,10 +37,11 @@ anchor (`CLAUDE_PROJECT_DIR`) is the main checkout. "allow" = hook exit 0,
 | TC-PTC-23 | Quoted `GIT_DIR="…"` / `GIT_CONFIG_*="…"` / `HOME="…"` prefixes, `GIT_SSH_COMMAND` running git, `--upload-pack`, `ls-remote -u`, `grep -O`, `submodule foreach`, `rebase -x`, `bash -c "git checkout main"`, `sh -c 'git switch main'`, `> .git/HEAD`, `timeout 9 $G checkout`, `/usr/bin/git checkout`, `export GIT_DIR=…` | block; `GIT_TERMINAL_PROMPT=0`, `GIT_TRACE=1`, `export CI=true`, `GIT_SSH_COMMAND="ssh -i k"`, `git fetch`, `bash -c "echo hi"`, `--no-tags`, `-c color.ui=never` on the push allow |
 | TC-PTC-26 | `--upload-pack='…'`, `--upload=`, `--upload-pa=`, `grep -O'…'`, `grep --open=`, `>.git/HEAD`, `1>.git/HEAD`, `cd .git && … > HEAD` | block; `git grep -n`, `git ls-remote origin` allow |
 | TC-PTC-27 | `GIT_SSH_COMMAND` with `-F`, `ProxyCommand`, `LocalCommand`; `export PATH=…`, `PATH=… git push`, `export BASH_ENV=…`; a command before `cd <non-repo> && git push origin feat/x` | block; `GIT_SSH_COMMAND="ssh -i k -o IdentitiesOnly=yes -p 22"` allows |
+| TC-PTC-28 | `--upl\oad-pack=`, `grep -nO…`, `ls-remote -qu`, `\.git/HEAD`, `.gi?/HEAD`, `.*/HEAD`, a dynamic word after `submodule` | block; `rm -f *.log`, `ls *` before a named push allow |
 | TC-PTC-25 | `PUSH_ALLOWED_REMOTE_URLS="/"` (canonicalizes to nothing) with a direct trunk push | block (exit 2, not 1) |
 | TC-PTC-24 | `push.default=nothing`: named source; `remote.origin.mirror=false`; `mirror=2` | allow, refspec-less blocks; allow; block |
 
-Against the hooks before this change: 85 pass, 134 fail. With the fix: 219 pass.
+Against the hooks before this change: 94 pass, 134 fail. With the fix: 228 pass.
 
 The `push.default=upstream` behavior was verified on git 2.53 against a local
 bare remote: `git push origin feat` moved `main` when `feat` tracked
