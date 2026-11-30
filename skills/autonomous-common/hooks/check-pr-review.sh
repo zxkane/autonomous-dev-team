@@ -28,7 +28,7 @@ if [[ "$current_branch" =~ ^(main|master)$ ]]; then
 fi
 
 # Block the push
-cat >&2 <<'EOF'
+render_state_manager_message "$STATE_MANAGER" >&2 <<'EOF'
 ## BLOCKED - Run PR Review First
 
 Before pushing, you must complete an independent review of the full branch diff.
@@ -49,7 +49,7 @@ so you must re-run the review after each commit (issue #48).
 
 3. After review completes and issues resolved, mark it:
    ```bash
-   hooks/state-manager.sh mark pr-review
+   @STATE_MANAGER@ mark pr-review
    ```
    The mark stores the current HEAD SHA. If you commit again, re-run
    the review and re-mark before pushing.

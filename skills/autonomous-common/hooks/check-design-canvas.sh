@@ -59,6 +59,7 @@ if [[ -d "$design_dir" ]]; then
 fi
 
 # Warn about missing design canvas
+state_manager_cmd=$(state_manager_display_command "$STATE_MANAGER")
 cat >&2 <<EOF
 ## Reminder: Design Canvas (Step 1)
 
@@ -73,7 +74,7 @@ You're committing on feature branch '$current_branch' but no design canvas was f
 2. **After creating design**:
    Mark as complete:
    \`\`\`bash
-   hooks/state-manager.sh mark design-canvas
+   ${state_manager_cmd} mark design-canvas
    \`\`\`
 
 ### Skip Conditions:

@@ -32,7 +32,7 @@ if [[ "$has_code_changes" == "false" ]] || "$STATE_MANAGER" check unit-tests 2>/
 fi
 
 # Output warning (not blocking)
-cat >&2 <<'EOF'
+render_state_manager_message "$STATE_MANAGER" >&2 <<'EOF'
 ## ⚠️ Reminder: Run Unit Tests
 
 You're committing code changes but unit tests haven't been run recently.
@@ -49,7 +49,7 @@ You're committing code changes but unit tests haven't been run recently.
 
 3. Mark tests as run (optional - auto-cleared after commit):
    ```bash
-   hooks/state-manager.sh mark unit-tests
+   @STATE_MANAGER@ mark unit-tests
    ```
 
 ### Project Requirements (CLAUDE.md Step 4):

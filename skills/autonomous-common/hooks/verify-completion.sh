@@ -239,7 +239,7 @@ CI passed on branch '$current_branch', but E2E tests have not passed.
 ### Required Steps:
 1. Check E2E test status: \`gh pr checks $pr_number\`
 2. If E2E failed, check logs and fix
-3. Or mark E2E as complete manually: \`hooks/state-manager.sh mark e2e-tests\`
+3. Or mark E2E as complete manually: \`$(printf %q "$STATE_MANAGER") mark e2e-tests\`
 
 **Cannot complete task without E2E verification.**"
   fi

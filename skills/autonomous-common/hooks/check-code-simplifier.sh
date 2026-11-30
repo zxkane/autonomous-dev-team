@@ -37,7 +37,7 @@ if [[ "$has_code_changes" == "false" ]]; then
 fi
 
 # Block the commit
-cat >&2 <<'EOF'
+render_state_manager_message "$STATE_MANAGER" >&2 <<'EOF'
 ## BLOCKED - Run Code Simplification Review First
 
 Before committing, run an independent simplification review of your changes.
@@ -51,7 +51,7 @@ Before committing, run an independent simplification review of your changes.
 
 2. After the simplification pass completes, mark it:
    ```bash
-   hooks/state-manager.sh mark code-simplifier
+   @STATE_MANAGER@ mark code-simplifier
    ```
 
 3. Retry the commit

@@ -289,6 +289,9 @@ Run your project's build/test suite as **one synchronous command with a generous
    ```bash
    hooks/state-manager.sh mark code-simplifier
    ```
+   This and the later `hooks/state-manager.sh` commands assume the project
+   root. In a worktree without `hooks/`, run the absolute command that the
+   blocking hook message prints, from the worktree.
 
 ---
 

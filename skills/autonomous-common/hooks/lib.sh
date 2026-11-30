@@ -2533,3 +2533,29 @@ resolve_state_dir() {
     echo "$project_root/.agents/state"
   fi
 }
+
+# Hook messages name the state manager by the absolute path the hook holds in
+# $STATE_MANAGER, never as the relative `hooks/state-manager.sh` (issue #570):
+# that relative path does not exist when the agent's cwd is a linked worktree
+# without `hooks/` or any directory other than the project root. The path is
+# shell-quoted so the printed command pastes as one word.
+# Usage: state_manager_display_command <state-manager-path>
+state_manager_display_command() {
+  printf '%q' "$1"
+}
+
+# Copy stdin to stdout, replacing every @STATE_MANAGER@ with the quoted path,
+# for messages kept in quoted heredocs. Splits on the placeholder instead of
+# using ${text//pat/rep}, whose replacement treats `&` specially under bash
+# 5.2's patsub_replacement.
+# Usage: render_state_manager_message <state-manager-path> <<'EOF' ... EOF
+render_state_manager_message() {
+  local text="" rendered="" command_text
+  command_text=$(state_manager_display_command "$1")
+  IFS= read -r -d '' text || true  # read -d '' returns 1 at EOF; text is complete
+  while [[ "$text" == *@STATE_MANAGER@* ]]; do
+    rendered+="${text%%@STATE_MANAGER@*}${command_text}"
+    text="${text#*@STATE_MANAGER@}"
+  done
+  printf '%s' "${rendered}${text}"
+}

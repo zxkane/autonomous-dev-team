@@ -51,7 +51,7 @@ done <<< "$edit_operations"
 
 [[ "$needs_test_plan" == "true" ]] || exit 0
 
-cat >&2 <<'EOF'
+render_state_manager_message "$STATE_MANAGER" >&2 <<'EOF'
 ## Reminder: Test Plan First (TDD Workflow)
 
 You're creating a new implementation file. The project workflow requires:
@@ -69,7 +69,7 @@ You're creating a new implementation file. The project workflow requires:
 ### After Test Plan Created:
 Mark as complete:
 ```bash
-hooks/state-manager.sh mark test-plan
+@STATE_MANAGER@ mark test-plan
 ```
 
 ### Skip Conditions:
