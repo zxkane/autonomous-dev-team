@@ -612,7 +612,8 @@ _git_command_tokens_contain_operation() {
     local -a tokens
     read -ra tokens <<<"$segment"
     local i=0 n=${#tokens[@]}
-    while (( i < n )) && [[ "${tokens[i]}" != "git" ]]; do
+    # git by any path (`/usr/bin/git push`), [INV-153].
+    while (( i < n )) && [[ "${tokens[i]##*/}" != "git" ]]; do
       ((i++))
     done
     (( i >= n )) && continue
