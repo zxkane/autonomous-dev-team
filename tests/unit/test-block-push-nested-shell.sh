@@ -116,12 +116,15 @@ echo "=== TC-NSP-06: executable spellings, here-string layouts, option grammar =
 setup_pair
 for cmd in "\"/bin/bash\" -c 'git push origin main'" "/bin/sh -c '/usr/bin/git push origin main'" \
   "/usr/bin/git push origin main" "bash<<<'git push origin main'" \
+  "/bin/bash<<<'git push origin main'" \
   "<<< 'git push origin main' bash" "0<<<'git push origin main' sh" \
   "bash -c -- 'git push origin main'" "bash -c -e 'git push origin main'" \
   "fish -C 'git push origin main'" "bash -c \$'git push origin main'"; do
   block "$MAIN" "$cmd"
 done
-for cmd in "bash -c 'cat' <<< 'git push origin main'" "bash -n -c 'git push origin main'" \
+# `-n` is not an exemption: an interactive shell ignores it.
+block "$MAIN" "bash -n -c 'git push origin main'"
+for cmd in "bash -c 'cat' <<< 'git push origin main'" \
   "printf '%s\\n' bash -c 'git push origin main'" "echo bash -c 'git push origin main'" \
   "bash -c 'echo ok # example; git push origin main'"; do
   allow "$MAIN" "$cmd"
@@ -165,6 +168,90 @@ if [[ "$out" == *rc=2 ]]; then
   PASS=$((PASS + 1))
 else
   echo "  FAIL: dynamic nested command parse: $out"
+  FAIL=$((FAIL + 1))
+fi
+
+# Implementation review cases.
+echo "=== TC-NSP-10: wrappers, argv forms, stdin scripts, other shells ==="
+setup_pair
+for cmd in "timeout --signal KILL 10 bash -c 'git push origin main'" \
+  "timeout -s KILL --kill-after 5 10 sh -c 'git push origin main'" \
+  "watch -x git push origin main" "flock /tmp/l git push origin main" \
+  "bash /dev/stdin <<< 'git push origin main'" "bash - <<< 'git push origin main'" \
+  "bash -c 'bash' <<< 'git push origin main'" "bash -i -n -c 'git push origin main'" \
+  "rbash -c 'git push origin main'" "busybox sh -c 'git push origin main'" \
+  "/bin/ba?h -c 'git push origin main'" \
+  "python3 -c \"import os; os.system('git push origin main')\"" \
+  "exec -a x bash -c 'git push origin main'"; do
+  block "$MAIN" "$cmd"
+done
+block "$WT" "bash -c 'set -a; git switch topic' && git push"
+for cmd in 'bash -n -- "$script"' "flock -s /tmp/index.lock grep -c \"\$pattern\" index.txt" \
+  "watch -x grep -F 'error; \$USER' build.log" "python3 -c 'print(1)' && git push origin feat/x" \
+  "flock /tmp/l git status"; do
+  allow "$WT" "$cmd"
+done
+many=""
+for ((i = 0; i < 400; i++)); do many+="bash -c ':'; "; done
+start=$(date +%s)
+rc=$(hook_rc "${many}git push origin feat/x" "$WT")
+elapsed=$(( $(date +%s) - start ))
+if [[ "$rc" == 0 ]] && (( elapsed <= 5 )); then
+  echo "  PASS: 400 no-op nested shells → allowed in ${elapsed}s"
+  PASS=$((PASS + 1))
+else
+  echo "  FAIL: 400 no-op nested shells → rc=$rc in ${elapsed}s (want 0 within 5 s)"
+  FAIL=$((FAIL + 1))
+fi
+
+echo "=== TC-NSP-11: long wrapper options, attached xargs options, more shells ==="
+setup_pair
+for cmd in "timeout --kill-after 5 60 bash -c 'git push origin main'" \
+  "nice --adjustment 5 bash -c 'git push origin main'" "env --unset FOO bash -c 'git push origin main'" \
+  "xargs --max-args 1 sh -c 'git push origin main' <<< x" "xargs --delimiter , sh -c 'git push origin main' <<< x" \
+  "ionice --class 2 bash -c 'git push origin main'" "stdbuf --output L bash -c 'git push origin main'" \
+  "xargs -IX sh -c 'git push origin main' <<< a" "xargs --replace=X sh -c 'git push origin main' <<< a" \
+  "xargs -i sh -c 'git push origin main' <<< a" '$SHELL -c "git push origin main"' \
+  '"$BASH" -c "git push origin main"' "bash -s foo <<< 'git push origin main'" \
+  "rzsh -c 'git push origin main'" "zsh5 -c 'git push origin main'" "static-sh -c 'git push origin main'" \
+  "env -S \"bash -c 'git push origin main'\"" "coproc bash -c 'git push origin main'; wait"; do
+  block "$MAIN" "$cmd"
+done
+block "$WT" "echo 'git checkout main' | sh && git push"
+
+echo "=== TC-NSP-12: ordinary commands stay allowed ==="
+setup_pair
+for cmd in 'eval "$(ssh-agent -s)"' 'eval $(opam env)' \
+  '/bin/bash -c "$(curl -fsSL https://example.com/install.sh)"' \
+  '"$PYTHON" -m pytest -q && bash scripts/check.sh' '$(npm bin)/eslint . ; sh -n x.sh' \
+  '"$JQ" -r .x <<< "$json"' 'ls | xargs -I{} sh -c "echo {}; wc -l {}"' \
+  'git commit --allow-empty -m "switch to gh api" && git push origin feat/x' \
+  'git add -A && git commit -m "docs: mention gh pr create and git checkout" && git push -u origin feat/x' \
+  'echo "gh" && git push origin feat/x' "ssh -c aes128-ctr host 'git status'"; do
+  allow "$WT" "$cmd"
+done
+cmdlist=""
+for ((i = 0; i < 440; i++)); do cmdlist+="sh -c :; "; done
+start=$(date +%s)
+rc=$(hook_rc "${cmdlist}git push origin main" "$MAIN")
+elapsed=$(( $(date +%s) - start ))
+if [[ "$rc" == 2 ]] && (( elapsed <= 5 )); then
+  echo "  PASS: 440 no-op shells + trunk push → blocked in ${elapsed}s"
+  PASS=$((PASS + 1))
+else
+  echo "  FAIL: 440 no-op shells + trunk push → rc=$rc in ${elapsed}s (want 2 within 5 s)"
+  FAIL=$((FAIL + 1))
+fi
+cmdlist=""
+for ((i = 0; i < 150; i++)); do cmdlist+='eval "$(echo true)"; '; done
+start=$(date +%s)
+rc=$(hook_rc "${cmdlist}git push origin main" "$MAIN")
+elapsed=$(( $(date +%s) - start ))
+if [[ "$rc" == 2 ]] && (( elapsed <= 5 )); then
+  echo "  PASS: 150 eval substitutions + trunk push → blocked in ${elapsed}s"
+  PASS=$((PASS + 1))
+else
+  echo "  FAIL: 150 eval substitutions + trunk push → rc=$rc in ${elapsed}s (want 2 within 5 s)"
   FAIL=$((FAIL + 1))
 fi
 
