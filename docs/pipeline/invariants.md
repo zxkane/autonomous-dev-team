@@ -9760,6 +9760,10 @@ check armed:
   allow gate while the real shell pushes somewhere else.
 - `canonical_remote_url` returning non-zero (nothing comparable remains), or no
   resolvable remote for the named operand.
+- a remote with several push URLs is pushed to all of them, so every URL must
+  be out of scope or allowlisted, the anchor's remotes are read with all their
+  fetch and push URLs, and a literal URL operand is unknown when
+  `url.<base>.insteadOf` / `pushInsteadOf` could rewrite it ([INV-152]).
 
 The destination and trunk-ref parsers must classify push options identically
 before their first positional operand. Bare `--signed` consumes no following
@@ -10220,3 +10224,165 @@ machine details. Keep useful repository facts reviewable and local context priva
 no-op/correction/removal behavior, evidence/privacy/path checks and isolated commits.
 `tests/unit/test-session-knowledge-merge.sh` verifies actual-merge gating, a real
 bare remote, publication failures and idempotent retry with provider fixtures.
+
+## INV-152: Layer-1 trunk protection resolves repository-dependent push destinations in the directory the push runs in, and fails closed when that directory or its state is unproven
+
+_Triage (issue #236): [machine-checked: tests/unit/test-block-push-target-context.sh]_
+
+**Rule**: some destinations of a `git push` depend on the repository it runs
+in: a push with **no refspec**, a **`HEAD` / `@`** source, and a
+**source-only refspec** (no `:dst`), which configuration can remap.
+`parse_push_target_refspec` resolves these against the directory **that push
+segment** runs in, never against the hook's own cwd, and reports them unknown
+(rc 2, so the hook blocks) unless that directory and its state are proven.
+
+The walk is an **allowlist**. The state stays known only through forms it
+models:
+
+- **`cd <literal>`** as a whole segment, resolved logically from the hook's
+  `$PWD` (bash's `cd -L`), so `cd link && cd ..` lands where bash lands. It
+  holds for the rest of its and-or list only when every operator so far is
+  `&&` and the `cd` is followed by `&&`. After `||`, a pipe, `;`, `&`, or the
+  end of the list, **every directory the list has been in** is possible again
+  (any earlier command may have failed and skipped the rest), and every
+  possible directory is checked, up to 8 — beyond that the state is unknown.
+  A `( … )` subshell restores the state it was entered with. A relative `cd`
+  while `CDPATH` is set is unknown.
+- **`git -C <literal>`** on the push, applied physically to every directory.
+- **git invocations with no effect** on the branch or push configuration,
+  whether git is the command or run through a wrapper (`timeout`, `env`,
+  `xargs`, …): a fixed subcommand list (`add`, `commit`, `fetch`, `status`,
+  `submodule`, …) unless an option makes git run a command from its arguments
+  (`--upload-pack` and its abbreviations, in any quoting, `ls-remote -u`,
+  `grep -O` / `--open-files-in-pager`, `submodule foreach`, `rebase -x`) or a
+  dynamic word could be one, `stash` except `stash branch`, one-operand `rebase` and
+  `symbolic-ref`, `config` reads and writes of display/identity keys, bare
+  `remote` / `remote -v` / `show` / `get-url`, and `-c` overrides of
+  `color.*` / `user.*` / `advice.*` / `i18n.*` only (others, like
+  `core.fsmonitor`, can run commands), on another git or on the push.
+- **`git checkout -b <name>` / `git switch -c <name>`** as the segment's own
+  command, without `-C` / `--git-dir` / `--work-tree`, in a certain `&&`
+  chain: `HEAD` and a refspec-less push then mean `<name>` — only in the
+  directories that checkout ran in, only until the chain ends or a `cd`, and
+  only when no `includeIf.onbranch:` configuration could change with the
+  branch.
+- **external commands that run no git**, which cannot change the shell's
+  directory or environment — unless a quoted argument names git (`bash -c
+  "git checkout main"`), an argument is a path into a `.git` directory
+  (`> .git/HEAD`, `>.git/HEAD`), or a wrapper (`timeout`, `env`, `xargs`,
+  `sh`, …) is given a dynamic word; git is recognised by basename
+  (`/usr/bin/git`). A `cd` into a `.git` directory is unknown. Option and
+  path checks compare each word with quotes and backslashes removed, match
+  bundled short options (`-nO`, `-qu`), and treat a glob component that
+  could expand to `.git` (`.gi?`, `.*`), or a brace expansion
+  (`.{git,x}`), as one.
+- **`export` of names nothing here depends on** (`export CI=true`), and
+  assignments to inert git variables (`GIT_TERMINAL_PROMPT`, `GIT_TRACE*`,
+  `GIT_AUTHOR_*`, …, and `GIT_SSH_COMMAND` / `GIT_SSH` whose value is `ssh`
+  with only `-i` / `-p` / `-l`, flag letters, and `-o` keys that cannot run a
+  command — not `-F`, `ProxyCommand`, `LocalCommand`).
+
+Anything else makes the state unknown: a `cd` / `pushd` / `popd` that is not
+the literal form (including `time cd`); `eval`, `source`, `.`, `export`,
+`declare`, `read`, `mapfile`, `exec`, `builtin`, `command` and the other
+state-changing builtins; `set -a` / `-P` / `+…`; `printf -v`; a quoted,
+escaped or expanded command name (`"cd"`, `\git`, `$g`); an assignment,
+however quoted, to any other `GIT_*`, `HOME`, `XDG_CONFIG_HOME`, `CDPATH`,
+`PWD`, or a name that selects which program runs (`PATH`, `BASH_ENV`, `ENV`,
+`LD_PRELOAD`, `IFS`, …); a push prefix or global
+option that changes the directory or the environment git reads (`env -C` /
+`-u` / `-i`, `sudo --chdir` / `-H` / `-i` / `-E`, `GIT_*=`, `HOME=`,
+`--git-dir`, `--work-tree`, `-c`, `--config-env`, a dynamic `-C`). A visible
+branch switch (`checkout`, `switch`, `bisect`, `stash branch`,
+`branch -m` / `-c`, two-operand or `--root` `rebase`, `gh pr checkout`) makes
+refspec-less and `HEAD` / `@` pushes unknown; `update-ref` and two-operand
+`symbolic-ref` also make named sources unknown; any other git subcommand
+(possibly an alias) also makes source-only refspecs unknown. A `for`,
+`while`, `until`, `select`, `case` or function definition anywhere in a
+command that also changes directory or branch makes every such destination
+unknown, because its body may run again.
+
+**Configuration is not modelled.** In each possible directory the hook reads
+the branch (`HEAD` detached → unknown) and fails closed on any configuration
+that can remap a destination: any `remote.<name>.push`, a
+`remote.<name>.mirror` that is not explicitly false, or legacy
+`$GIT_DIR/remotes` / `branches` entries. `push.default` `simple` / `current`
+(or unset) resolves both forms; `matching` / `nothing` make a refspec-less
+push unknown; any other value (`upstream`, `tracking`) makes every such
+destination unknown. Probes ignore `GIT_CONFIG`, which
+changes only what `git config` reads. With default configuration git writes a
+source-only refspec to its own name and a refspec-less push to the current
+branch. Each named source is resolved by git itself (`git rev-parse
+--symbolic-full-name`, which applies git's lookup rules and follows symbolic
+refs): a `refs/heads/*` or `refs/tags/*` result is the destination checked
+against the trunk; any other result (a root ref like `ORIG_HEAD`, a remote
+ref, a `worktrees/` / `main-worktree/` name) is unknown, and so is a name
+that resolves through a symbolic ref once an earlier command ran. A source
+that does not exist yet keeps its name only when it is a plain branch name
+and either nothing ran before the push or it is the branch the recorded
+`checkout -b` / `switch -c` of the same `&&` chain created in that directory.
+When git finds no repository and the directory's **physical** path is
+provably outside every repository (no valid `.git` or bare layout up to `/`,
+no `GIT_DIR`), an earlier command could still make it one before the push
+runs: a named source keeps its own name there only when every earlier
+segment is a `cd`, and a refspec-less or `HEAD` / `@` push is unknown.
+Otherwise the directory is unknown.
+
+Independent of the directory: a leading `+` is stripped; `:` / `+:` (matching
+push), `--branches` and `--all` are `__ALL__`; `heads/<trunk>` and a matching
+wildcard destination are trunk refs (`is_trunk_ref`); an unquoted refspec
+operand holding `*`, `?` or `[` is unknown, because the shell may expand it
+before git sees it; a push option outside the parsers' list is unknown,
+because git accepts any unambiguous prefix (`--mir` is `--mirror`) — both
+parsers then also refuse to name the remote operand. `--`, `-o<value>` and
+`--no-tags` are understood.
+
+Destination scoping ([INV-148]) reads **every** push URL of the remote
+(`git remote get-url --push --all`) and every fetch and push URL of the
+anchor's remotes. A push skips the trunk check only when each of its URLs is
+out of scope or listed in `PUSH_ALLOWED_REMOTE_URLS`. A literal URL operand is
+not exempted when `url.<base>.insteadOf` / `pushInsteadOf` could rewrite it,
+or when that configuration cannot be read. An allowlist entry that canonicalizes to
+nothing matches nothing; it no longer aborts the hook with exit 1, which
+agents treat as non-blocking.
+
+**Residual (deliberate)**: scripts and programs other than git can switch
+branches, rewrite configuration or push on their own; a static command guard
+cannot see inside them ([INV-17]). The walk models the shell spellings listed
+above (quoting, backslashes, globs, braces, redirections); a construct it does
+not model — and an adversarial agent can always write one — is caught only by
+Layer 2, which reads the refs git actually sends. `sudo` without `-H` / `-i` may read another
+user's global configuration. Push commands inside quoted strings — `bash -c
+"git push …"`, `eval 'cd X && git push'` — were outside this parser before
+#569 and still are.
+
+**Why**: issue #569. The parser read `git rev-parse --abbrev-ref HEAD` once in
+the hook's cwd, so with the session on `main`, `git -C <feature worktree> push`
+was blocked as a direct push to `main`, and from a feature worktree `git -C
+<checkout on main> push`, `cd <main checkout> && git push` and every piped form
+were allowed although they push `main`. Three review rounds then found further
+pushes of `main` that exited 0, verified against real repositories: `+main`,
+`HEAD`, `@`, `:`, wildcards, `heads/main`, abbreviated options, configuration
+remapping (on git 2.53 `push.default=upstream` sends `git push origin feat` to
+`main` when `feat` tracks `origin/main`), `-c` / `GIT_CONFIG_*` overrides,
+`||` after a `cd`, a `case` pattern closing a subshell, quoted command names,
+loops inside groups or push segments, `eval` / `export`, git run through
+`timeout` / `env` / `xargs`, a `checkout -b` branch applied to another
+worktree, a symlink into a repository subdirectory read as "no repository",
+a quoted `GIT_DIR="…"` prefix skipping the check, git running a command from
+`--upload-pack` / `grep -O` / `submodule foreach`, a directory that becomes a
+repository before the push runs, and a second push URL or a `pushInsteadOf`
+rewrite slipping past destination scoping. A walk that guessed "known" for every form it did not model kept
+failing open, which is why it became an allowlist.
+
+**Producer**: `lib-push.sh::parse_push_target_refspec` with the `_push_ctx_*`
+walk, `_push_dir_facts`, `_push_contextual_refs`, `_push_option_is_known`;
+`parse_push_remote_operand` (`--`, unknown options); `is_trunk_ref`
+(`heads/`, wildcards); `push_destination_url` and `anchor_owns_destination`
+(all URLs, `insteadOf`). **Consumer**: `block-push-to-main.sh` (Layer 1),
+which also tells the agent when a push was blocked because its destination
+could not be proven. Layer 2 reads git's pre-push stdin and is unaffected.
+**Status**: **ENFORCED**.
+**Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..29`, 252
+assertions; 153 of them fail against the hooks before this change), plus the
+unchanged `tests/unit/test-block-push-regex.sh` (410 assertions).
