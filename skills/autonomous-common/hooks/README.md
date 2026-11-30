@@ -85,3 +85,9 @@ hooks/state-manager.sh list          # View current states
 hooks/state-manager.sh mark <action> # Mark action as complete
 hooks/state-manager.sh clear <action> # Clear state
 ```
+
+These examples assume the cwd is the project root and `hooks/` is present
+there. A linked worktree may have no `hooks/` (consumer projects keep it
+untracked in the main checkout), so blocking hook messages print the
+state manager's absolute path instead; run that command from the worktree so
+the mark binds to the worktree's HEAD.
