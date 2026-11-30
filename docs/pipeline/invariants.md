@@ -10253,8 +10253,9 @@ models:
   whether git is the command or run through a wrapper (`timeout`, `env`,
   `xargs`, …): a fixed subcommand list (`add`, `commit`, `fetch`, `status`,
   `submodule`, …) unless an option makes git run a command from its arguments
-  (`--upload-pack`, `ls-remote -u`, `grep -O`, `submodule foreach`,
-  `rebase -x`), `stash` except `stash branch`, one-operand `rebase` and
+  (`--upload-pack` and its abbreviations, in any quoting, `ls-remote -u`,
+  `grep -O` / `--open-files-in-pager`, `submodule foreach`, `rebase -x`) or a
+  dynamic word could be one, `stash` except `stash branch`, one-operand `rebase` and
   `symbolic-ref`, `config` reads and writes of display/identity keys, bare
   `remote` / `remote -v` / `show` / `get-url`, and `-c` overrides of
   `color.*` / `user.*` / `advice.*` / `i18n.*` only (others, like
@@ -10268,12 +10269,14 @@ models:
 - **external commands that run no git**, which cannot change the shell's
   directory or environment — unless a quoted argument names git (`bash -c
   "git checkout main"`), an argument is a path into a `.git` directory
-  (`> .git/HEAD`), or a wrapper (`timeout`, `env`, `xargs`, `sh`, …) is given
-  a dynamic word; git is recognised by basename (`/usr/bin/git`).
+  (`> .git/HEAD`, `>.git/HEAD`), or a wrapper (`timeout`, `env`, `xargs`,
+  `sh`, …) is given a dynamic word; git is recognised by basename
+  (`/usr/bin/git`). A `cd` into a `.git` directory is unknown.
 - **`export` of names nothing here depends on** (`export CI=true`), and
   assignments to inert git variables (`GIT_TERMINAL_PROMPT`, `GIT_TRACE*`,
-  `GIT_AUTHOR_*`, …, and `GIT_SSH_COMMAND` / `GIT_SSH` whose value is a plain
-  `ssh …`).
+  `GIT_AUTHOR_*`, …, and `GIT_SSH_COMMAND` / `GIT_SSH` whose value is `ssh`
+  with only `-i` / `-p` / `-l`, flag letters, and `-o` keys that cannot run a
+  command — not `-F`, `ProxyCommand`, `LocalCommand`).
 
 Anything else makes the state unknown: a `cd` / `pushd` / `popd` that is not
 the literal form (including `time cd`); `eval`, `source`, `.`, `export`,
@@ -10281,7 +10284,8 @@ the literal form (including `time cd`); `eval`, `source`, `.`, `export`,
 state-changing builtins; `set -a` / `-P` / `+…`; `printf -v`; a quoted,
 escaped or expanded command name (`"cd"`, `\git`, `$g`); an assignment,
 however quoted, to any other `GIT_*`, `HOME`, `XDG_CONFIG_HOME`, `CDPATH`,
-`PWD`; a push prefix or global
+`PWD`, or a name that selects which program runs (`PATH`, `BASH_ENV`, `ENV`,
+`LD_PRELOAD`, `IFS`, …); a push prefix or global
 option that changes the directory or the environment git reads (`env -C` /
 `-u` / `-i`, `sudo --chdir` / `-H` / `-i` / `-E`, `GIT_*=`, `HOME=`,
 `--git-dir`, `--work-tree`, `-c`, `--config-env`, a dynamic `-C`). A visible
@@ -10306,8 +10310,9 @@ source-only refspec to its own name and a refspec-less push to the current
 branch. When git finds no repository and the directory's **physical** path is
 provably outside every repository (no valid `.git` or bare layout up to `/`,
 no `GIT_DIR`), an earlier command could still make it one before the push
-runs: a named source keeps its own name there, and a refspec-less or `HEAD` /
-`@` push is unknown. Otherwise the directory is unknown.
+runs: a named source keeps its own name there only when every earlier
+segment is a `cd`, and a refspec-less or `HEAD` / `@` push is unknown.
+Otherwise the directory is unknown.
 
 Independent of the directory: a leading `+` is stripped; `:` / `+:` (matching
 push), `--branches` and `--all` are `__ALL__`; `heads/<trunk>` and a matching
@@ -10361,6 +10366,6 @@ walk, `_push_dir_facts`, `_push_contextual_refs`, `_push_option_is_known`;
 which also tells the agent when a push was blocked because its destination
 could not be proven. Layer 2 reads git's pre-push stdin and is unaffected.
 **Status**: **ENFORCED**.
-**Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..25`, 200
-assertions; 127 of them fail against the hooks before this change), plus the
+**Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..27`, 219
+assertions; 134 of them fail against the hooks before this change), plus the
 unchanged `tests/unit/test-block-push-regex.sh` (410 assertions).

@@ -1529,6 +1529,7 @@ _push_ctx_reset() {
   _PUSH_CTX_BRANCH_DIRS=()
   _PUSH_CTX_EVENT=0
   _PUSH_CTX_USED=0
+  _PUSH_CTX_RAN_COMMAND=0
   _PUSH_FACT_DIR=""
   _PUSH_FACT_RC=2
   # A loop, `case` or function body may run again after a later `cd` or
@@ -1739,13 +1740,23 @@ _push_ctx_git_effect() {
       name-rev|notes|pull|push|range-diff|reflog|reset|restore|revert|\
       rev-list|rev-parse|rm|shortlog|show|show-ref|status|submodule|\
       tag|verify-commit|verify-tag|version|whatchanged|worktree)
-      # Options that make git run a command taken from its arguments.
+      # Options that make git run a command taken from its arguments. Match
+      # the raw token, so `--upload-pack='…'` counts whatever its quoting, and
+      # every unambiguous abbreviation (`--upl` … `--upload-pack`, `--op` …).
+      # A dynamic word in these subcommands could be such an option.
       for ((j = j + 1; j < end; j++)); do
-        _push_token_static_value "$j" || continue
-        tok="$_PUSH_STATIC_VALUE"
+        tok="${_PUSH_TOKEN_VALUES[j]:-}"
+        case "$sub" in
+          fetch|pull|ls-remote|grep)
+            if ! _push_token_static_value "$j" &&
+              [[ "${_PUSH_TOKEN_QUOTES[j]:-}" != "single" ]]; then
+              [[ "$tok" == *'$'* || "$tok" == *'`'* ]] && { head=1; config=1; break; }
+            fi
+            ;;
+        esac
         case "$sub:$tok" in
-          fetch:--upload-pack*|pull:--upload-pack*|ls-remote:--upload-pack*|\
-            ls-remote:-u|ls-remote:-u?*|grep:-O*|grep:--open-files-in-pager*|\
+          fetch:--upl*|pull:--upl*|ls-remote:--upl*|\
+            ls-remote:-u|ls-remote:-u?*|grep:-O*|grep:--op*|\
             submodule:foreach)
             head=1
             config=1
@@ -1890,13 +1901,51 @@ _push_ctx_sensitive_assignment() {
       return 1
       ;;
     GIT_SSH_COMMAND|GIT_SSH)
-      # A plain `ssh …` transport is inert; anything else runs a command.
-      [[ "$value" =~ ^[\"\']?ssh([[:space:]][^\;\&\|\`\$\(\)\<\>]*)?[\"\']?$ ]] && return 1
+      # A plain `ssh` with safe options is inert; anything else (`-F`,
+      # ProxyCommand, LocalCommand, another program) can run a command.
+      _push_ctx_ssh_command_is_inert "$value" && return 1
       return 0
       ;;
-    GIT_*|HOME|XDG_CONFIG_HOME|CDPATH|PWD|OLDPWD) return 0 ;;
+    # Names that change which program runs or what a shell executes.
+    GIT_*|HOME|XDG_CONFIG_HOME|CDPATH|PWD|OLDPWD|PATH|BASH_ENV|ENV|\
+      LD_PRELOAD|LD_LIBRARY_PATH|DYLD_*|IFS|SHELLOPTS|BASHOPTS|PROMPT_COMMAND)
+      return 0
+      ;;
   esac
   return 1
+}
+
+# Is <value> (a GIT_SSH_COMMAND value, possibly quoted) `ssh` with only
+# options that cannot run a command?
+_push_ctx_ssh_command_is_inert() {
+  local value="$1" word expect="" key
+  local -a words
+  value="${value#[\"\']}"
+  value="${value%[\"\']}"
+  [[ "$value" != *[\;\&\|\`\$\(\)\<\>\"\'\\]* ]] || return 1
+  read -r -a words <<<"$value"
+  [[ "${words[0]:-}" == "ssh" ]] || return 1
+  for word in "${words[@]:1}"; do
+    case "$expect" in
+      value) expect=""; continue ;;
+      option)
+        key="${word%%=*}"
+        case "${key,,}" in
+          identitiesonly|stricthostkeychecking|userknownhostsfile|batchmode|\
+            connecttimeout|identityfile|port|user|serveraliveinterval|\
+            serveralivecountmax|loglevel|connectionattempts) expect=""; continue ;;
+        esac
+        return 1
+        ;;
+    esac
+    case "$word" in
+      -i|-p|-l) expect=value ;;
+      -o) expect=option ;;
+      -[46qvTxaCAk]*) [[ "$word" =~ ^-[46qvTxaCAk]+$ ]] || return 1 ;;
+      *) return 1 ;;
+    esac
+  done
+  [[ -z "$expect" ]]
 }
 
 # Is the raw token at <index> an assignment word (any quoting)?
@@ -1938,6 +1987,9 @@ _push_ctx_segment() {
   done
   (( i < end )) || return 0
   command_index="$i"
+  # Any command but `cd` may create a repository before a later push runs.
+  _push_token_unquoted_static_value "$i" && [[ "$_PUSH_STATIC_VALUE" == "cd" ]] ||
+    _PUSH_CTX_RAN_COMMAND=1
 
   if ! _push_token_unquoted_static_value "$i"; then
     # A quoted, escaped or expanded command name may be `cd`, `git`, …
@@ -1958,6 +2010,12 @@ _push_ctx_segment() {
       fi
       for dir in "${_PUSH_CTX_DIRS[@]}"; do
         if ! resolved=$(_push_ctx_literal_dir "$((start + 1))" "$dir" logical); then
+          _push_ctx_set_unknown
+          return 0
+        fi
+        # Inside a `.git` directory, any later write may rewrite HEAD or
+        # the configuration through a relative path.
+        if [[ "$resolved" =~ /\.git(/|$) ]]; then
           _push_ctx_set_unknown
           return 0
         fi
@@ -2039,7 +2097,11 @@ _push_ctx_segment() {
       _push_ctx_git_changes 1 1
       return 0
     fi
-    if [[ "$_PUSH_STATIC_VALUE" =~ (^|/)\.git(/|$) ]]; then
+  done
+  # A path into a `.git` directory, also with an attached redirection
+  # (`>.git/HEAD`, `1>.git/HEAD`) or in a dynamic word.
+  for ((i = command_index + 1; i < end; i++)); do
+    if [[ "${_PUSH_TOKEN_VALUES[i]:-}" =~ (^|[^A-Za-z0-9_.-])\.git(/|$) ]]; then
       _push_ctx_git_changes 1 1
       return 0
     fi
@@ -2273,7 +2335,7 @@ _push_contextual_refs() {
       # Not a repository now, but an earlier command may make it one before
       # the push runs: a named source still writes its own name, anything
       # read from the repository's state is unknown.
-      (( needs_branch == 0 )) || return 2
+      (( needs_branch == 0 && _PUSH_CTX_RAN_COMMAND == 0 )) || return 2
       for spec in "$@"; do
         printf '%s\n' "$spec"
       done

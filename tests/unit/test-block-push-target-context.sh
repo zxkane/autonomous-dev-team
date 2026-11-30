@@ -388,6 +388,32 @@ echo "=== TC-PTC-25: an allowlist entry that canonicalizes to nothing still bloc
 setup_pair
 PUSH_ALLOWED_REMOTE_URLS="/" block "$MAIN" "git push origin main"
 
+echo "=== TC-PTC-26: quoted and abbreviated exec options, attached .git writes ==="
+setup_pair
+for cmd in "git fetch -q --upload-pack='x; y' origin && git push" \
+  "git ls-remote --upload='x' origin && git push" "git fetch -q --upload-pa=x origin && git push" \
+  "git pull -q --upload-pack='x' origin feat/x; git push" \
+  "git grep -O'x #' hello && git push" "git grep --open='x' hello && git push" \
+  "echo 'ref: refs/heads/main' >.git/HEAD && git push" \
+  "echo 'ref: refs/heads/main' 1>.git/HEAD && git push" \
+  "cd .git && echo 'ref: refs/heads/main' > HEAD && cd .. && git push"; do
+  block "$MAIN" "$cmd"
+done
+allow "$WT" "git grep -n hello && git push"
+allow "$WT" "git ls-remote origin && git push origin feat/x"
+
+echo "=== TC-PTC-27: ssh transports, program-selecting names, repo creation ==="
+setup_pair
+for cmd in "GIT_SSH_COMMAND=\"ssh -F $TMPDIR/cfg\" git push" \
+  "GIT_SSH_COMMAND=\"ssh -o ProxyCommand=x\" git push" \
+  "GIT_SSH_COMMAND=\"ssh -o LocalCommand=x\" git push" \
+  "export PATH=$TMPDIR:/usr/bin && git push origin feat/x" \
+  "PATH=$TMPDIR:/usr/bin git push origin feat/x" "export BASH_ENV=x && git push origin feat/x"; do
+  block "$WT" "$cmd"
+done
+allow "$WT" "GIT_SSH_COMMAND=\"ssh -i k -o IdentitiesOnly=yes -p 22\" git push"
+block "$MAIN" "touch $TMPDIR/plain/x && cd $TMPDIR/plain && git push origin feat/x"
+
 echo "=== TC-PTC-22: the parser survives set -eu when called directly ==="
 setup_pair
 out=$(cd "$WT" && bash -c 'set -eu
