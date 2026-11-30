@@ -442,9 +442,14 @@ block "$WT" "git push origin tags/talias"
 for spec in ORIG_HEAD FETCH_HEAD main-worktree/HEAD "feat/x~1"; do
   block "$WT" "git push origin $spec"
 done
-# git resolves a worktree's HEAD to that worktree's branch.
-allow "$WT" "git push origin worktrees/feat-x/HEAD"
+# A worktree's HEAD follows state an earlier command may change: refused.
+block "$WT" "git push origin worktrees/feat-x/HEAD"
 allow "$WT" "git push origin brand-new-branch"
+# A name that does not exist yet is proven only when this command creates it
+# with git, or nothing ran before the push.
+block "$WT" "npm test && git push origin brand-new-branch"
+allow "$WT" "git branch brand-new && git push -u origin brand-new"
+allow "$WT" "npm test && git checkout -b brand-new && git push -u origin brand-new"
 allow "$WT" "git push origin heads/feat/x"
 allow "$WT" "git push origin feat/x"
 allow "$WT" "mkdir -p a/b && git push origin feat/x"

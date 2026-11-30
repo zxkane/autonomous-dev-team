@@ -10316,8 +10316,11 @@ branch. Each named source is resolved by git itself (`git rev-parse
 --symbolic-full-name`, which applies git's lookup rules and follows symbolic
 refs): a `refs/heads/*` or `refs/tags/*` result is the destination checked
 against the trunk; any other result (a root ref like `ORIG_HEAD`, a remote
-ref) is unknown; a source that does not exist yet keeps its name only when it
-is a plain branch name (`checkout -b x && git push origin x`).
+ref, a `worktrees/` / `main-worktree/` name) is unknown, and so is a name
+that resolves through a symbolic ref once an earlier command ran. A source
+that does not exist yet keeps its name only when it is a plain branch name
+and either nothing ran before the push or this command creates exactly that
+name with git (`checkout -b x`, `switch -c x`, `git branch x`).
 When git finds no repository and the directory's **physical** path is
 provably outside every repository (no valid `.git` or bare layout up to `/`,
 no `GIT_DIR`), an earlier command could still make it one before the push
@@ -10380,6 +10383,6 @@ walk, `_push_dir_facts`, `_push_contextual_refs`, `_push_option_is_known`;
 which also tells the agent when a push was blocked because its destination
 could not be proven. Layer 2 reads git's pre-push stdin and is unaffected.
 **Status**: **ENFORCED**.
-**Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..29`, 248
-assertions; 149 of them fail against the hooks before this change), plus the
+**Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..29`, 251
+assertions; 151 of them fail against the hooks before this change), plus the
 unchanged `tests/unit/test-block-push-regex.sh` (410 assertions).

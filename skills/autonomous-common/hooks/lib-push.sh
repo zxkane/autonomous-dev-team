@@ -1530,6 +1530,9 @@ _push_ctx_reset() {
   _PUSH_CTX_EVENT=0
   _PUSH_CTX_USED=0
   _PUSH_CTX_RAN_COMMAND=0
+  # Branch names this command creates with git (checkout -b, switch -c,
+  # `git branch <name>`), newline-separated.
+  _PUSH_CTX_CREATED=""
   _PUSH_FACT_DIR=""
   _PUSH_FACT_RC=2
   # A loop, `case` or function body may run again after a later `cd` or
@@ -1795,10 +1798,16 @@ _push_ctx_git_effect() {
       (( positional + root < 2 )) || head=1
       ;;
     branch)
+      positional=0
       for ((j = j + 1; j < end; j++)); do
         _push_token_static_value "$j" || { head=1; break; }
         case "$_PUSH_STATIC_VALUE" in
           -m|-M|--move|-c|-C|--copy) head=1; break ;;
+          -*) ;;
+          *)
+            positional=$((positional + 1))
+            (( positional == 1 )) && _PUSH_CTX_CREATED+="$_PUSH_STATIC_VALUE"$'\n'
+            ;;
         esac
       done
       ;;
@@ -1869,6 +1878,7 @@ _push_ctx_git_effect() {
         (( _PUSH_CTX_OR == 0 && _PUSH_CTX_UNKNOWN == 0 )) &&
         [[ "$terminator" == "&&" ]]; then
         local dir phys
+        _PUSH_CTX_CREATED+="$created"$'\n'
         _PUSH_CTX_BRANCH="$created"
         _PUSH_CTX_BRANCH_DIRS=()
         for dir in "${_PUSH_CTX_DIRS[@]}"; do
@@ -2347,13 +2357,34 @@ _push_dir_facts() {
 _push_resolve_named_source() {
   local dir="$1" spec="$2" full
   _PUSH_RESOLVED_SPEC=""
+  case "$spec" in
+    worktrees/*|main-worktree/*) return 2 ;;
+  esac
   if full=$(env -u GIT_CONFIG git -C "$dir" rev-parse --symbolic-full-name \
     "$spec" -- 2>/dev/null); then
     full="${full%%$'\n'*}"
     case "$full" in
-      refs/heads/?*|refs/tags/?*) _PUSH_RESOLVED_SPEC="$full"; return 0 ;;
+      refs/heads/?*|refs/tags/?*) ;;
+      *) return 2 ;;
     esac
-    return 2
+    # A name that resolves through a symbolic ref follows state an earlier
+    # command may have changed, exactly like HEAD.
+    if [[ "$full" != "refs/heads/${spec#refs/heads/}" && "$full" != "refs/tags/${spec#refs/tags/}" &&
+      "$full" != "refs/heads/${spec#heads/}" && "$full" != "refs/tags/${spec#tags/}" ]] &&
+      (( _PUSH_CTX_HEAD_CHANGED == 1 || _PUSH_CTX_CONFIG_CHANGED == 1 || _PUSH_CTX_RAN_COMMAND == 1 )); then
+      return 2
+    fi
+    _PUSH_RESOLVED_SPEC="$full"
+    return 0
+  fi
+  # Not a ref yet: only a name this command creates with git, or one pushed
+  # before anything else ran, keeps its own name.
+  if (( _PUSH_CTX_RAN_COMMAND == 1 )); then
+    local created found=0
+    while IFS= read -r created; do
+      [[ -n "$created" && "$created" == "${spec#refs/heads/}" ]] && found=1
+    done <<<"$_PUSH_CTX_CREATED"
+    (( found == 1 )) || return 2
   fi
   case "$spec" in
     refs/heads/?*|refs/tags/?*) ;;
