@@ -1530,9 +1530,6 @@ _push_ctx_reset() {
   _PUSH_CTX_EVENT=0
   _PUSH_CTX_USED=0
   _PUSH_CTX_RAN_COMMAND=0
-  # Branch names this command creates with git (checkout -b, switch -c,
-  # `git branch <name>`), newline-separated.
-  _PUSH_CTX_CREATED=""
   _PUSH_FACT_DIR=""
   _PUSH_FACT_RC=2
   # A loop, `case` or function body may run again after a later `cd` or
@@ -1798,16 +1795,10 @@ _push_ctx_git_effect() {
       (( positional + root < 2 )) || head=1
       ;;
     branch)
-      positional=0
       for ((j = j + 1; j < end; j++)); do
         _push_token_static_value "$j" || { head=1; break; }
         case "$_PUSH_STATIC_VALUE" in
           -m|-M|--move|-c|-C|--copy) head=1; break ;;
-          -*) ;;
-          *)
-            positional=$((positional + 1))
-            (( positional == 1 )) && _PUSH_CTX_CREATED+="$_PUSH_STATIC_VALUE"$'\n'
-            ;;
         esac
       done
       ;;
@@ -1878,7 +1869,6 @@ _push_ctx_git_effect() {
         (( _PUSH_CTX_OR == 0 && _PUSH_CTX_UNKNOWN == 0 )) &&
         [[ "$terminator" == "&&" ]]; then
         local dir phys
-        _PUSH_CTX_CREATED+="$created"$'\n'
         _PUSH_CTX_BRANCH="$created"
         _PUSH_CTX_BRANCH_DIRS=()
         for dir in "${_PUSH_CTX_DIRS[@]}"; do
@@ -2377,14 +2367,13 @@ _push_resolve_named_source() {
     _PUSH_RESOLVED_SPEC="$full"
     return 0
   fi
-  # Not a ref yet: only a name this command creates with git, or one pushed
-  # before anything else ran, keeps its own name.
+  # Not a ref yet: it keeps its own name only when nothing ran before the
+  # push, or it is the branch the recorded `checkout -b` / `switch -c` of
+  # this and-or list created in this directory.
   if (( _PUSH_CTX_RAN_COMMAND == 1 )); then
-    local created found=0
-    while IFS= read -r created; do
-      [[ -n "$created" && "$created" == "${spec#refs/heads/}" ]] && found=1
-    done <<<"$_PUSH_CTX_CREATED"
-    (( found == 1 )) || return 2
+    [[ -n "$_PUSH_CTX_BRANCH" && "$_PUSH_CTX_BRANCH" == "${spec#refs/heads/}" ]] ||
+      return 2
+    _push_ctx_branch_applies "$dir" || return 2
   fi
   case "$spec" in
     refs/heads/?*|refs/tags/?*) ;;
@@ -2473,6 +2462,45 @@ _push_contextual_refs() {
   return 0
 }
 
+# The walk is lazy: parse_push_target_refspec queues each non-push segment
+# and operator, and the queue is replayed only when a push actually needs a
+# directory (and, at the end, to finish the loop check). Commands with no
+# such push pay nothing for it — the hook has a time budget.
+_push_ctx_queue_reset() {
+  _PUSH_CTXQ_KIND=()
+  _PUSH_CTXQ_START=()
+  _PUSH_CTXQ_END=()
+  _PUSH_CTXQ_TERM=()
+  _PUSH_CTXQ_NEXT=0
+  _PUSH_CTX_READY=0
+}
+
+# _push_ctx_enqueue <seg|op> <start> <end> <terminator>
+_push_ctx_enqueue() {
+  _PUSH_CTXQ_KIND+=("$1")
+  _PUSH_CTXQ_START+=("$2")
+  _PUSH_CTXQ_END+=("$3")
+  _PUSH_CTXQ_TERM+=("$4")
+}
+
+# Bring the walk state up to date with everything queued so far.
+_push_ctx_catch_up() {
+  local k
+  if (( _PUSH_CTX_READY == 0 )); then
+    _push_ctx_reset
+    _PUSH_CTX_READY=1
+  fi
+  for ((k = _PUSH_CTXQ_NEXT; k < ${#_PUSH_CTXQ_KIND[@]}; k++)); do
+    if [[ "${_PUSH_CTXQ_KIND[k]}" == "seg" ]]; then
+      _push_ctx_segment "${_PUSH_CTXQ_START[k]}" "${_PUSH_CTXQ_END[k]}" \
+        "${_PUSH_CTXQ_TERM[k]}"
+    else
+      _push_ctx_operator "${_PUSH_CTXQ_TERM[k]}"
+    fi
+  done
+  _PUSH_CTXQ_NEXT=${#_PUSH_CTXQ_KIND[@]}
+}
+
 # Long and short `git push` options the parsers understand. Git accepts any
 # unambiguous prefix of a long option (`--mir` is `--mirror`), so an option
 # outside this list could be a bulk push or take a value, and is unknown.
@@ -2509,7 +2537,7 @@ parse_push_target_refspec() {
   local matched=0 unknown=0
   local -a refspecs src_only
   _push_prepare_command_tokens "$command"
-  _push_ctx_reset
+  _push_ctx_queue_reset
   n=${#_PUSH_TOKEN_VALUES[@]}
 
   for ((segment_end = 0; segment_end <= n; segment_end++)); do
@@ -2530,7 +2558,7 @@ parse_push_target_refspec() {
       if (( rc == 2 )); then
         unknown=1
       elif (( rc == 1 )); then
-        _push_ctx_segment "$segment_start" "$segment_end" "$terminator"
+        _push_ctx_enqueue seg "$segment_start" "$segment_end" "$terminator"
       else
       i="$_PUSH_GIT_INDEX"
       j=$((_PUSH_OPERATION_INDEX + 1))
@@ -2649,6 +2677,7 @@ parse_push_target_refspec() {
         if (( ${#refspecs[@]} == 0 || ${#src_only[@]} > 0 )); then
           refless=0
           (( ${#refspecs[@]} == 0 )) && refless=1
+          _push_ctx_catch_up
           unset _PUSH_SEG_DIRS
           _push_ctx_push_dirs "$segment_start" "$i" "$_PUSH_OPERATION_INDEX" ||
             unset _PUSH_SEG_DIRS
@@ -2659,15 +2688,19 @@ parse_push_target_refspec() {
       fi
     fi
     if (( segment_end < n )); then
-      _push_ctx_operator "$terminator"
+      _push_ctx_enqueue op "" "" "$terminator"
     fi
     segment_start=$((segment_end + 1))
   done
 
   # A loop or function body may run again after a later `cd` or branch switch,
-  # so a destination read from the walk's state is not proven.
-  if (( _PUSH_CTX_HAS_LOOP == 1 && _PUSH_CTX_EVENT == 1 && _PUSH_CTX_USED == 1 )); then
-    unknown=1
+  # so a destination read from the walk's state is not proven. Events after
+  # the last push count too, so finish the walk first.
+  if (( _PUSH_CTX_READY == 1 )); then
+    _push_ctx_catch_up
+    if (( _PUSH_CTX_HAS_LOOP == 1 && _PUSH_CTX_EVENT == 1 && _PUSH_CTX_USED == 1 )); then
+      unknown=1
+    fi
   fi
   (( _PUSH_TOKEN_MALFORMED == 0 )) || unknown=1
   (( unknown == 0 )) || return 2

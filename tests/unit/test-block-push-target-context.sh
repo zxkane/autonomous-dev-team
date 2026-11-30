@@ -448,7 +448,8 @@ allow "$WT" "git push origin brand-new-branch"
 # A name that does not exist yet is proven only when this command creates it
 # with git, or nothing ran before the push.
 block "$WT" "npm test && git push origin brand-new-branch"
-allow "$WT" "git branch brand-new && git push -u origin brand-new"
+block "$WT" "git branch brand-new && git push -u origin brand-new"
+block "$WT" "git checkout -b brand-new && npm test; git push -u origin brand-new"
 allow "$WT" "npm test && git checkout -b brand-new && git push -u origin brand-new"
 allow "$WT" "git push origin heads/feat/x"
 allow "$WT" "git push origin feat/x"
