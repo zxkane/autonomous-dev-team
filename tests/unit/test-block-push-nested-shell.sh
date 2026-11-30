@@ -218,6 +218,11 @@ for cmd in "timeout --kill-after 5 60 bash -c 'git push origin main'" \
   block "$MAIN" "$cmd"
 done
 block "$WT" "echo 'git checkout main' | sh && git push"
+block "$MAIN" "bash -c \"g''it push origin main\""
+block "$MAIN" "bash -c 'g\\it push origin main'"
+block "$WT" "myrunner 'git checkout main' && git push"
+block "$WT" "xargs -I{} sh -c 'eval {}' <<< x && git push origin feat/x"
+block "$WT" "xargs -I{} sh -c 'bash -c {}' <<< x"
 
 echo "=== TC-NSP-12: ordinary commands stay allowed ==="
 setup_pair

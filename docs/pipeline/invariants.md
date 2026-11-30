@@ -10267,12 +10267,12 @@ models:
   only when no `includeIf.onbranch:` configuration could change with the
   branch.
 - **external commands that run no git**, which cannot change the shell's
-  directory or environment — unless, for a command that can execute its
-  arguments (a shell, a wrapper such as `timeout` / `env` / `xargs` /
-  `sudo`, an interpreter), a quoted argument names git or `gh pr checkout`
-  and the text was not parsed in full ([INV-153]); `git commit -m "…git…"`
-  and `echo` arguments are data. Also unless an argument is a path into a
-  `.git` directory
+  directory or environment — unless a quoted argument names git or `gh pr
+  checkout` and the command is not a known data-only one (`git`, `gh`,
+  `echo`, `printf`, `grep`, `jq`, `cat`, …; so `git commit -m "…git…"` is
+  data) and its text was not parsed in full ([INV-153]); an unknown command
+  keeps this fail-safe. Also unless an argument is a path into a `.git`
+  directory
   (`> .git/HEAD`, `>.git/HEAD`), or a wrapper (`timeout`, `env`, `xargs`,
   `sh`, …) is given a dynamic word; git is recognised by basename
   (`/usr/bin/git`). A `cd` into a `.git` directory is unknown. Option and
@@ -10428,8 +10428,9 @@ parsed with each word single-quoted, so its boundaries survive.
 Nested text gets the same comment / heredoc / substitution handling as the
 top level and is parsed in a subshell, up to 3 levels deep, 16 texts per
 segment and 24 subshells per hook run; beyond that the destination is
-unknown. Static text that names neither git nor gh, has no expansion and
-cannot itself run command text is skipped without a subshell. Nested text
+unknown. Static text with no quote, backslash, glob, brace, `$` or backtick (so
+the shell cannot re-spell a word), that names neither git nor gh and cannot
+itself run command text, is skipped without a subshell. Nested text
 starts from the outer walk's directories, branch and configuration state
 ([INV-152]); `env -C` / `-i` / `-u`, `sudo -i` / `-H`, `su -` / `-l`, and
 sensitive assignments make its directory or configuration unknown, and
@@ -10445,8 +10446,8 @@ glob) when the rest of the segment mentions git or push or passes `-c`; a
 wrapper option of unknown arity followed by a shell or `eval`; ANSI-C quoted
 text; in nested text, a variable in command position (`bash -c '$1' _ …`,
 `'"$@"'`, `bash -c "$CMD"`, `eval "$X"`), because the child shell runs
-whatever it expands to; `xargs -I R` where R is the command or the text
-names git or push; a substitution in nested text that contains a push;
+whatever it expands to; `xargs -I R` where R is the command, is handed to
+`eval` / `source` / `.` / a shell / `-c`, or the text names git or push; a substitution in nested text that contains a push;
 another interpreter's (`python`, `perl`, `ruby`, `node`, `php`, `lua`)
 inline program that names both git and push.
 
@@ -10476,7 +10477,8 @@ nested push to a separate repository's `main` is blocked.
 `script -c` all pushed the trunk while the hook exited 0. Review also found
 `/usr/bin/git push origin main` at the top level passing for the same reason
 (git matched only as the exact word), and that INV-152's quoted-text rule
-blocked ordinary commit messages mentioning git or gh before a push.
+blocked ordinary commit messages mentioning git or gh before a push (now
+data for known data-only commands, still fail-safe for unknown ones).
 
 **Producer**: `lib-push.sh::_push_nested_collect`, `_push_nested_segment_refs`,
 `_push_nested_shell_options`, `_push_nested_flock_script`,
@@ -10484,7 +10486,7 @@ blocked ordinary commit messages mentioning git or gh before a push.
 `_push_command_may_nest`, `_push_nested_is_shell`, nested mode of
 `_push_ctx_reset`. **Consumer**: `block-push-to-main.sh` (Layer 1).
 **Status**: **ENFORCED**.
-**Test**: `tests/unit/test-block-push-nested-shell.sh` (`TC-NSP-01..12`, 139
-assertions; 92 of them fail against the hooks before this change), plus the
+**Test**: `tests/unit/test-block-push-nested-shell.sh` (`TC-NSP-01..12`, 144
+assertions; 95 of them fail against the hooks before this change), plus the
 unchanged `test-block-push-regex.sh` (410) and
 `test-block-push-target-context.sh` (252).

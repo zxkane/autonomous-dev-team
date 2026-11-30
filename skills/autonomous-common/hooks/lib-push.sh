@@ -2123,7 +2123,13 @@ _push_ctx_segment() {
   # files: a quoted string naming git (`bash -c "git checkout main"`), a path
   # into a `.git` directory (`> .git/HEAD`), or a dynamic word under a
   # wrapper (`timeout 9 $G checkout main`).
-  local wrapper=0
+  local wrapper=0 data_only=0
+  case "${word##*/}" in
+    git|gh|echo|printf|grep|egrep|fgrep|rg|jq|yq|test|'['|cat|head|tail|wc|ls|\
+      mkdir|touch|tee|diff|cut|sort|uniq|basename|dirname|true|false|:)
+      data_only=1
+      ;;
+  esac
   case "${word##*/}" in
     timeout|env|nice|nohup|stdbuf|xargs|sudo|ionice|chrt|taskset|flock|\
       watch|unbuffer|doas|setsid|strace|ltrace|su|runuser|script|busybox|\
@@ -2145,9 +2151,10 @@ _push_ctx_segment() {
       continue
     fi
     [[ -n "$nested_effects" ]] && continue
-    # Quoted text is code only for a command that can execute it (a shell,
-    # a wrapper, an interpreter); `git commit -m "…git…"` and `echo` are data.
-    (( wrapper == 1 )) || continue
+    # Quoted text naming git is treated as code unless the command is known
+    # to take it as data (`git commit -m "…git…"`, `gh pr create --body …`,
+    # `echo`); an unknown command keeps the fail-safe.
+    (( data_only == 0 )) || continue
     if [[ "${_PUSH_TOKEN_QUOTES[i]:-}" != "unquoted" &&
       ( "$_PUSH_STATIC_VALUE" =~ (^|[^A-Za-z0-9_.-])git([^A-Za-z0-9_-]|$) ||
         "$_PUSH_STATIC_VALUE" =~ (^|[^A-Za-z0-9_.-])gh[[:space:]]+pr[[:space:]]+checkout ) ]]; then
@@ -3080,7 +3087,8 @@ _push_nested_collect() {
       [[ "$value" == *"$xargs_replace"* ]] || continue
       if [[ "$value" =~ $_PUSH_NEST_GIT_OR_PUSH_WORD_RE ]] ||
         [[ "${value#"${value%%[![:space:]]*}"}" == "$xargs_replace"* ]] ||
-        [[ "$value" =~ [\;\&\|\(][[:space:]]*"$xargs_replace" ]]; then
+        [[ "$value" =~ [\;\&\|\(][[:space:]]*"$xargs_replace" ]] ||
+        [[ "$value" =~ (^|[^A-Za-z0-9_.-])(eval|source|\.|-c|[A-Za-z0-9_-]*sh)[[:space:]]+[\"\']?"$xargs_replace" ]]; then
         _PUSH_NESTED_UNREADABLE=1
       fi
     done
@@ -3122,7 +3130,7 @@ _push_nested_segment_refs() {
     fi
     # Text that names no git or gh and cannot itself run command text can
     # neither push nor switch a branch: no subshell needed.
-    if (( _PUSH_NESTED_EXPANDS == 0 )) && [[ "$text" != *[\$\`]* ]] &&
+    if (( _PUSH_NESTED_EXPANDS == 0 )) && [[ "$text" != *[\$\`\'\"\\\*\?\[\{]* ]] &&
       ! [[ "$text" =~ (^|[^A-Za-z0-9_.-])(git|gh)([^A-Za-z0-9_-]|$) ]] &&
       ! _push_command_may_nest "$text"; then
       continue
