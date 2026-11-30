@@ -1673,13 +1673,14 @@ _push_ctx_literal_dir() {
 
 # Record a git invocation's effect: <head> and <config> are 0/1.
 _push_ctx_git_changes() {
+  local head="$1" config="$2"
   _PUSH_CTX_EVENT=1
-  if (( $1 == 1 )); then
+  if (( head == 1 )); then
     _PUSH_CTX_HEAD_CHANGED=1
     _PUSH_CTX_BRANCH=""
     _PUSH_CTX_BRANCH_DIRS=()
   fi
-  (( $2 == 0 )) || _PUSH_CTX_CONFIG_CHANGED=1
+  (( config == 0 )) || _PUSH_CTX_CONFIG_CHANGED=1
 }
 
 # Record what a non-push git invocation at <index> may change before a later
@@ -1689,7 +1690,7 @@ _push_ctx_git_changes() {
 # through a wrapper). An unknown subcommand may be an alias, so it may do both.
 _push_ctx_git_effect() {
   local index="$1" end="$2" terminator="$3" command_position="$4"
-  local j=$(( $1 + 1 )) sub="" tok key positional=0 created="" head=0 config=0
+  local j=$((index + 1)) sub="" tok key positional=0 created="" head=0 config=0
   local redirected=0
   while (( j < end )); do
     _push_token_unquoted_static_value "$j" || break
@@ -1722,8 +1723,13 @@ _push_ctx_git_effect() {
     break
   done
   if [[ -z "$sub" ]]; then
-    (( j < end )) || { (( head + config == 0 )) || _push_ctx_git_changes "$head" "$config"; return 0; }
-    _push_ctx_git_changes 1 1
+    if (( j < end )); then
+      # A quoted or dynamic word stands where the subcommand belongs: it may be
+      # anything.
+      head=1
+      config=1
+    fi
+    (( head + config == 0 )) || _push_ctx_git_changes "$head" "$config"
     return 0
   fi
   case "$sub" in
@@ -1733,6 +1739,20 @@ _push_ctx_git_effect() {
       name-rev|notes|pull|push|range-diff|reflog|reset|restore|revert|\
       rev-list|rev-parse|rm|shortlog|show|show-ref|status|submodule|\
       tag|verify-commit|verify-tag|version|whatchanged|worktree)
+      # Options that make git run a command taken from its arguments.
+      for ((j = j + 1; j < end; j++)); do
+        _push_token_static_value "$j" || continue
+        tok="$_PUSH_STATIC_VALUE"
+        case "$sub:$tok" in
+          fetch:--upload-pack*|pull:--upload-pack*|ls-remote:--upload-pack*|\
+            ls-remote:-u|ls-remote:-u?*|grep:-O*|grep:--open-files-in-pager*|\
+            submodule:foreach)
+            head=1
+            config=1
+            break
+            ;;
+        esac
+      done
       ;;
     stash)
       # `git stash branch <name>` creates and checks out a branch.
@@ -1747,7 +1767,8 @@ _push_ctx_git_effect() {
       for ((j = j + 1; j < end; j++)); do
         _push_token_static_value "$j" || { positional=2; break; }
         case "$_PUSH_STATIC_VALUE" in
-          --onto|-s|--strategy|-X|--strategy-option|-x|--exec) j=$((j + 1)) ;;
+          -x|--exec|-x?*|--exec=*) head=1; config=1; break ;;
+          --onto|-s|--strategy|-X|--strategy-option) j=$((j + 1)) ;;
           -*) ;;
           *) positional=$((positional + 1)) ;;
         esac
@@ -1857,10 +1878,31 @@ _push_ctx_git_effect() {
 # Is <name>=… an assignment whose effect outlives the segment and can redirect
 # git (repository, configuration, home) or cd (CDPATH)?
 _push_ctx_sensitive_assignment() {
-  case "$1" in
-    GIT_*=*|HOME=*|XDG_CONFIG_HOME=*|CDPATH=*|PWD=*|OLDPWD=*) return 0 ;;
+  local raw="$1" name value
+  [[ "$raw" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || return 1
+  name="${BASH_REMATCH[1]}"
+  value="${BASH_REMATCH[2]}"
+  case "$name" in
+    # Inert for where a push goes: prompts, tracing, identity.
+    GIT_TERMINAL_PROMPT|GIT_TRACE|GIT_TRACE_*|GIT_PROGRESS_DELAY|GIT_FLUSH|\
+      GIT_CURL_VERBOSE|GIT_REDACT_COOKIES|GIT_AUTHOR_*|GIT_COMMITTER_*|\
+      GIT_MERGE_AUTOEDIT|GIT_OPTIONAL_LOCKS|GIT_ADVICE)
+      return 1
+      ;;
+    GIT_SSH_COMMAND|GIT_SSH)
+      # A plain `ssh …` transport is inert; anything else runs a command.
+      [[ "$value" =~ ^[\"\']?ssh([[:space:]][^\;\&\|\`\$\(\)\<\>]*)?[\"\']?$ ]] && return 1
+      return 0
+      ;;
+    GIT_*|HOME|XDG_CONFIG_HOME|CDPATH|PWD|OLDPWD) return 0 ;;
   esac
   return 1
+}
+
+# Is the raw token at <index> an assignment word (any quoting)?
+_push_token_is_assignment_word() {
+  [[ "${_PUSH_TOKEN_TYPES[$1]:-}" == "word" &&
+    "${_PUSH_TOKEN_VALUES[$1]:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]
 }
 
 # Update the walk state for one segment that is not a git push.
@@ -1874,8 +1916,7 @@ _push_ctx_segment() {
   # Find the command word, skipping leading keywords and assignments.
   i="$start"
   while (( i < end )); do
-    if [[ "${_PUSH_TOKEN_TYPES[i]:-}" == "word" &&
-      "${_PUSH_TOKEN_VALUES[i]:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+    if _push_token_is_assignment_word "$i"; then
       if _push_ctx_sensitive_assignment "${_PUSH_TOKEN_VALUES[i]}"; then
         _PUSH_CTX_EVENT=1
         _push_ctx_set_unknown
@@ -1930,7 +1971,23 @@ _push_ctx_segment() {
       _push_ctx_union _PUSH_CTX_SEEN "${_PUSH_CTX_DIRS[@]}"
       return 0
       ;;
-    pushd|popd|eval|source|.|export|declare|typeset|readonly|local|unset|\
+    export)
+      # Exporting a name nothing here depends on is inert.
+      for ((i = i + 1; i < end; i++)); do
+        if _push_token_is_assignment_word "$i"; then
+          _push_ctx_sensitive_assignment "${_PUSH_TOKEN_VALUES[i]}" || continue
+        elif _push_token_unquoted_static_value "$i" &&
+          [[ "$_PUSH_STATIC_VALUE" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] &&
+          ! _push_ctx_sensitive_assignment "$_PUSH_STATIC_VALUE="; then
+          continue
+        fi
+        _PUSH_CTX_EVENT=1
+        _push_ctx_set_unknown
+        return 0
+      done
+      return 0
+      ;;
+    pushd|popd|eval|source|.|declare|typeset|readonly|local|unset|\
       shopt|enable|builtin|command|exec|alias|unalias|hash|trap|let|read|\
       mapfile|readarray|getopts)
       _PUSH_CTX_EVENT=1
@@ -1961,10 +2018,38 @@ _push_ctx_segment() {
       ;;
   esac
 
-  # git run directly or through any wrapper (`timeout`, `env`, `xargs`, …).
+  # A command the walk cannot see into may still run git or rewrite git's
+  # files: a quoted string naming git (`bash -c "git checkout main"`), a path
+  # into a `.git` directory (`> .git/HEAD`), or a dynamic word under a
+  # wrapper (`timeout 9 $G checkout main`).
+  local wrapper=0
+  case "$word" in
+    timeout|env|nice|nohup|stdbuf|xargs|sudo|ionice|chrt|taskset|flock|\
+      watch|unbuffer|doas|setsid|strace|ltrace|bash|sh|zsh|dash|ksh|fish)
+      wrapper=1
+      ;;
+  esac
+  for ((i = command_index + 1; i < end; i++)); do
+    if ! _push_token_static_value "$i"; then
+      (( wrapper == 0 )) || { _push_ctx_git_changes 1 1; return 0; }
+      continue
+    fi
+    if [[ "${_PUSH_TOKEN_QUOTES[i]:-}" != "unquoted" &&
+      "$_PUSH_STATIC_VALUE" =~ (^|[^A-Za-z0-9_.-])git([^A-Za-z0-9_-]|$) ]]; then
+      _push_ctx_git_changes 1 1
+      return 0
+    fi
+    if [[ "$_PUSH_STATIC_VALUE" =~ (^|/)\.git(/|$) ]]; then
+      _push_ctx_git_changes 1 1
+      return 0
+    fi
+  done
+
+  # git run directly or through any wrapper (`timeout`, `env`, `xargs`, …),
+  # by any path (`/usr/bin/git`).
   for ((i = command_index; i < end; i++)); do
     _push_token_unquoted_static_value "$i" || continue
-    case "$_PUSH_STATIC_VALUE" in
+    case "${_PUSH_STATIC_VALUE##*/}" in
       git)
         local at_command=0
         (( i == command_index )) && at_command=1
@@ -1997,8 +2082,11 @@ _push_ctx_push_dirs() {
   local -a dirs next
   (( _PUSH_CTX_UNKNOWN == 0 )) || return 2
   for ((j = start; j < git_index; j++)); do
+    if _push_token_is_assignment_word "$j"; then
+      _push_ctx_sensitive_assignment "${_PUSH_TOKEN_VALUES[j]}" && return 2
+      continue
+    fi
     _push_token_static_value "$j" || continue
-    _push_ctx_sensitive_assignment "$_PUSH_STATIC_VALUE" && return 2
     case "$_PUSH_STATIC_VALUE" in
       -C|-C?*|--chdir|--chdir=*|-H|--set-home|-i|--login|-u|-u?*|--unset|\
         --unset=*|--ignore-environment|-E|--preserve-env|--preserve-env=*)
@@ -2018,6 +2106,13 @@ _push_ctx_push_dirs() {
     fi
     _push_token_static_value "$j" || return 2
     case "$_PUSH_STATIC_VALUE" in
+      -c)
+        _push_token_static_value "$((j + 1))" || return 2
+        case "${_PUSH_STATIC_VALUE,,}" in
+          color.*|user.*|advice.*|i18n.*) j=$((j + 2)); continue ;;
+        esac
+        return 2
+        ;;
       -C)
         next=()
         for dir in "${dirs[@]}"; do
@@ -2028,7 +2123,7 @@ _push_ctx_push_dirs() {
         dirs=("${next[@]}")
         j=$((j + 2))
         ;;
-      -C?*|-c|-c?*|--git-dir|--git-dir=*|--work-tree|--work-tree=*|\
+      -C?*|-c?*|--git-dir|--git-dir=*|--work-tree|--work-tree=*|\
         --namespace|--namespace=*|--config-env|--config-env=*|--exec-path|\
         --exec-path=*|--super-prefix|--super-prefix=*)
         return 2
@@ -2066,11 +2161,12 @@ _push_dir_outside_repo() {
 }
 
 # Read the repository facts a push destination depends on. Returns 0 for a
-# readable repository with default push configuration, 1 when <dir> is
-# provably not a repository (a push there writes nothing), and 2 otherwise
-# (unreadable, or configuration that can remap the destination). Sets
-# _PUSH_FACT_BRANCH (empty when HEAD is detached) and _PUSH_FACT_ONBRANCH
-# (configuration that depends on the checked-out branch).
+# readable repository without remote push mappings, 1 when <dir> is provably
+# not a repository (a push there writes nothing), and 2 otherwise
+# (unreadable, or a mapping that can remap the destination). Sets
+# _PUSH_FACT_BRANCH (empty when HEAD is detached), _PUSH_FACT_PUSH_DEFAULT
+# (lowercased, `simple` when unset) and _PUSH_FACT_ONBRANCH (configuration
+# that depends on the checked-out branch).
 _push_dir_facts() {
   local dir="$1" out rc common head push_default remap line physical
   # `git -C ""` means the current directory — never the one meant here.
@@ -2081,6 +2177,7 @@ _push_dir_facts() {
   _PUSH_FACT_DIR="$dir"
   _PUSH_FACT_BRANCH=""
   _PUSH_FACT_ONBRANCH=0
+  _PUSH_FACT_PUSH_DEFAULT="simple"
   _PUSH_FACT_RC=2
   # GIT_CONFIG changes only what `git config` reads, never what push uses.
   if ! out=$(env -u GIT_CONFIG git -C "$dir" rev-parse --git-common-dir \
@@ -2117,8 +2214,14 @@ _push_dir_facts() {
       push.default)
         push_default="${line#push.default}"
         push_default="${push_default# }"
-        case "${push_default,,}" in
-          simple|current) ;;
+        _PUSH_FACT_PUSH_DEFAULT="${push_default,,}"
+        ;;
+      remote.*.mirror)
+        # git booleans: only an explicit false value is not a mirror. A key
+        # with no value (implicit true) prints no space, so `${line#* }` is
+        # the whole line and falls through to remap.
+        case "${line#* }" in
+          [Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]|0) ;;
           *) remap=1 ;;
         esac
         ;;
@@ -2166,19 +2269,33 @@ _push_contextual_refs() {
     else
       rc=$?
     fi
-    (( rc == 1 )) && continue
+    if (( rc == 1 )); then
+      # Not a repository now, but an earlier command may make it one before
+      # the push runs: a named source still writes its own name, anything
+      # read from the repository's state is unknown.
+      (( needs_branch == 0 )) || return 2
+      for spec in "$@"; do
+        printf '%s\n' "$spec"
+      done
+      continue
+    fi
     (( rc == 0 )) || return 2
     branch="$_PUSH_FACT_BRANCH"
-    if (( needs_branch == 1 )) && [[ -n "$_PUSH_CTX_BRANCH" ]]; then
-      # The recorded branch holds only where the checkout ran, and only when
-      # no configuration depends on which branch is checked out.
-      _push_ctx_branch_applies "$dir" || return 2
-      (( _PUSH_FACT_ONBRANCH == 0 )) || return 2
-      branch="$_PUSH_CTX_BRANCH"
-    fi
     if (( needs_branch == 1 )); then
+      if [[ -n "$_PUSH_CTX_BRANCH" ]]; then
+        # The recorded branch holds only where the checkout ran, and only when
+        # no configuration depends on which branch is checked out.
+        _push_ctx_branch_applies "$dir" || return 2
+        (( _PUSH_FACT_ONBRANCH == 0 )) || return 2
+        branch="$_PUSH_CTX_BRANCH"
+      fi
       [[ -n "$branch" ]] || return 2
     fi
+    case "$_PUSH_FACT_PUSH_DEFAULT" in
+      simple|current) ;;
+      matching|nothing) (( refless == 0 )) || return 2 ;;
+      *) return 2 ;;
+    esac
     (( refless == 1 )) && printf '%s\n' "$branch"
     for spec in "$@"; do
       [[ "$spec" == "HEAD" || "$spec" == "@" ]] && spec="$branch"
@@ -2193,7 +2310,8 @@ _push_contextual_refs() {
 # outside this list could be a bulk push or take a value, and is unknown.
 _push_option_is_known() {
   case "$1" in
-    --all|--branches|--mirror|--tags|--follow-tags|--no-follow-tags|\
+    --all|--branches|--mirror|--tags|--no-tags|--follow-tags|--no-follow-tags|\
+      --no-verbose|--no-quiet|--no-dry-run|--no-porcelain|\
       --delete|--dry-run|--porcelain|--force|--no-force|\
       --force-with-lease|--force-with-lease=*|--no-force-with-lease|\
       --force-if-includes|--no-force-if-includes|--atomic|--no-atomic|\
@@ -2295,6 +2413,7 @@ parse_push_target_refspec() {
           --all|--all=*|--branches|--branches=*) saw_all=1 ;;
           --mirror|--mirror=*) saw_mirror=1 ;;
           --tags|--tags=*) saw_tags_flag=1 ;;
+          --no-tags) saw_tags_flag=0 ;;
           --delete|-d) ;;
           --repo|-o|--push-option|--receive-pack|--exec)
             (( j + 1 < segment_end )) || { unknown=1; break; }
@@ -2694,13 +2813,13 @@ push_destination_url() {
     local branch
     branch=$(git -C "$repo_dir" symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=""
     if [[ -n "$branch" ]]; then
-      remote_name=$(git -C "$repo_dir" config --get "branch.${branch}.pushRemote" 2>/dev/null) || remote_name=""
+      remote_name=$(env -u GIT_CONFIG git -C "$repo_dir" config --get "branch.${branch}.pushRemote" 2>/dev/null) || remote_name=""
     fi
     if [[ -z "$remote_name" ]]; then
-      remote_name=$(git -C "$repo_dir" config --get remote.pushDefault 2>/dev/null) || remote_name=""
+      remote_name=$(env -u GIT_CONFIG git -C "$repo_dir" config --get remote.pushDefault 2>/dev/null) || remote_name=""
     fi
     if [[ -z "$remote_name" && -n "$branch" ]]; then
-      remote_name=$(git -C "$repo_dir" config --get "branch.${branch}.remote" 2>/dev/null) || remote_name=""
+      remote_name=$(env -u GIT_CONFIG git -C "$repo_dir" config --get "branch.${branch}.remote" 2>/dev/null) || remote_name=""
     fi
     [[ -n "$remote_name" ]] || remote_name="origin"
   fi

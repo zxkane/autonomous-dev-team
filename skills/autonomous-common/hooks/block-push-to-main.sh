@@ -163,8 +163,9 @@ if [[ -n "$push_dir" ]] && remote_operand=$(parse_push_remote_operand "$push_com
   target_url=$(push_destination_url "$push_dir" "$remote_operand") || target_url=""
 fi
 
-# Out of scope only when the destination is known. A remote with several push URLs is pushed to every one ([INV-152]), so each
-# URL must be out of scope (the anchor read fine and owns no such remote) or
+# Out of scope only when the destination is known. A remote with several push
+# URLs is pushed to every one ([INV-152]), so each URL must be out of scope
+# (the anchor read fine and owns no such remote) or
 # named in PUSH_ALLOWED_REMOTE_URLS — the explicit, auditable opt-out for a
 # destination that IS this project's own trunk but which an operator has
 # decided may be pushed directly (see autonomous.conf.example). It is
@@ -190,7 +191,10 @@ if [[ -n "$target_url" ]]; then
     (( anchor_owns_rc == 1 )) && continue
     url_allowed=0
     for _allowed in "${_allowed_list[@]}"; do
-      _allowed_canon=$(canonical_remote_url "$_allowed")
+      # Under `set -e` a failed canonicalization would exit 1, which agents
+      # treat as non-blocking; an entry that canonicalizes to nothing matches
+      # nothing instead.
+      _allowed_canon=$(canonical_remote_url "$_allowed") || _allowed_canon=""
       if [[ -n "$_allowed_canon" && "$url" == "$_allowed_canon" ]]; then
         url_allowed=1
         break

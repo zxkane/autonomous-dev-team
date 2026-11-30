@@ -237,8 +237,10 @@ block "$WT" "git checkout -b main && git push -u origin HEAD"
 block "$WT" "git checkout -b feat/y || true; git push -u origin HEAD"
 block "$WT" "git config remote.origin.push x:y && git push origin feat/x"
 mkdir -p "$TMPDIR/plain"
-# A directory provably outside every repository writes nothing. The proof
-# walks up for `.git`, so skip when the temp root has one above it.
+# A directory outside every repository now may become one before the push
+# runs (`cp -r …/.git`): a named source still writes its own name there, a
+# refspec-less push is unknown. The proof walks up for `.git`, so skip the
+# allow case when the temp root has one above it.
 under_git=0
 d="$TMPDIR"
 while [[ -n "$d" ]]; do
@@ -246,8 +248,10 @@ while [[ -n "$d" ]]; do
   d="${d%/*}"
 done
 [[ -f /.git/HEAD || -f /.git ]] && under_git=1
+block "$MAIN" "cd $TMPDIR/plain && git push"
+block "$MAIN" "cp -r $MAIN/.git $TMPDIR/plain/ && cd $TMPDIR/plain && git push"
 if (( under_git == 0 )); then
-  allow "$MAIN" "cd $TMPDIR/plain && git push"
+  allow "$MAIN" "cd $TMPDIR/plain && git push origin feat/x"
 else
   echo "  SKIP: $TMPDIR has a .git above it; non-repository case not provable here"
 fi
@@ -343,6 +347,46 @@ done
 allow "$WT" "git -c color.ui=always status && git push"
 allow "$WT" "git stash list && git push"
 allow "$WT" "timeout 60 npm test && git push"
+
+# Review round 3.
+echo "=== TC-PTC-23: quoted assignments, git running commands, hidden git ==="
+setup_pair
+for cmd in "GIT_DIR=\"$MAIN/.git\" git push" "GIT_DIR='$MAIN/.git' git push" \
+  "env GIT_DIR=\"$MAIN/.git\" git push" \
+  "GIT_CONFIG_COUNT=\"1\" GIT_CONFIG_KEY_0=\"remote.origin.push\" GIT_CONFIG_VALUE_0=\"refs/heads/feat/x:refs/heads/main\" git push origin feat/x" \
+  "HOME=\"$TMPDIR\" git push origin feat/x" \
+  "GIT_SSH_COMMAND=\"git checkout main; ssh\" git push" \
+  "git fetch -q --upload-pack=x origin && git push" "git ls-remote -u x origin && git push" \
+  "git grep -Ox hello && git push" "git submodule foreach -q true && git push" \
+  "git rebase -x make origin/main && git push" \
+  "bash -c \"git checkout main\" && git push" "sh -c 'git switch main'; git push" \
+  "echo 'ref: refs/heads/main' > .git/HEAD && git push" \
+  'timeout 9 $G checkout main && git push' "/usr/bin/git checkout main && git push"; do
+  block "$WT" "$cmd"
+done
+for cmd in "GIT_TERMINAL_PROMPT=0 git push origin feat/x" "GIT_TERMINAL_PROMPT=0 git push" \
+  "GIT_TRACE=1 git push origin feat/x" "export CI=true && git push origin feat/x" \
+  "GIT_SSH_COMMAND=\"ssh -i k\" git push" "git fetch origin && git push" \
+  "bash -c \"echo hi\" && git push" "git push --no-tags origin HEAD:refs/heads/feat/x" \
+  "git -c color.ui=never push origin HEAD"; do
+  allow "$WT" "$cmd"
+done
+block "$WT" "export GIT_DIR=$MAIN/.git && git push origin feat/x"
+
+echo "=== TC-PTC-24: push.default and mirror values that do not remap ==="
+setup_pair
+git -C "$MAIN" config push.default nothing
+allow "$WT" "git push origin feat/x"
+block "$WT" "git push"
+setup_pair
+git -C "$MAIN" config remote.origin.mirror false
+allow "$WT" "git push origin HEAD"
+git -C "$MAIN" config remote.origin.mirror 2
+block "$WT" "git push origin HEAD"
+
+echo "=== TC-PTC-25: an allowlist entry that canonicalizes to nothing still blocks ==="
+setup_pair
+PUSH_ALLOWED_REMOTE_URLS="/" block "$MAIN" "git push origin main"
 
 echo "=== TC-PTC-22: the parser survives set -eu when called directly ==="
 setup_pair

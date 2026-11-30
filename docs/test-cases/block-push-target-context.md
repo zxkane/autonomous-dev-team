@@ -25,7 +25,7 @@ anchor (`CLAUDE_PROJECT_DIR`) is the main checkout. "allow" = hook exit 0,
 | TC-PTC-11 | Quoted / escaped / dynamic `cd` and `git`, loops inside `{ }` and `if`, `eval`, `export` / `set -a` / `declare -x` / bare `GIT_DIR=`, `source` | block |
 | TC-PTC-12 | `heads/main`, `feat/x:heads/main`, `--mir`, `--bran` | block; `-uf`, `--force-with-lease=…` allow |
 | TC-PTC-13 | Session cwd is a symlink into another worktree: `cd .. && git push`; relative `cd` with `CDPATH` set | block; `git push origin HEAD` there allows |
-| TC-PTC-14 | `checkout -b` / `switch -c` then `push -u origin HEAD`, `config user.email`, `remote -v`, `submodule update`, `printf %s cd`, `symbolic-ref --short HEAD`, `config --get`, `npm test`, `FOO=1 make` before the push | allow; `checkout -b main`, a `checkout -b` that may not have run, a `remote.*` config write block; a push from a directory outside every repository allows (skipped when the temp root has a `.git` above it) |
+| TC-PTC-14 | `checkout -b` / `switch -c` then `push -u origin HEAD`, `config user.email`, `remote -v`, `submodule update`, `printf %s cd`, `symbolic-ref --short HEAD`, `config --get`, `npm test`, `FOO=1 make` before the push | allow; `checkout -b main`, a `checkout -b` that may not have run, a `remote.*` config write block; from a directory outside every repository a refspec-less push (and one after `cp -r …/.git` into it) blocks, a named source allows (skipped when the temp root has a `.git` above it) |
 | TC-PTC-15 | 30 distinct `cd` targets before a push | block within 5 s |
 | TC-PTC-16 | A remote whose second push URL is the project; a `pushInsteadOf` rewrite of a literal decoy URL; a push to a URL that is the anchor's own second push URL; `--push-opt ext origin main` with an external remote `ext` | block; an unrelated remote allows, a mixed URL set allows when the project URL is in `PUSH_ALLOWED_REMOTE_URLS`, `--` and `-o<value>` allow |
 | TC-PTC-17 | `cd <main> && false && cd <wt> && true \|\| git push`, the same ending in `; git push` | block |
@@ -34,8 +34,11 @@ anchor (`CLAUDE_PROJECT_DIR`) is the main checkout. "allow" = hook exit 0,
 | TC-PTC-20 | `push.default=upstream` with `GIT_CONFIG=/dev/null` in the hook's environment | block |
 | TC-PTC-21 | git run through `timeout` / `env` / `nice` / `nohup` / `stdbuf` / `time` / `xargs`; `time cd`; loops whose keyword sits in a push segment; `git -c core.fsmonitor=…`; `stash branch`; `remote -v set-url`; `set -P`; `printf -v`; `env -u HOME` / `--ignore-environment` on the push | block; `git -c color.ui=… status`, `stash list`, `timeout 60 npm test` before the push allow |
 | TC-PTC-22 | `parse_push_target_refspec` called directly under `set -eu` | completes and prints the destination |
+| TC-PTC-23 | Quoted `GIT_DIR="…"` / `GIT_CONFIG_*="…"` / `HOME="…"` prefixes, `GIT_SSH_COMMAND` running git, `--upload-pack`, `ls-remote -u`, `grep -O`, `submodule foreach`, `rebase -x`, `bash -c "git checkout main"`, `sh -c 'git switch main'`, `> .git/HEAD`, `timeout 9 $G checkout`, `/usr/bin/git checkout`, `export GIT_DIR=…` | block; `GIT_TERMINAL_PROMPT=0`, `GIT_TRACE=1`, `export CI=true`, `GIT_SSH_COMMAND="ssh -i k"`, `git fetch`, `bash -c "echo hi"`, `--no-tags`, `-c color.ui=never` on the push allow |
+| TC-PTC-25 | `PUSH_ALLOWED_REMOTE_URLS="/"` (canonicalizes to nothing) with a direct trunk push | block (exit 2, not 1) |
+| TC-PTC-24 | `push.default=nothing`: named source; `remote.origin.mirror=false`; `mirror=2` | allow, refspec-less blocks; allow; block |
 
-Against the hooks before this change: 59 pass, 108 fail. With the fix: 167 pass.
+Against the hooks before this change: 73 pass, 127 fail. With the fix: 200 pass.
 
 The `push.default=upstream` behavior was verified on git 2.53 against a local
 bare remote: `git push origin feat` moved `main` when `feat` tracked
