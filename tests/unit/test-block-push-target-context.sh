@@ -423,6 +423,20 @@ for cmd in 'git fetch -q --upl\oad-pack=x origin && git push' \
 done
 allow "$WT" "rm -f *.log && git push origin feat/x"
 allow "$WT" "ls * && git push origin feat/x"
+
+echo "=== TC-PTC-29: brace expansion, --root rebase, symbolic refs ==="
+setup_pair
+for cmd in "git rebase --root main && git push" "echo x > .{git,y}/HEAD && git push" \
+  "echo x >&2 2>.gi?/HEAD && git push" "git fetch --{upload-pack,x}=y origin && git push" \
+  "git symbolic-ref refs/heads/alias refs/heads/main && git push origin alias" \
+  "git update-ref refs/heads/alias HEAD && git push origin alias"; do
+  block "$WT" "$cmd"
+done
+git -C "$WT" symbolic-ref refs/heads/alias refs/heads/main
+block "$WT" "git push origin alias"
+block "$WT" "git push origin refs/heads/alias"
+allow "$WT" "git push origin feat/x"
+allow "$WT" "mkdir -p a/b && git push origin feat/x"
 block "$MAIN" "touch $TMPDIR/plain/x && cd $TMPDIR/plain && git push origin feat/x"
 
 echo "=== TC-PTC-22: the parser survives set -eu when called directly ==="

@@ -1750,8 +1750,9 @@ _push_ctx_git_effect() {
         tok="$_PUSH_PLAIN_WORD"
         case "$sub" in
           fetch|pull|ls-remote|grep|submodule)
-            if [[ "${_PUSH_TOKEN_VALUES[j]:-}" == *[\$\`]* ]] &&
-              [[ "${_PUSH_TOKEN_QUOTES[j]:-}" != "single" ]]; then
+            if [[ "${_PUSH_TOKEN_QUOTES[j]:-}" != "single" ]] &&
+              { [[ "${_PUSH_TOKEN_VALUES[j]:-}" == *[\$\`\{\}\*\?\[]* ]] ||
+                [[ "${_PUSH_TOKEN_UNSAFE[j]:-0}" != "0" ]]; }; then
               head=1
               config=1
               break
@@ -1778,17 +1779,20 @@ _push_ctx_git_effect() {
       fi
       ;;
     rebase)
-      # `git rebase <upstream> <branch>` checks out <branch> first.
+      # `git rebase <upstream> <branch>` (or `--root <branch>`) checks out
+      # <branch> first.
+      local root=0
       for ((j = j + 1; j < end; j++)); do
         _push_token_static_value "$j" || { positional=2; break; }
         case "$_PUSH_STATIC_VALUE" in
           -x|--exec|-x?*|--exec=*) head=1; config=1; break ;;
           --onto|-s|--strategy|-X|--strategy-option) j=$((j + 1)) ;;
+          --root) root=1 ;;
           -*) ;;
           *) positional=$((positional + 1)) ;;
         esac
       done
-      (( positional < 2 )) || head=1
+      (( positional + root < 2 )) || head=1
       ;;
     branch)
       for ((j = j + 1; j < end; j++)); do
@@ -1804,7 +1808,7 @@ _push_ctx_git_effect() {
         _push_token_static_value "$j" || { positional=2; break; }
         [[ "$_PUSH_STATIC_VALUE" == -* ]] || positional=$((positional + 1))
       done
-      (( positional < 2 )) || head=1
+      (( positional < 2 )) || { head=1; config=1; }
       ;;
     config)
       # Reads have no effect; so does setting a key no push depends on
@@ -1878,8 +1882,13 @@ _push_ctx_git_effect() {
       fi
       head=1
       ;;
-    bisect|update-ref)
+    bisect)
       head=1
+      ;;
+    update-ref)
+      # May create a symbolic or moved ref a named source then resolves to.
+      head=1
+      config=1
       ;;
     *)
       head=1
@@ -2123,8 +2132,14 @@ _push_ctx_segment() {
       _push_ctx_git_changes 1 1
       return 0
     fi
+    # Brace expansion (`.{git,x}/HEAD`) may produce any name.
+    if [[ "${_PUSH_TOKEN_QUOTES[i]:-}" != "single" && "$plain" == *'{'*'}'* ]] &&
+      [[ "$plain" == *'{'*,*'}'* || "$plain" == *'{'*..*'}'* ]]; then
+      _push_ctx_git_changes 1 1
+      return 0
+    fi
     [[ "$plain" == *[\*\?\[]* ]] || continue
-    IFS='/' read -r -a components <<<"${plain#*[<>=]}"
+    IFS='/' read -r -a components <<<"${plain//[<>=&|:]//}"
     for component in "${components[@]}"; do
       # A shell glob matches a leading dot only when written literally.
       # shellcheck disable=SC2053 # deliberate glob match against the word
@@ -2268,6 +2283,7 @@ _push_dir_facts() {
   _PUSH_FACT_BRANCH=""
   _PUSH_FACT_ONBRANCH=0
   _PUSH_FACT_PUSH_DEFAULT="simple"
+  _PUSH_FACT_SYMREFS=""
   _PUSH_FACT_RC=2
   # GIT_CONFIG changes only what `git config` reads, never what push uses.
   if ! out=$(env -u GIT_CONFIG git -C "$dir" rev-parse --git-common-dir \
@@ -2320,7 +2336,22 @@ _push_dir_facts() {
     esac
   done <<<"$out"
   (( remap == 0 )) || return 2
+  # Local branches that are symbolic refs: pushing one by name writes the
+  # branch it points to.
+  if ! _PUSH_FACT_SYMREFS=$(env -u GIT_CONFIG git -C "$dir" for-each-ref \
+    --format='%(if)%(symref)%(then)%(refname:short)%(end)' refs/heads 2>/dev/null); then
+    return 2
+  fi
   _PUSH_FACT_RC=0
+}
+
+# Is branch <name> one of the symbolic refs in _PUSH_FACT_SYMREFS?
+_push_fact_is_symref() {
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" && "$line" == "$1" ]] && return 0
+  done <<<"$_PUSH_FACT_SYMREFS"
+  return 1
 }
 
 # Is the physical form of <dir> one the recorded `checkout -b` ran in?
@@ -2389,6 +2420,10 @@ _push_contextual_refs() {
     (( refless == 1 )) && printf '%s\n' "$branch"
     for spec in "$@"; do
       [[ "$spec" == "HEAD" || "$spec" == "@" ]] && spec="$branch"
+      if [[ -n "$_PUSH_FACT_SYMREFS" ]] &&
+        _push_fact_is_symref "${spec#refs/heads/}"; then
+        return 2
+      fi
       printf '%s\n' "$spec"
     done
   done

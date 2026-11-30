@@ -10274,7 +10274,8 @@ models:
   (`/usr/bin/git`). A `cd` into a `.git` directory is unknown. Option and
   path checks compare each word with quotes and backslashes removed, match
   bundled short options (`-nO`, `-qu`), and treat a glob component that
-  could expand to `.git` (`.gi?`, `.*`) as one.
+  could expand to `.git` (`.gi?`, `.*`), or a brace expansion
+  (`.{git,x}`), as one.
 - **`export` of names nothing here depends on** (`export CI=true`), and
   assignments to inert git variables (`GIT_TERMINAL_PROMPT`, `GIT_TRACE*`,
   `GIT_AUTHOR_*`, …, and `GIT_SSH_COMMAND` / `GIT_SSH` whose value is `ssh`
@@ -10292,9 +10293,10 @@ however quoted, to any other `GIT_*`, `HOME`, `XDG_CONFIG_HOME`, `CDPATH`,
 option that changes the directory or the environment git reads (`env -C` /
 `-u` / `-i`, `sudo --chdir` / `-H` / `-i` / `-E`, `GIT_*=`, `HOME=`,
 `--git-dir`, `--work-tree`, `-c`, `--config-env`, a dynamic `-C`). A visible
-branch switch (`checkout`, `switch`, `bisect`, `update-ref`, `stash branch`,
-`branch -m` / `-c`, two-operand `rebase` / `symbolic-ref`, `gh pr checkout`)
-makes refspec-less and `HEAD` / `@` pushes unknown; any other git subcommand
+branch switch (`checkout`, `switch`, `bisect`, `stash branch`,
+`branch -m` / `-c`, two-operand or `--root` `rebase`, `gh pr checkout`) makes
+refspec-less and `HEAD` / `@` pushes unknown; `update-ref` and two-operand
+`symbolic-ref` also make named sources unknown; any other git subcommand
 (possibly an alias) also makes source-only refspecs unknown. A `for`,
 `while`, `until`, `select`, `case` or function definition anywhere in a
 command that also changes directory or branch makes every such destination
@@ -10310,7 +10312,8 @@ push unknown; any other value (`upstream`, `tracking`) makes every such
 destination unknown. Probes ignore `GIT_CONFIG`, which
 changes only what `git config` reads. With default configuration git writes a
 source-only refspec to its own name and a refspec-less push to the current
-branch. When git finds no repository and the directory's **physical** path is
+branch — unless that name is a local symbolic ref, which writes the branch it
+points to and is therefore unknown. When git finds no repository and the directory's **physical** path is
 provably outside every repository (no valid `.git` or bare layout up to `/`,
 no `GIT_DIR`), an earlier command could still make it one before the push
 runs: a named source keeps its own name there only when every earlier
@@ -10337,7 +10340,10 @@ agents treat as non-blocking.
 
 **Residual (deliberate)**: scripts and programs other than git can switch
 branches, rewrite configuration or push on their own; a static command guard
-cannot see inside them ([INV-17]). `sudo` without `-H` / `-i` may read another
+cannot see inside them ([INV-17]). The walk models the shell spellings listed
+above (quoting, backslashes, globs, braces, redirections); a construct it does
+not model — and an adversarial agent can always write one — is caught only by
+Layer 2, which reads the refs git actually sends. `sudo` without `-H` / `-i` may read another
 user's global configuration. Push commands inside quoted strings — `bash -c
 "git push …"`, `eval 'cd X && git push'` — were outside this parser before
 #569 and still are.
@@ -10369,6 +10375,6 @@ walk, `_push_dir_facts`, `_push_contextual_refs`, `_push_option_is_known`;
 which also tells the agent when a push was blocked because its destination
 could not be proven. Layer 2 reads git's pre-push stdin and is unaffected.
 **Status**: **ENFORCED**.
-**Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..28`, 228
-assertions; 134 of them fail against the hooks before this change), plus the
+**Test**: `tests/unit/test-block-push-target-context.sh` (`TC-PTC-01..29`, 238
+assertions; 142 of them fail against the hooks before this change), plus the
 unchanged `tests/unit/test-block-push-regex.sh` (410 assertions).
