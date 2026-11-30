@@ -2336,20 +2336,27 @@ _push_dir_facts() {
     esac
   done <<<"$out"
   (( remap == 0 )) || return 2
-  # Local branches that are symbolic refs: pushing one by name writes the
-  # branch it points to.
+  # Every symbolic ref under refs/: a named source that resolves to one
+  # writes the ref it points to.
   if ! _PUSH_FACT_SYMREFS=$(env -u GIT_CONFIG git -C "$dir" for-each-ref \
-    --format='%(if)%(symref)%(then)%(refname:short)%(end)' refs/heads 2>/dev/null); then
+    --format='%(if)%(symref)%(then)%(refname)%(end)' refs 2>/dev/null); then
     return 2
   fi
   _PUSH_FACT_RC=0
 }
 
-# Is branch <name> one of the symbolic refs in _PUSH_FACT_SYMREFS?
+# Could source <spec> resolve to one of the symbolic refs in
+# _PUSH_FACT_SYMREFS? Checks every full name git's ref lookup tries
+# (gitrevisions: <spec>, refs/<spec>, refs/tags/, refs/heads/,
+# refs/remotes/, refs/remotes/<spec>/HEAD).
 _push_fact_is_symref() {
-  local line
+  local spec="$1" line candidate
   while IFS= read -r line; do
-    [[ -n "$line" && "$line" == "$1" ]] && return 0
+    [[ -n "$line" ]] || continue
+    for candidate in "$spec" "refs/$spec" "refs/tags/$spec" "refs/heads/$spec" \
+      "refs/remotes/$spec" "refs/remotes/$spec/HEAD"; do
+      [[ "$line" == "$candidate" ]] && return 0
+    done
   done <<<"$_PUSH_FACT_SYMREFS"
   return 1
 }
@@ -2420,8 +2427,7 @@ _push_contextual_refs() {
     (( refless == 1 )) && printf '%s\n' "$branch"
     for spec in "$@"; do
       [[ "$spec" == "HEAD" || "$spec" == "@" ]] && spec="$branch"
-      if [[ -n "$_PUSH_FACT_SYMREFS" ]] &&
-        _push_fact_is_symref "${spec#refs/heads/}"; then
+      if [[ -n "$_PUSH_FACT_SYMREFS" ]] && _push_fact_is_symref "$spec"; then
         return 2
       fi
       printf '%s\n' "$spec"

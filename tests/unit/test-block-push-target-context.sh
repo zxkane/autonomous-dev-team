@@ -435,6 +435,10 @@ done
 git -C "$WT" symbolic-ref refs/heads/alias refs/heads/main
 block "$WT" "git push origin alias"
 block "$WT" "git push origin refs/heads/alias"
+block "$WT" "git push origin heads/alias"
+git -C "$WT" symbolic-ref refs/tags/talias refs/heads/main
+block "$WT" "git push origin talias"
+block "$WT" "git push origin tags/talias"
 allow "$WT" "git push origin feat/x"
 allow "$WT" "mkdir -p a/b && git push origin feat/x"
 block "$MAIN" "touch $TMPDIR/plain/x && cd $TMPDIR/plain && git push origin feat/x"
