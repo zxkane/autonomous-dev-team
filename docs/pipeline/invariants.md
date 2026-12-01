@@ -10490,3 +10490,65 @@ data for known data-only commands, still fail-safe for unknown ones).
 assertions; 95 of them fail against the hooks before this change), plus the
 unchanged `test-block-push-regex.sh` (410) and
 `test-block-push-target-context.sh` (252).
+
+## INV-154: the workflow hooks run under macOS's /bin/bash 3.2
+
+_Triage (issue #236): [machine-checked: tests/unit/test-hooks-bash32.sh]_
+
+**Rule**: every file in `skills/autonomous-common/hooks/` is a `#!/bin/bash`
+script, and on macOS `/bin/bash` is bash 3.2.57. The hooks therefore use only
+syntax and builtins bash 3.2 has. Not allowed: extglob groups (`+(…)`, `@(…)`,
+`!(…)`, `?(…)`, `*(…)`) in a file that does not run `shopt -s extglob` itself
+(bash ≥ 4.1 enables extglob inside `[[ ]]` implicitly, bash 3.2 reports a
+syntax error); `${v,,}` / `${v^^}` (use `_push_lower`, which goes through
+`tr`); namerefs (`local -n`); associative arrays and `declare -l/-u/-g`;
+`mapfile` / `readarray` (use a `while IFS= read -r` loop); negative
+subscripts (`unset 'a[-1]'`); `[[ -v`; `wait -n`; `${v@Q}`-style transforms;
+`{fd}>` redirections; globstar; `printf '%(…)T'`; `BASHPID` / `EPOCH*`. bash
+3.2's `printf %b` has no `\u` / `\U`, so decoded code points go through octal.
+An array that may be empty is expanded as `${a[@]+"${a[@]}"}` where the
+caller can run with `set -u` (bash < 4.4 treats an empty `"${a[@]}"` as
+unset). A global pattern substitution (`${v//x/y}`) is quadratic in its
+match count on bash 3.2, so one applied to whole command text that can be
+large goes through a single `tr` pass above 2048 bytes: in
+`_conservative_shell_text_contains_git_operation` nine such substitutions
+took 69 s on a 20 KB heredoc (0.4 s after; Claude Code's default hook
+timeout is 60 s).
+
+A hook that fails to parse exits 2, which Claude Code treats as a block, so
+one bash-4 construct in a sourced library blocks every agent command on macOS.
+Worse, runtime-only constructs fail silently: before this rule
+`unset '_out[-1]'` did nothing on bash 3.2, so a destination spelled
+`github.com/<owner>/../<owner>/<repo>` no longer compared equal to this
+project and its trunk push was allowed ([INV-148]); and `$'\u006f'` stayed
+the literal text `\u006f` (bash 3.2's `%b` has no `\u`), so
+`git c$'\u006f'mmit` was not seen as a commit.
+
+**Enforcement**: `test-hooks-bash32.sh` has a static guard over the hook
+files and `scripts/session-knowledge.sh` (which `check-session-knowledge.sh`
+runs), self-checked line by line against fixtures, and runtime cases that run
+every hook under `$HOOK_BASH`, failing on any bash interpreter error on
+stderr. The hermetic unit job runs it on bash 5. The `Hermetic / Hooks under
+bash 3.2` job runs it again through `tests/e2e/run-hooks-bash32.sh`, inside
+the digest-pinned `bash:3.2` image with `/bin/bash` pointed at its bash 3.2
+and `REQUIRE_BASH32=1`, together with the 15 hook suites (push, commit, edit
+path, state, completion and knowledge hooks). Their wall-clock budgets are
+scaled by `HOOK_BUDGET_SCALE=3` there, and a no-op `gh` stands in for the
+runner's GitHub CLI; every decision they assert is unchanged.
+
+**Residual (deliberate)**: bash 3.2 runs the hooks 2–3× slower, so budgets are
+enforced at their nominal values only on bash 5. The static guard does not
+cover the installer scripts in `skills/autonomous-common/scripts/`; it treats a
+whole file as extglob-enabled when the file runs `shopt -s extglob` anywhere,
+and recognises regular expressions (`=~`, awk `~ /…/`, `*_re=` / `*_regex=`
+variables) by line, so an extglob on such a line is left to the runtime cases.
+Empty-array expansion under `set -u` is checked only at runtime. The image is
+Alpine with GNU coreutils, gawk and busybox, so the lane tests bash 3.2, not
+macOS's BSD userland (`sed`, `readlink -f`, `date`); its Alpine packages are
+not pinned.
+
+**Status**: **ENFORCED**.
+**Test**: `tests/unit/test-hooks-bash32.sh` (`TC-B32-001..006`) and
+`tests/e2e/run-hooks-bash32.sh` (`HOOKS-BASH32-SUMMARY pass=16 fail=0`).
+Against the hooks before this change, under bash 3.2, `test-hooks-bash32.sh`
+fails 31 of its 78 checks and 6 more of the hook suites fail.

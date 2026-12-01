@@ -167,6 +167,27 @@ jobs:
             exit 1
           }
 
+  # Hooks under macOS's /bin/bash 3.2 (issue #575, INV-154): the hook unit
+  # suites run again inside the pinned bash:3.2 image with /bin/bash pointed at
+  # its bash 3.2, so bash-4-only syntax fails here instead of blocking every
+  # agent command on macOS. A separate job because bash 3.2 takes ~12 min for
+  # these suites, which would otherwise lengthen the unit job. Pulls the public
+  # image and Alpine packages; no credentials.
+  hermetic-hooks-bash32:
+    name: Hermetic / Hooks under bash 3.2
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: hook suites under bash 3.2 (macOS system bash)
+        run: |
+          out=$(bash tests/e2e/run-hooks-bash32.sh) || true
+          echo "$out"
+          echo "$out" | grep -q 'HOOKS-BASH32-SUMMARY pass=16 fail=0' || {
+            echo "::error::hook suites did not all pass under bash 3.2"
+            exit 1
+          }
+
   # Executable-spec gate (INV-80, #236): the issue-label state machine is encoded
   # in docs/pipeline/transitions.json; the mermaid diagram is GENERATED from it,
   # and every guard/action + every dispatcher label-write must be declared. This
@@ -285,7 +306,9 @@ jobs:
             skills/autonomous-common/hooks/lib-push.sh \
             skills/autonomous-common/hooks/install-git-pre-push.sh \
             skills/autonomous-common/scripts/install-claude-hooks.sh \
-            skills/autonomous-common/scripts/install-project-hooks.sh
+            skills/autonomous-common/scripts/install-project-hooks.sh \
+            tests/unit/test-hooks-bash32.sh \
+            tests/e2e/run-hooks-bash32.sh
 
       # Shell-idiom ratchet ([INV-130]): no growth of unguarded nullable-jq
       # `.body` string-ops or unjustified `|| true`/`|| echo` swallows vs the

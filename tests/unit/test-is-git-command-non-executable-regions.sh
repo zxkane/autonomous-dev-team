@@ -4,6 +4,12 @@
 
 set -uo pipefail
 
+# HOOK_BUDGET_SCALE multiplies the wall-clock budgets below (default 1). The
+# bash 3.2 lane (tests/e2e/run-hooks-bash32.sh) sets it, since bash 3.2 runs
+# the hooks 2-3x slower; the decisions asserted are unchanged.
+BUDGET_SCALE="${HOOK_BUDGET_SCALE:-1}"
+[[ "$BUDGET_SCALE" =~ ^[1-9][0-9]*$ ]] || BUDGET_SCALE=1
+
 PASS=0
 FAIL=0
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -112,7 +118,7 @@ assert_large_heredoc_bounded() {
   local rc
 
   # shellcheck disable=SC2016
-  if timeout 2 bash -c '
+  if timeout "$((2 * BUDGET_SCALE))" bash -c '
     source "$1"
     payload=$(
       printf "cat <<EOF\n"
@@ -145,7 +151,7 @@ assert_large_ambiguous_hook_bounded() {
 
   output=$(
     cd "$REPO_A" &&
-      printf '%s' "$payload" | timeout 5 bash "$HOOK" 2>&1
+      printf '%s' "$payload" | timeout "$((5 * BUDGET_SCALE))" bash "$HOOK" 2>&1
   )
   rc=$?
   if [[ "$rc" -eq "$expected" ]]; then
@@ -162,7 +168,7 @@ assert_dense_detector_bounded() {
   local budget="${4:-5}"
   local rc
 
-  if timeout "$budget" bash -c '
+  if timeout "$((budget * BUDGET_SCALE))" bash -c '
     source "$1"
     if is_git_command commit "$2"; then
       actual=0
@@ -188,7 +194,7 @@ assert_hook_bounded_rc() {
   payload=$(jq -cn --arg command "$command" '{tool_input:{command:$command}}')
   output=$(
     cd "$REPO_A" &&
-      printf '%s' "$payload" | timeout "$budget" bash "$HOOK" 2>&1
+      printf '%s' "$payload" | timeout "$((budget * BUDGET_SCALE))" bash "$HOOK" 2>&1
   )
   rc=$?
   if [[ "$rc" -eq "$expected" ]]; then

@@ -198,7 +198,6 @@ parse_edit_file_operations() {
 
       local line operation candidate
       local begun=0 ended=0 found=0 malformed=0
-      declare -A seen=()
       local -a operation_records=()
       while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
@@ -253,12 +252,14 @@ parse_edit_file_operations() {
           continue
         fi
 
-        local record_key="${operation}"$'\034'"${candidate}"
-        if [[ ! ${seen["$record_key"]+present} ]]; then
-          seen["$record_key"]=1
-          operation_records+=("${operation}"$'\t'"${candidate}")
-          found=1
-        fi
+        # A candidate holds no tab or newline, so the record itself is a
+        # unique key (bash 3.2 has no associative arrays).
+        local record="${operation}"$'\t'"${candidate}" existing
+        for existing in ${operation_records[@]+"${operation_records[@]}"}; do
+          [[ "$existing" == "$record" ]] && continue 2
+        done
+        operation_records+=("$record")
+        found=1
       done <<< "$command"
 
       if (( begun == 0 || ended == 0 || found == 0 || malformed == 1 )); then
@@ -281,11 +282,13 @@ parse_edit_file_paths() {
 
   records=$(parse_edit_file_operations "$json_input") || return 1
 
-  declare -A seen=()
+  # Newline-delimited set: each record is one line, so a path holds no
+  # newline (bash 3.2 has no associative arrays).
+  local seen=$'\n'
   while IFS=$'\t' read -r operation file_path; do
     [[ -z "$operation" || -z "$file_path" ]] && continue
-    if [[ ! ${seen["$file_path"]+present} ]]; then
-      seen["$file_path"]=1
+    if [[ "$seen" != *$'\n'"$file_path"$'\n'* ]]; then
+      seen+="$file_path"$'\n'
       printf '%s\n' "$file_path"
     fi
   done <<< "$records"
@@ -993,15 +996,26 @@ _conservative_shell_text_contains_git_operation() {
   local command="$2"
   local backtick='`'
 
-  command="${command//\"/ }"
-  command="${command//\'/ }"
-  command="${command//$backtick/ }"
-  command="${command//\(/ }"
-  command="${command//\)/ }"
-  command="${command//\{/ }"
-  command="${command//\}/ }"
-  command="${command//\[/ }"
-  command="${command//\]/ }"
+  # Blank " ' ` ( ) { } [ ]. `${command//x/ }` is quadratic in the match count
+  # on bash 3.2 (seconds on a 13 KB heredoc, [INV-154]), so large text takes
+  # one linear tr pass; short text, the common case, avoids the fork. Octal
+  # escapes keep `[`/`]` out of tr's class syntax; the `x` sentinel keeps
+  # trailing newlines.
+  if (( ${#command} >= 2048 )); then
+    command=$(printf '%sx' "$command" |
+      LC_ALL=C tr '\042\047\140\050\051\173\175\133\135' '         ')
+    command="${command%x}"
+  else
+    command="${command//\"/ }"
+    command="${command//\'/ }"
+    command="${command//$backtick/ }"
+    command="${command//\(/ }"
+    command="${command//\)/ }"
+    command="${command//\{/ }"
+    command="${command//\}/ }"
+    command="${command//\[/ }"
+    command="${command//\]/ }"
+  fi
   _git_command_tokens_contain_operation "$operation" "$command"
 }
 
@@ -1822,7 +1836,9 @@ _resolve_git_command_tokenize() {
                 if (( codepoint == 0 )); then
                   ansi_segment_truncated=1
                 elif (( codepoint <= 127 && ansi_segment_truncated == 0 )); then
-                  printf -v decoded '%b' "\\$next$digits"
+                  # Decode through octal: bash 3.2's `%b` has no \u or \U.
+                  printf -v decoded '%o' "$codepoint"
+                  printf -v decoded '%b' "\\0$decoded"
                   value+="$decoded"
                 elif [[ "$next" == "U" ]] &&
                   (( codepoint >= 2147483648 )); then

@@ -9,6 +9,12 @@
 
 set -uo pipefail
 
+# HOOK_BUDGET_SCALE multiplies the wall-clock budgets below (default 1). The
+# bash 3.2 lane (tests/e2e/run-hooks-bash32.sh) sets it, since bash 3.2 runs
+# the hooks 2-3x slower; the decisions asserted are unchanged.
+BUDGET_SCALE="${HOOK_BUDGET_SCALE:-1}"
+[[ "$BUDGET_SCALE" =~ ^[1-9][0-9]*$ ]] || BUDGET_SCALE=1
+
 PASS=0
 FAIL=0
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -76,7 +82,7 @@ run_hook_bounded() {
   local cmd="$1" budget="${2:-5}"
   (
     cd "$TMPDIR/repo" &&
-      CLAUDE_PROJECT_DIR="$TMPDIR/repo" timeout "$budget" bash "$HOOK" \
+      CLAUDE_PROJECT_DIR="$TMPDIR/repo" timeout "$((budget * BUDGET_SCALE))" bash "$HOOK" \
         <<<"$(hook_input "$cmd")"
   )
   echo $?
