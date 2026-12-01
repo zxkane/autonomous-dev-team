@@ -11,6 +11,12 @@
 
 set -uo pipefail
 
+# HOOK_BUDGET_SCALE multiplies the wall-clock budgets below (default 1). The
+# bash 3.2 lane (tests/e2e/run-hooks-bash32.sh) sets it, since bash 3.2 runs
+# the hooks 2-3x slower; the decisions asserted are unchanged.
+BUDGET_SCALE="${HOOK_BUDGET_SCALE:-1}"
+[[ "$BUDGET_SCALE" =~ ^[1-9][0-9]*$ ]] || BUDGET_SCALE=1
+
 PASS=0
 FAIL=0
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -42,7 +48,7 @@ setup_pair() {
 hook_rc() {
   local cmd="$1" cwd="$2"
   (cd "$cwd" && jq -nc --arg c "$cmd" '{tool_input:{command:$c}}' |
-    CLAUDE_PROJECT_DIR="$MAIN" timeout 10 bash "$HOOK" >/dev/null 2>&1)
+    CLAUDE_PROJECT_DIR="$MAIN" timeout "$((10 * BUDGET_SCALE))" bash "$HOOK" >/dev/null 2>&1)
   echo $?
 }
 
@@ -196,7 +202,7 @@ for ((i = 0; i < 400; i++)); do many+="bash -c ':'; "; done
 start=$(date +%s)
 rc=$(hook_rc "${many}git push origin feat/x" "$WT")
 elapsed=$(( $(date +%s) - start ))
-if [[ "$rc" == 0 ]] && (( elapsed <= 5 )); then
+if [[ "$rc" == 0 ]] && (( elapsed <= 5 * BUDGET_SCALE )); then
   echo "  PASS: 400 no-op nested shells → allowed in ${elapsed}s"
   PASS=$((PASS + 1))
 else
@@ -240,7 +246,7 @@ for ((i = 0; i < 440; i++)); do cmdlist+="sh -c :; "; done
 start=$(date +%s)
 rc=$(hook_rc "${cmdlist}git push origin main" "$MAIN")
 elapsed=$(( $(date +%s) - start ))
-if [[ "$rc" == 2 ]] && (( elapsed <= 5 )); then
+if [[ "$rc" == 2 ]] && (( elapsed <= 5 * BUDGET_SCALE )); then
   echo "  PASS: 440 no-op shells + trunk push → blocked in ${elapsed}s"
   PASS=$((PASS + 1))
 else
@@ -252,7 +258,7 @@ for ((i = 0; i < 150; i++)); do cmdlist+='eval "$(echo true)"; '; done
 start=$(date +%s)
 rc=$(hook_rc "${cmdlist}git push origin main" "$MAIN")
 elapsed=$(( $(date +%s) - start ))
-if [[ "$rc" == 2 ]] && (( elapsed <= 5 )); then
+if [[ "$rc" == 2 ]] && (( elapsed <= 5 * BUDGET_SCALE )); then
   echo "  PASS: 150 eval substitutions + trunk push → blocked in ${elapsed}s"
   PASS=$((PASS + 1))
 else
@@ -267,7 +273,7 @@ for ((i = 0; i < 40; i++)); do long+="bash -c 'echo $i'; "; done
 start=$(date +%s)
 rc=$(hook_rc "${long}git push origin feat/x" "$WT")
 elapsed=$(( $(date +%s) - start ))
-if [[ "$rc" == 0 ]] && (( elapsed <= 5 )); then
+if [[ "$rc" == 0 ]] && (( elapsed <= 5 * BUDGET_SCALE )); then
   echo "  PASS: 40 nested shells → allowed in ${elapsed}s"
   PASS=$((PASS + 1))
 else

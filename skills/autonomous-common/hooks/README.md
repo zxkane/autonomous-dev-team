@@ -65,6 +65,12 @@ IDEs without hook support (Cursor, Windsurf, etc.) rely on skill instructions fo
 | `lib.sh` | Library | N/A | Shared utility functions |
 | `state-manager.sh` | Library | N/A | Workflow state management |
 
+The hooks are `#!/bin/bash` scripts and must run under macOS's system bash
+3.2: no extglob without `shopt -s extglob`, `${v,,}`, `local -n`, `mapfile`,
+associative arrays, or negative subscripts (INV-154). CI runs the hook suites
+inside a `bash:3.2` image (`tests/e2e/run-hooks-bash32.sh`), and
+`tests/unit/test-hooks-bash32.sh` rejects these constructs statically.
+
 ## Optional Session Knowledge
 
 The separate `session-knowledge.sh` helper uses private receipts under the common

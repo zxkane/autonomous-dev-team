@@ -9,6 +9,20 @@
 #
 # This file is sourced, not executed. No `set -e` (caller controls exit
 # semantics).
+#
+# Bash 3.2 compatible: macOS runs these `#!/bin/bash` hooks with its system
+# bash 3.2, so no extglob patterns, `${v,,}`, `local -n`, `mapfile`, negative
+# subscripts, or associative arrays ([INV-154]; guarded by
+# tests/unit/test-hooks-bash32.sh).
+
+# _push_lower <text> — set _PUSH_LOWER to <text> with ASCII letters in lower
+# case (git config keys and host names fold ASCII only). The `x` sentinel
+# keeps trailing newlines that command substitution would strip; LC_ALL=C
+# makes GNU and BSD tr agree and stops BSD tr rejecting invalid UTF-8.
+_push_lower() {
+  _PUSH_LOWER=$(printf '%sx' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  _PUSH_LOWER="${_PUSH_LOWER%x}"
+}
 
 # ---------------------------------------------------------------------------
 # parse_push_target_refspec <command>
@@ -1582,14 +1596,21 @@ _push_ctx_set_unknown() {
 }
 
 # _push_ctx_union <array-name> <dir>... — add directories to the named array,
-# skipping duplicates. Past the cap the state becomes unknown.
+# skipping duplicates. Past the cap the state becomes unknown. Bash 3.2 has
+# no `local -n`, so the array is copied in and written back by name; the
+# names are fixed internal identifiers, never caller input.
 _push_ctx_union() {
   local name="$1" dir have
+  local -a _arr=()
   shift
-  local -n _arr="$name"
+  case "$name" in
+    _PUSH_CTX_DIRS|_PUSH_CTX_SEEN) ;;
+    *) return 1 ;;
+  esac
   (( _PUSH_CTX_UNKNOWN == 0 )) || return 0
+  eval '_arr=(${'"$name"'[@]+"${'"$name"'[@]}"})'
   for dir in "$@"; do
-    for have in "${_arr[@]}"; do
+    for have in ${_arr[@]+"${_arr[@]}"}; do
       [[ "$have" == "$dir" ]] && continue 2
     done
     _arr+=("$dir")
@@ -1598,6 +1619,7 @@ _push_ctx_union() {
       return 0
     fi
   done
+  eval "$name"'=(${_arr[@]+"${_arr[@]}"})'
 }
 
 # A branch created by `checkout -b` holds only while its and-or list is
@@ -1618,7 +1640,7 @@ _push_ctx_forget_branch() {
 # runs in a subshell. A `( … )` subshell restores the state it was entered
 # with. A `)` with no open `(` belongs to a `case` pattern.
 _push_ctx_operator() {
-  local op="$1" top
+  local op="$1" top line
   case "$op" in
     '&&') ;;
     '||'|'|'|'|&')
@@ -1638,8 +1660,14 @@ _push_ctx_operator() {
       top=$(( ${#_PUSH_CTX_STACK_OR[@]} - 1 ))
       (( top >= 0 )) || return 0
       if (( _PUSH_CTX_UNKNOWN == 0 )); then
-        mapfile -t _PUSH_CTX_DIRS <<<"${_PUSH_CTX_STACK_DIRS[top]}"
-        mapfile -t _PUSH_CTX_SEEN <<<"${_PUSH_CTX_STACK_SEEN[top]}"
+        _PUSH_CTX_DIRS=()
+        _PUSH_CTX_SEEN=()
+        while IFS= read -r line; do
+          _PUSH_CTX_DIRS+=("$line")
+        done <<<"${_PUSH_CTX_STACK_DIRS[top]}"
+        while IFS= read -r line; do
+          _PUSH_CTX_SEEN+=("$line")
+        done <<<"${_PUSH_CTX_STACK_SEEN[top]}"
       fi
       _PUSH_CTX_OR="${_PUSH_CTX_STACK_OR[top]}"
       unset '_PUSH_CTX_STACK_DIRS[top]' '_PUSH_CTX_STACK_SEEN[top]' \
@@ -1731,7 +1759,8 @@ _push_ctx_git_effect() {
         # A one-shot override is inert only for display/identity keys; others
         # (core.fsmonitor, diff.external, …) can run commands.
         key=""
-        _push_token_static_value "$((j + 1))" && key="${_PUSH_STATIC_VALUE,,}"
+        _push_token_static_value "$((j + 1))" && _push_lower "$_PUSH_STATIC_VALUE" &&
+          key="$_PUSH_LOWER"
         case "$key" in
           color.*|user.*|advice.*|i18n.*) ;;
           *) head=1; config=1 ;;
@@ -1846,11 +1875,12 @@ _push_ctx_git_effect() {
           --local|--worktree|--global|--system|set|--add|--replace-all) ;;
           -*) break ;;
           *)
-            case "${tok,,}" in
+            _push_lower "$tok"
+            case "$_PUSH_LOWER" in
               color.*|user.*|advice.*|i18n.*|commit.*|format.*|log.*|merge.*|\
                 pull.*|rerere.*|status.*|diff.*) config=0 ;;
             esac
-            [[ "${tok,,}" == diff.external || "${tok,,}" == diff.*.command ]] &&
+            [[ "$_PUSH_LOWER" == diff.external || "$_PUSH_LOWER" == diff.*.command ]] &&
               config=1
             break
             ;;
@@ -1964,7 +1994,8 @@ _push_ctx_ssh_command_is_inert() {
       value) expect=""; continue ;;
       option)
         key="${word%%=*}"
-        case "${key,,}" in
+        _push_lower "$key"
+        case "$_PUSH_LOWER" in
           identitiesonly|stricthostkeychecking|userknownhostsfile|batchmode|\
             connecttimeout|identityfile|port|user|serveraliveinterval|\
             serveralivecountmax|loglevel|connectionattempts) expect=""; continue ;;
@@ -2255,7 +2286,8 @@ _push_ctx_push_dirs() {
     case "$_PUSH_STATIC_VALUE" in
       -c)
         _push_token_static_value "$((j + 1))" || return 2
-        case "${_PUSH_STATIC_VALUE,,}" in
+        _push_lower "$_PUSH_STATIC_VALUE"
+        case "$_PUSH_LOWER" in
           color.*|user.*|advice.*|i18n.*) j=$((j + 2)); continue ;;
         esac
         return 2
@@ -2361,7 +2393,8 @@ _push_dir_facts() {
       push.default)
         push_default="${line#push.default}"
         push_default="${push_default# }"
-        _PUSH_FACT_PUSH_DEFAULT="${push_default,,}"
+        _push_lower "$push_default"
+        _PUSH_FACT_PUSH_DEFAULT="$_PUSH_LOWER"
         ;;
       remote.*.mirror)
         # git booleans: only an explicit false value is not a mirror. A key
@@ -3717,7 +3750,7 @@ canonical_remote_url() {
   # An IPv6 literal's colons live inside brackets and are not this separator.
   if [[ "$host_segment" == *:* && "$host_segment" != *]* ]]; then
     local after_colon="${host_segment#*:}"
-    if [[ "$after_colon" != +([0-9]) ]]; then
+    if [[ -z "$after_colon" || "$after_colon" == *[!0-9]* ]]; then
       # `host:/path` and `host:path` address the same repository — the slash
       # normalization below removes the difference.
       path="${after_colon}/${path}"
@@ -3726,8 +3759,11 @@ canonical_remote_url() {
   fi
 
   # Port (`host:2222`) — host segment only. An IPv6 literal keeps its brackets,
-  # so its inner colons are never confused with a port separator.
-  if [[ "$host_segment" == *]:+([0-9]) || ( "$host_segment" != *]* && "$host_segment" == *:+([0-9]) ) ]]; then
+  # so its inner colons are never confused with a port separator. Digit
+  # checks use `*[!0-9]*`, not extglob, which bash 3.2 cannot parse here.
+  local port="${host_segment##*:}" before_port="${host_segment%:*}"
+  if [[ "$host_segment" == *:* && -n "$port" && "$port" != *[!0-9]* ]] &&
+    [[ "$before_port" == *"]" || "$host_segment" != *"]"* ]]; then
     host_segment="${host_segment%:*}"
   fi
 
@@ -3752,7 +3788,7 @@ canonical_remote_url() {
     for _s in "${_segs[@]}"; do
       case "$_s" in
         .|"") ;;
-        ..) [[ ${#_out[@]} -gt 0 ]] && unset '_out[-1]' ;;
+        ..) [[ ${#_out[@]} -gt 0 ]] && unset "_out[$((${#_out[@]} - 1))]" ;;
         *) _out+=("$_s") ;;
       esac
     done
@@ -3762,7 +3798,8 @@ canonical_remote_url() {
 
   # Lowercase BEFORE stripping `.git` so `.GIT` is removed too. `.wiki` is never
   # touched — that is what keeps a wiki a distinct destination ([INV-148]).
-  url="${host_segment,,}${path:+/${path,,}}"
+  _push_lower "${host_segment}${path:+/${path}}"
+  url="$_PUSH_LOWER"
   url="${url%.git}"
   while [[ "$url" == */ ]]; do url="${url%/}"; done
 

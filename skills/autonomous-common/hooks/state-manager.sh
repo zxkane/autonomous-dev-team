@@ -79,7 +79,10 @@ mark_action() {
 
   # If no files provided, use staged files for commit-related actions
   if [[ ${#files[@]} -eq 0 ]]; then
-    mapfile -t files < <(get_staged_files)
+    local staged
+    while IFS= read -r staged; do
+      files+=("$staged")
+    done < <(get_staged_files)
   fi
 
   # Create JSON (with or without jq)
