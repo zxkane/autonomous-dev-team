@@ -39,6 +39,8 @@ After `npx skills add`, run the installer for your coding agent once from the pr
 
 Each installer wires up the workflow hooks at the **project scope**, so they fire on every shell command in the repo — not only when an autonomous-* skill is explicitly loaded. Without this, the hook commands declared in skill frontmatter only run while a skill is active in the conversation, which is the regression that closed #68.
 
+The Claude hook commands — those `install-claude-hooks.sh` writes and those in the `autonomous-dev` / `autonomous-review` frontmatter — resolve each hook at run time: `$CLAUDE_PROJECT_DIR/hooks/<name>` when that file exists, otherwise the user-scope `~/.agents/skills/autonomous-common/hooks/<name>` (when `HOME` is absolute), otherwise nothing (exit 0). A skill activated in a directory without `hooks/` (a non-git workspace) therefore runs the user-scope hooks instead of failing with `not found` on every tool call and Stop (#577). Only the `~/.agents/skills` user-scope layout is searched. See INV-155 in `docs/pipeline/invariants.md`.
+
 For the per-agent schema mapping reference, see [`docs/cross-agent-hooks.md`](https://github.com/zxkane/autonomous-dev-team/blob/main/docs/cross-agent-hooks.md).
 
 ### Project-side `scripts/` and `hooks/` symlinks

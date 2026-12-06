@@ -16,61 +16,61 @@ hooks:
     - matcher: "Bash"
       hooks:
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/block-push-to-main.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/block-push-to-main.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/block-push-to-main.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 5
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/block-commit-outside-worktree.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/block-commit-outside-worktree.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/block-commit-outside-worktree.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 5
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/check-design-canvas.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/check-design-canvas.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/check-design-canvas.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 5
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/check-code-simplifier.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/check-code-simplifier.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/check-code-simplifier.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 5
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/check-pr-review.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/check-pr-review.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/check-pr-review.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 5
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/check-unit-tests.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/check-unit-tests.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/check-unit-tests.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 5
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/warn-skip-verification.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/warn-skip-verification.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/warn-skip-verification.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 5
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/check-rebase-before-push.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/check-rebase-before-push.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/check-rebase-before-push.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 10
     - matcher: "Write"
       hooks:
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/check-test-plan.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/check-test-plan.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/check-test-plan.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 5
     - matcher: "Edit"
       hooks:
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/check-test-plan.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/check-test-plan.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/check-test-plan.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 5
   PostToolUse:
     - matcher: "Bash"
       hooks:
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/post-git-action-clear.sh commit code-simplifier"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/post-git-action-clear.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/post-git-action-clear.sh" ;; esac; [ ! -f "$h" ] || exec "$h" commit code-simplifier'
           timeout: 5
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/post-git-action-clear.sh commit design-canvas"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/post-git-action-clear.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/post-git-action-clear.sh" ;; esac; [ ! -f "$h" ] || exec "$h" commit design-canvas'
           timeout: 5
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/post-git-action-clear.sh push pr-review"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/post-git-action-clear.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/post-git-action-clear.sh" ;; esac; [ ! -f "$h" ] || exec "$h" push pr-review'
           timeout: 5
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/post-git-push.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/post-git-push.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/post-git-push.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 30
   Stop:
     - hooks:
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/verify-completion.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/verify-completion.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/verify-completion.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 10
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/check-session-knowledge.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/check-session-knowledge.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/check-session-knowledge.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 15
 ---
 

@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Stop backstop: assess an explicitly activated session; no forced distillation.
 set -euo pipefail
-KNOWLEDGE_HOOK_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# Without readlink -f (macOS before 12.3) skip the check rather than resolve
+# to "." and source ./lib.sh from the session's working directory (#577).
+knowledge_src="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null)" || exit 0
+[[ "$knowledge_src" == /* ]] || exit 0
+KNOWLEDGE_HOOK_DIR="$(dirname "$knowledge_src")"
 # shellcheck source=lib.sh
 source "$KNOWLEDGE_HOOK_DIR/lib.sh"
 input="$(read_hook_stdin)"
