@@ -131,7 +131,7 @@ merge_hooks_settings() {
         exit 1
       fi
       if ! printf '%s\n' "$rendered" > "$target"; then
-        cp "$template" "$target" 2>/dev/null || true
+        cp "$template" "$target" 2>/dev/null || true  # best-effort restore; the exit 1 below reports the failure
         echo "ERROR: could not write the rendered hooks to $target" >&2
         exit 1
       fi
