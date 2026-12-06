@@ -14,15 +14,15 @@ hooks:
     - matcher: "Bash"
       hooks:
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/block-push-to-main.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/block-push-to-main.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/block-push-to-main.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 5
   Stop:
     - hooks:
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/verify-completion.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/verify-completion.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/verify-completion.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 10
         - type: command
-          command: "\"$CLAUDE_PROJECT_DIR\"/hooks/check-session-knowledge.sh"
+          command: 'h="$CLAUDE_PROJECT_DIR/hooks/check-session-knowledge.sh"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/check-session-knowledge.sh" ;; esac; [ ! -f "$h" ] || exec "$h"'
           timeout: 15
 ---
 

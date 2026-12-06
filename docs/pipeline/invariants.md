@@ -10552,3 +10552,77 @@ not pinned.
 `tests/e2e/run-hooks-bash32.sh` (`HOOKS-BASH32-SUMMARY pass=16 fail=0`).
 Against the hooks before this change, under bash 3.2, `test-hooks-bash32.sh`
 fails 31 of its 78 checks and 6 more of the hook suites fail.
+
+## INV-155: Claude hook commands fall back to the user-scope hooks, then to a no-op
+
+_Triage (issue #236): [machine-checked: tests/unit/test-hook-command-fallback.sh]_
+
+**Rule**: every Claude Code hook command this project ships — the
+`autonomous-dev` / `autonomous-review` SKILL.md frontmatter, the
+`.claude/settings.json` that `install-claude-hooks.sh` writes, and this
+repository's own `.claude/settings.json` — resolves its hook when it runs, in
+this order:
+
+1. `$CLAUDE_PROJECT_DIR/hooks/<name>`, when that file exists (a dangling
+   symlink counts as missing). A repo hook file that exists is always
+   selected; if it is not executable the command fails (126, non-blocking)
+   rather than falling through, so the fallback never bypasses it.
+2. `$HOME/.agents/skills/autonomous-common/hooks/<name>`, the user-scope
+   install — only when `HOME` is an absolute path, so an empty or relative
+   `HOME` cannot select a file under `/` or the working directory.
+3. Neither: exit 0 with no output.
+
+The hook is started with `exec`, so the hook JSON on stdin, the arguments and
+the exit status reach Claude Code unchanged. The command is POSIX `sh`:
+
+```sh
+h="$CLAUDE_PROJECT_DIR/hooks/<name>"; [ -f "$h" ] || case "$HOME" in /*) h="$HOME/.agents/skills/autonomous-common/hooks/<name>" ;; esac; [ ! -f "$h" ] || exec "$h" <args>
+```
+
+`claude-settings.template.json` keeps the canonical
+`"$CLAUDE_PROJECT_DIR"/hooks/<name> <args>` form that the other agents'
+installers translate. `CLAUDE_HOOK_FALLBACK_JQ` in `lib-installer.sh` renders
+it for Claude and fails on any command not in canonical form (arguments must
+be literal `[A-Za-z0-9._-]+` words, so no shell suffix ships).
+`install-claude-hooks.sh` passes it to `merge_hooks_settings` as the new
+optional template transform. Both the first-time write and the merge must
+produce exactly one JSON object that passes the caller's check; otherwise the
+existing target is left untouched (a merge only replaces it with a final
+`mv`). A first-time file is created by the same `cp` of the template as before
+(same mode, same symlink and failure behaviour) and then rewritten in place;
+if that rewrite fails part-way, the template is copied back, so the file is
+never torn JSON, and the installer exits 1. The frontmatter and this repository's
+settings carry the rendered strings literally.
+
+**Why** (#577): the commands ran `"$CLAUDE_PROJECT_DIR"/hooks/<name>`
+directly. With a skill activated in a directory that has no `hooks/` — a
+non-git workspace, or a repository whose `hooks` symlink dangles — `/bin/sh`
+reported `not found` (exit 127) on every Bash, Write and Edit call and on every
+Stop, and no check ran, including `block-push-to-main.sh` (a non-blocking hook
+error, so the guard silently did nothing).
+
+**Residual (deliberate)**: only the `~/.agents/skills` user-scope layout is
+searched. An unset `CLAUDE_PROJECT_DIR` makes step 1 look at `/hooks/<name>`,
+as before. The other agents' installers and the Qoder/Antigravity outputs are
+unchanged. `check-session-knowledge.sh` and `scripts/session-knowledge.sh`
+locate their own files with `readlink -f`, which macOS before 12.3 lacks.
+There the fallback would have them resolve to `.` and load `./lib.sh` or
+`./session-knowledge.py` from the session's working directory, so both now
+stop when the path is not absolute: the hook exits 0 (the knowledge check is
+skipped), the script exits 1 with a message.
+
+**Status**: **ENFORCED**.
+**Test**: `tests/unit/test-hook-command-fallback.sh` (`TC-HCF-001..014`):
+resolution order; argument, stdin and exit-status forwarding; dangling
+symlink; non-executable repo hook; installer output, merge output and this
+repository's settings equal to the rendering; the renderer refusing
+non-canonical commands and shell suffixes; a pinned list of the frontmatter
+hooks under the top-level `hooks:` key, whose Stop commands are run against
+marker stubs; no file written, and an existing (symlinked) settings file left
+unchanged, when a rendering yields no object or two; the first-time file mode
+and a dangling settings symlink left in place; the user-scope
+`block-push-to-main.sh` blocking a trunk push (exit 2); an empty or relative `HOME`; nothing loaded from the
+working directory without `readlink -f` (TC-HCF-014); and the generated Stop
+and Bash PreToolUse/PostToolUse commands exiting 0 with empty stderr when the
+real hooks are installed only at user scope. TC-HCF-010 runs the old bare command in the same
+setup and sees it fail with `not found`.

@@ -44,8 +44,10 @@ requests and bug reports.
 ## Hooks
 
 Workflow enforcement hooks are bundled in `skills/autonomous-common/hooks/`.
-Claude frontmatter commands reference `$CLAUDE_PROJECT_DIR/hooks/`; the Codex
-installer renders equivalent git-worktree-root commands. Both require the
+Claude commands (skill frontmatter and `install-claude-hooks.sh` output) run
+`$CLAUDE_PROJECT_DIR/hooks/<name>` when it exists, otherwise the user-scope
+`~/.agents/skills/autonomous-common/hooks/<name>`, otherwise nothing (INV-155).
+The Codex installer renders git-worktree-root commands and requires the
 project-root `hooks` symlink.
 
 **Template users** already have `hooks -> skills/autonomous-common/hooks`.

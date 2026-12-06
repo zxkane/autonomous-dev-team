@@ -57,8 +57,10 @@ target="$(project_root)/.claude/settings.json"
 
 # Claude Code's settings.json holds many other top-level keys the user
 # maintains (enabledPlugins, statusLine, ...). Merge in our hooks block,
-# preserve everything else.
-merge_hooks_settings "$TEMPLATE" "$target" '.hooks.PreToolUse | length > 0'
+# preserve everything else. Each command is rendered so it falls back to the
+# user-scope hook, then to a no-op, when the project has no hooks/ (#577).
+merge_hooks_settings "$TEMPLATE" "$target" '.hooks.PreToolUse | length > 0' \
+  "$CLAUDE_HOOK_FALLBACK_JQ"
 
 if (( INSTALL_GIT_HOOK == 1 )); then
   install_per_worktree_pre_push
