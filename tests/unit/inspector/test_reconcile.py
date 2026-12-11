@@ -204,6 +204,27 @@ class SyncIssueStatusTests(unittest.TestCase):
         self.assertEqual(keys(plan.post), ["ci:a"])
         self.assertEqual(keys(plan.propose), ["ci:a"])
 
+    def test_repeated_sync_keeps_declined_clock(self):
+        s = State()
+        s.findings["cve:x"] = rec(kind="cve", issue=REPO + "#1", ids=frozenset({"CVE-1"}))
+        st = {REPO + "#1": closed("NOT_PLANNED")}
+        rc.sync_issue_status(s, st, day(2))
+        rc.sync_issue_status(s, st, day(5))
+        self.assertEqual(s.findings["cve:x"].status_changed, day(2))
+        plan = run(s, [fnd("cve:x", "cve", {"CVE-1"})], day(32), collected=(("p", "cve"),))
+        self.assertEqual(keys(plan.post), ["cve:x"])
+
+    def test_completed_close_resolves_declined_and_expired(self):
+        for status in ("declined", "expired"):
+            s = State()
+            s.findings["ci:a"] = rec(issue=REPO + "#1", posted=True, status=status)
+            rc.sync_issue_status(s, {REPO + "#1": closed("COMPLETED")}, day(2))
+            r = s.findings["ci:a"]
+            self.assertEqual((r.status, r.status_changed, r.posted, r.issue),
+                             ("resolved", day(2), False, None))
+            plan = run(s, [fnd(needs=True)], day(3))
+            self.assertEqual(keys(plan.post), ["ci:a"])
+
     def test_cveissue_deleted_when_issue_closed(self):
         s = State()
         s.findings["cveissue:1"] = rec(kind="cveissue", issue=REPO + "#5")

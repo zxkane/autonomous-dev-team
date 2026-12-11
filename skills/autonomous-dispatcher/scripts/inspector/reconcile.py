@@ -28,12 +28,15 @@ def sync_issue_status(state: State, statuses: Dict[str, IssueStatus],
         if rec.kind == "cveissue":
             del state.findings[key]
         elif st.state_reason == "NOT_PLANNED":
-            if rec.status != "expired":  # the inspector's own expiry close
+            if rec.status in ("active", "resolved"):
+                # declined/expired keep their clock (the CVE re-raise measures from it)
                 rec.status = "declined"
                 rec.status_changed = now
         elif st.state_reason == "COMPLETED":
             rec.posted = False
             rec.issue = None
+            if rec.status in ("declined", "expired"):
+                rec.status, rec.status_changed = "resolved", now
 
 
 def _find_record(state: State, f: Finding) -> Optional[str]:
