@@ -49,10 +49,10 @@ RESERVED_MARKERS = (
 )
 
 # Private details that must not reach a public repository, always applied
-# together with the config's deny_patterns (R24, R24a). The built-ins are
+# together with the config's deny_patterns (R24, R24a, R24b). The built-ins are
 # searched through _BUILTIN_SEARCH, case-insensitively except the Slack ID;
-# deny_patterns are case-insensitive. Only the account ID is searched in the
-# text without its GitHub Actions run and job URLs.
+# deny_patterns are case-insensitive. Only the account ID is searched in a copy
+# of the text whose GitHub Actions run and job IDs read N.
 PUBLIC_PATTERNS = (
     r"issuecomment-\d+",
     r"\b\d{12}\b",
@@ -69,10 +69,10 @@ _BUILTIN_SEARCH = {pattern: re.compile(pattern, re.IGNORECASE) for pattern in PU
 _BUILTIN_SEARCH[PUBLIC_PATTERNS[3]] = re.compile(
     r"[\w.+-]@[a-z0-9][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}\b", re.IGNORECASE)
 _BUILTIN_SEARCH[PUBLIC_PATTERNS[4]] = re.compile(PUBLIC_PATTERNS[4])
-# A GitHub Actions run or job URL; the IDs in it are not account IDs.
-_ACTIONS_URL = re.compile(
-    r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+(?:/attempts/\d+)?(?:/jobs?/\d+)?",
-    re.IGNORECASE)
+# A GitHub Actions run or job URL. Its run and job IDs are not account IDs; the
+# owner, the repository and the attempt number may be (R24b).
+_ACTIONS_URL = re.compile(r"(https://github\.com/[\w.-]+/[\w.-]+/actions/runs/)\d+"
+                          r"((?:/attempts/\d+)?)(?:(/jobs?/)\d+)?", re.IGNORECASE)
 
 # A GitHub token in any form; a gh write must not post one, and mask_tokens
 # keeps it out of reasons and logs.
@@ -287,10 +287,17 @@ def load(path: str) -> GuardConfig:
                        dry_run=data["dry_run"])
 
 
+def _hide_actions_ids(text: str) -> str:
+    """text with the run and job IDs of each GitHub Actions URL replaced by N."""
+    return _ACTIONS_URL.sub(
+        lambda m: m.group(1) + "N" + m.group(2) + (m.group(3) + "N" if m.group(3) else ""),
+        text)
+
+
 def scan_public(text: str, patterns: List[str]) -> Optional[str]:
     """Return the first private-detail pattern that matches text (never the match)."""
     for pattern in PUBLIC_PATTERNS:
-        searched = _ACTIONS_URL.sub("", text) if pattern == _ACCOUNT_ID else text
+        searched = _hide_actions_ids(text) if pattern == _ACCOUNT_ID else text
         if _BUILTIN_SEARCH[pattern].search(searched):
             return pattern
     for pattern in patterns:

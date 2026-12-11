@@ -31,6 +31,13 @@ LOWER_HEX = "c0" + "ffee1234"  # an abbreviated SHA, not a Slack ID (R24)
 JOB_URL = "https://github.com/o/pub/actions/runs/123/job/" + TWELVE_DIGITS
 JOB_URL_12 = "https://github.com/o/pub/actions/runs/%s/job/%s" % (TWELVE_DIGITS, TWELVE_DIGITS)
 DIGIT_EMAIL = "x" + "@" + "163.com"  # the first domain label starts with a digit (R24a)
+# A 12-digit owner, repository name or attempt number in an Actions URL (R24b).
+ACTIONS_URLS_WITH_ID = (
+    "https://github.com/%s/pub/actions/runs/1" % TWELVE_DIGITS,
+    "https://github.com/o/%s/actions/runs/1" % TWELVE_DIGITS,
+    "https://github.com/o/pub/actions/runs/1/attempts/%s" % TWELVE_DIGITS,
+    JOB_URL_12.replace("/job/", "/attempts/%s/job/" % TWELVE_DIGITS),
+)
 
 
 class GuardCase(unittest.TestCase):
@@ -127,7 +134,7 @@ class GhWriteTests(GuardCase):
         ])
         for text in (USER_EMAIL, DIGIT_EMAIL, TWELVE_DIGITS, SLACK_ID,
                      "s3://bucket/runs/" + TWELVE_DIGITS, "see /job/" + TWELVE_DIGITS,
-                     "https://github.com/o/secretproj/actions/runs/123"):
+                     "https://github.com/o/secretproj/actions/runs/123") + ACTIONS_URLS_WITH_ID:
             with self.subTest(text=text):
                 reason = self.denied("gh issue comment 5 -R o/pub --body 'x %s'" % text)
                 self.assertIn("public", reason)
@@ -910,7 +917,7 @@ class ConfigAndScanTests(GuardCase):
                      "/run/" + TWELVE_DIGITS, "/runs/" + TWELVE_DIGITS, "/jobs/" + TWELVE_DIGITS,
                      "s3://bucket/runs/" + TWELVE_DIGITS, "see /job/" + TWELVE_DIGITS,
                      JOB_URL_12 + " for " + TWELVE_DIGITS,
-                     "https://github.com/o/%s/actions/runs/1" % INSTANCE_ID):
+                     "https://github.com/o/%s/actions/runs/1" % INSTANCE_ID) + ACTIONS_URLS_WITH_ID:
             with self.subTest(text=text):
                 self.assertIsNotNone(guard.scan_public("x %s y" % text, []))
         for text in ("pkg@1.2.3", "actions/checkout@v4.1.0", "@types/node@20.1.0", JOB_URL,
@@ -919,9 +926,10 @@ class ConfigAndScanTests(GuardCase):
                      SLACK_ID.lower()):
             with self.subTest(text=text):
                 self.assertIsNone(guard.scan_public("x %s y" % text, []))
-        # Only the account-ID search skips Actions URLs; deny_patterns see them.
+        # Only the account-ID search rewrites Actions URLs; deny_patterns see the original.
         self.assertEqual(guard.scan_public("see https://github.com/o/secretproj/actions/runs/1",
                                            ["secretproj"]), "secretproj")
+        self.assertEqual(guard.scan_public("see " + JOB_URL_12, [TWELVE_DIGITS]), TWELVE_DIGITS)
 
     def test_email_search_agrees_with_pattern_and_is_linear(self):
         email = guard.PUBLIC_PATTERNS[3]
