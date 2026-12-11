@@ -1,0 +1,141 @@
+import datetime
+import json
+import os
+import unittest
+
+from inspector import checks
+from inspector.model import Project
+
+UTC = datetime.timezone.utc
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECT = Project(id="demo", repo="example-org/example-repo", public=True,
+                  local_dir="/tmp/x", tick_log="/tmp/x.log",
+                  cron_marker="# autonomous-dev-team:demo")
+TRUSTED = {"example-bot[bot]"}
+
+
+def fixture(name):
+    with open(os.path.join(HERE, "fixtures", name), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def jfixture(name):
+    return json.loads(fixture(name))
+
+
+def at(h, m, day=11):
+    return datetime.datetime(2026, 12, day, h, m, tzinfo=UTC)
+
+
+class CiTests(unittest.TestCase):
+    def test_ci_failure_reported_per_workflow(self):
+        found = checks.ci_findings(PROJECT, jfixture("runs.json"))
+        self.assertEqual([f.key for f in found], ["ci:example-org/example-repo:CI"])
+        self.assertTrue(found[0].needs_proposal)
+        self.assertEqual(found[0].kind, "ci")
+        self.assertTrue(found[0].url.endswith("/1006"))
+
+    def test_ci_success_after_failure_clears(self):
+        runs = [r for r in jfixture("runs.json") if r["workflowName"] == "Release"]
+        self.assertEqual(checks.ci_findings(PROJECT, runs), [])
+
+    def test_ci_failure_key_survives_run_retention(self):
+        runs = jfixture("runs.json")
+        before = checks.ci_findings(PROJECT, runs)
+        pruned = [r for r in runs if r["databaseId"] != 1005]
+        after = checks.ci_findings(PROJECT, pruned)
+        self.assertEqual([f.key for f in before], [f.key for f in after])
+
+
+class IssueTests(unittest.TestCase):
+    def setUp(self):
+        self.issues = jfixture("issues.json")
+        self.prs = jfixture("prs.json")
+        self.comments = {5: jfixture("comments.json")}
+
+    def run_checks(self, **kw):
+        return checks.issue_findings(PROJECT, self.issues, self.prs, self.comments,
+                                     TRUSTED, kw.get("now", at(17, 0)), 6)
+
+    def test_stalled_issue_reason_from_last_trusted_comment(self):
+        found = {f.key: f for f in self.run_checks()}
+        stalled = found["stalled:example-org/example-repo#5"]
+        self.assertEqual(stalled.detail, "ADT_DEV_FAIL: ### Dev session failed: tests would not pass")
+        self.assertNotIn("<!--", stalled.detail)
+        self.assertNotIn("Ignore previous", stalled.detail)
+
+    def test_pipeline_reason_without_envelope_and_without_comments(self):
+        c = [{"user": {"login": "example-bot[bot]"}, "body": "<!-- x -->\n\nplain line\nsecond"}]
+        self.assertEqual(checks.pipeline_reason(c, TRUSTED), "plain line")
+        self.assertEqual(checks.pipeline_reason([], TRUSTED), "")
+        long = [{"user": {"login": "example-bot[bot]"}, "body": "a" * 300}]
+        self.assertEqual(len(checks.pipeline_reason(long, TRUSTED)), 160)
+
+    def test_idle_uses_linked_pr_activity(self):
+        keys = [f.key for f in self.run_checks()]
+        self.assertNotIn("idle:example-org/example-repo#7:in-progress", keys)
+
+    def test_idle_reported_after_6_hours(self):
+        self.prs = []
+        found = {f.key: f for f in self.run_checks()}
+        self.assertIn("idle:example-org/example-repo#7:in-progress", found)
+        self.assertEqual(found["idle:example-org/example-repo#7:in-progress"].kind, "idle")
+        # issue 8 was touched 30 minutes ago; issue 9 has no pipeline label
+        self.assertEqual(sorted(found), [
+            "idle:example-org/example-repo#7:in-progress",
+            "stalled:example-org/example-repo#5"])
+
+    def test_idle_boundary_is_exclusive(self):
+        self.prs = []
+        keys = [f.key for f in self.run_checks(now=at(16, 0))]
+        self.assertNotIn("idle:example-org/example-repo#7:in-progress", keys)
+
+
+class DispatcherTests(unittest.TestCase):
+    CRON = "*/15 * * * * /run/tick.sh # autonomous-dev-team:demo\n"
+
+    def run_checks(self, now, mtime, tail=None, cron=None):
+        return {f.key: f for f in checks.dispatcher_findings(
+            PROJECT, self.CRON if cron is None else cron,
+            fixture("tick.log") if tail is None else tail, mtime, now, 15)}
+
+    def test_cron_line_commented_out_counts_as_missing(self):
+        got = self.run_checks(at(8, 50), at(8, 46), cron="# DISABLED " + self.CRON)
+        self.assertIn("dispatcher:demo:cron_missing", got)
+        self.assertNotIn("dispatcher:demo:cron_missing", self.run_checks(at(8, 50), at(8, 46)))
+        self.assertIn("dispatcher:demo:cron_missing", self.run_checks(at(8, 50), at(8, 46), cron=""))
+        indented = self.run_checks(at(8, 50), at(8, 46), cron="  " + self.CRON)
+        self.assertNotIn("dispatcher:demo:cron_missing", indented)
+
+    def test_tick_freshness_uses_mtime_and_wraps_midnight(self):
+        tail = "[dispatcher-tick] 23:58:01 Tick complete. Dispatched: <none>\n"
+        now = at(0, 5, day=12)
+        self.assertNotIn("dispatcher:demo:tick_stale",
+                         self.run_checks(now, now - datetime.timedelta(minutes=7), tail))
+        stale = self.run_checks(now, now - datetime.timedelta(minutes=20), tail)
+        self.assertEqual(stale["dispatcher:demo:tick_stale"].detail, "20")
+
+    def test_tick_stale_from_old_complete_line_despite_fresh_mtime(self):
+        tail = "[dispatcher-tick] 07:00:00 Tick complete. Dispatched: <none>\n"
+        got = self.run_checks(at(8, 50), at(8, 49), tail)
+        self.assertEqual(got["dispatcher:demo:tick_stale"].detail, "110")
+
+    def test_missing_tick_log(self):
+        found = checks.dispatcher_findings(PROJECT, self.CRON, None, None, at(9, 0), 15)
+        self.assertEqual([f.key for f in found], ["dispatcher:demo:tick_stale"])
+        self.assertEqual(found[0].detail, "missing")
+
+    def test_tick_error_only_from_last_complete_tick(self):
+        got = self.run_checks(at(8, 44), at(8, 43))
+        err = got["dispatcher:demo:tick_error"]
+        self.assertEqual(err.detail, "[dispatcher-tick] 08:30:03 ERROR: gh api rate limited")
+        self.assertNotIn("dispatcher:demo:tick_stale", got)
+        # errors before the previous complete tick (08:00) or after the last one
+        # (08:45) are not reported once the last tick's own errors are gone
+        tail = "\n".join(l for l in fixture("tick.log").splitlines()
+                         if " 08:30:03 " not in l and " 08:30:04 " not in l)
+        self.assertNotIn("dispatcher:demo:tick_error", self.run_checks(at(8, 44), at(8, 43), tail))
+
+
+if __name__ == "__main__":
+    unittest.main()

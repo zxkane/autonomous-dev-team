@@ -1,0 +1,144 @@
+import json
+import os
+import unittest
+
+from inspector import github
+from inspector.github import GhError, GitHub
+from inspector.model import IssueStatus
+from inspector.runner import Result
+from fakes import FakeRunner
+
+REPO = "example-org/example-repo"
+
+
+def ok(obj):
+    return Result(0, obj if isinstance(obj, str) else json.dumps(obj), "")
+
+
+class GitHubTests(unittest.TestCase):
+    def test_list_commands_use_exact_gh_arguments(self):
+        r = FakeRunner({("gh",): ok([])})
+        gh = GitHub(r)
+        gh.main_runs(REPO)
+        gh.open_issues(REPO)
+        gh.open_prs(REPO)
+        argvs = [c["argv"] for c in r.calls]
+        self.assertEqual(argvs[0], ["gh", "run", "list", "-R", REPO, "--branch", "main",
+                                    "--limit", "100", "--json",
+                                    "databaseId,workflowName,status,conclusion,createdAt,url,event"])
+        self.assertEqual(argvs[1][:8], ["gh", "issue", "list", "-R", REPO, "--state", "open", "--limit"])
+        self.assertEqual(argvs[1][-1], "number,title,labels,updatedAt,author,url")
+        self.assertEqual(argvs[2][-1], "number,title,author,updatedAt,createdAt,headRefName,"
+                                       "closingIssuesReferences,url")
+
+    def test_gh_failure_raises_gh_error_with_stage(self):
+        r = FakeRunner({("gh", "run"): Result(1, "", "HTTP 502: bad gateway\nmore\n")})
+        with self.assertRaises(GhError) as cm:
+            GitHub(r).main_runs(REPO)
+        self.assertEqual(cm.exception.stage, "main_runs")
+        self.assertEqual(cm.exception.message, "HTTP 502: bad gateway")
+
+    def test_invalid_json_is_gh_error(self):
+        r = FakeRunner({("gh",): Result(0, "<html>", "")})
+        with self.assertRaises(GhError):
+            GitHub(r).open_issues(REPO)
+
+    def test_comments_flatten_pages(self):
+        pages = [[{"id": 1}, {"id": 2}], [{"id": 3}]]
+        r = FakeRunner({("gh", "api"): ok(pages)})
+        self.assertEqual([c["id"] for c in GitHub(r).comments(REPO, 4)], [1, 2, 3])
+        self.assertEqual(r.calls[0]["argv"], ["gh", "api", "--paginate", "--slurp",
+                                              "repos/%s/issues/4/comments" % REPO])
+
+    def test_failed_log_keeps_last_lines(self):
+        text = "\n".join("line%d" % i for i in range(500)) + "\n"
+        r = FakeRunner({("gh", "run", "view"): ok(text)})
+        out = GitHub(r).failed_log(REPO, 99, max_lines=3)
+        self.assertEqual(out, "line497\nline498\nline499")
+        self.assertEqual(r.calls[0]["argv"], ["gh", "run", "view", "99", "-R", REPO, "--log-failed"])
+
+    def test_issue_status_parses_graphql(self):
+        body = {"data": {"repository": {"issue": {
+            "state": "CLOSED", "stateReason": "NOT_PLANNED",
+            "createdAt": "2026-12-01T01:02:03Z", "lastEditedAt": None,
+            "labels": {"nodes": [{"name": "proposal"}, {"name": "x"}]}}}}}
+        r = FakeRunner({("gh", "api", "graphql"): ok(body)})
+        st = GitHub(r).issue_status(REPO, 12)
+        self.assertEqual((st.state, st.state_reason, st.labels),
+                         ("CLOSED", "NOT_PLANNED", ("proposal", "x")))
+        self.assertIsNone(st.last_edited_at)
+        self.assertEqual(st.created_at.isoformat(), "2026-12-01T01:02:03+00:00")
+        self.assertIsInstance(st, IssueStatus)
+        argv = r.calls[0]["argv"]
+        self.assertIn("owner=example-org", argv)
+        self.assertIn("name=example-repo", argv)
+        self.assertIn("number=12", argv)
+
+    def test_issue_status_missing_issue(self):
+        r = FakeRunner({("gh", "api", "graphql"): ok({"data": {"repository": {"issue": None}}})})
+        with self.assertRaises(GhError):
+            GitHub(r).issue_status(REPO, 12)
+
+    def test_edit_labels_and_noop(self):
+        r = FakeRunner({("gh", "issue", "edit"): ok("")})
+        gh = GitHub(r)
+        gh.edit_labels(REPO, 3, ["a", "b"], ["c"])
+        gh.edit_labels(REPO, 3, [], [])
+        self.assertEqual(len(r.calls), 1)
+        self.assertEqual(r.calls[0]["argv"], ["gh", "issue", "edit", "3", "-R", REPO,
+                                              "--add-label", "a", "--add-label", "b",
+                                              "--remove-label", "c"])
+
+    def test_comment_body_goes_through_stdin(self):
+        r = FakeRunner({("gh", "issue", "comment"): ok("")})
+        GitHub(r).comment(REPO, 3, "secret-ish body")
+        call = r.calls[0]
+        self.assertEqual(call["argv"], ["gh", "issue", "comment", "3", "-R", REPO, "--body-file", "-"])
+        self.assertEqual(call["input"], "secret-ish body")
+        self.assertNotIn("secret-ish body", " ".join(call["argv"]))
+
+    def test_close_not_planned_comments_then_closes(self):
+        r = FakeRunner({("gh", "issue"): ok("")})
+        GitHub(r).close_not_planned(REPO, 3, "Expired.")
+        self.assertEqual([c["argv"][2] for c in r.calls], ["comment", "close"])
+        self.assertEqual(r.calls[1]["argv"], ["gh", "issue", "close", "3", "-R", REPO,
+                                              "--reason", "not planned"])
+
+    def test_close_not_planned_stops_when_comment_fails(self):
+        r = FakeRunner({("gh", "issue", "comment"): Result(1, "", "nope"),
+                        ("gh", "issue", "close"): ok("")})
+        with self.assertRaises(GhError) as cm:
+            GitHub(r).close_not_planned(REPO, 3, "Expired.")
+        self.assertEqual(cm.exception.stage, "comment")
+        self.assertEqual(len(r.calls), 1)
+
+    def test_tarball_streams_to_file(self):
+        r = FakeRunner({("gh", "api"): ok("")})
+        GitHub(r).tarball(REPO, "/tmp/x.tgz")
+        self.assertEqual(r.calls[0]["argv"], ["gh", "api", "repos/%s/tarball/main" % REPO])
+        self.assertEqual(r.calls[0]["stdout_path"], "/tmp/x.tgz")
+
+    def test_marked_issues_filters_author_and_normalizes(self):
+        issues = [
+            {"number": 1, "author": {"login": "app/example-bot"},
+             "body": "text\n<!-- inspector-key: cve:abc -->\n"},
+            {"number": 2, "author": {"login": "example-owner"},
+             "body": "<!-- inspector-key: cve:other -->"},
+            {"number": 3, "author": {"login": "app/example-bot"}, "body": "no marker"},
+            {"number": 4, "author": {"login": "app/example-bot"},
+             "body": "<!--inspector-key: ci:x:CI-->"},
+        ]
+        r = FakeRunner({("gh", "issue", "list"): ok(issues)})
+        found = GitHub(r).marked_issues(REPO, "example-bot[bot]")
+        self.assertEqual(found, {"cve:abc": 1, "ci:x:CI": 4})
+        self.assertIn("number,author,body", r.calls[0]["argv"])
+
+    def test_normalize_login(self):
+        self.assertEqual(github.normalize_login("app/example-bot"), "example-bot[bot]")
+        self.assertEqual(github.normalize_login("example-bot[bot]"), "example-bot[bot]")
+        self.assertEqual(github.normalize_login("example-owner"), "example-owner")
+        self.assertEqual(github.normalize_login("app/"), "app/")
+
+
+if __name__ == "__main__":
+    unittest.main()
