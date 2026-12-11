@@ -54,7 +54,7 @@ class Watchdog:
     last_success_path: str = ""
     target_label: str = ""
     stale_hours: int = 26
-    realert_hours: int = 24
+    realert_hours: int = 72
 
 
 @dataclasses.dataclass(frozen=True)
@@ -145,8 +145,7 @@ def _fields(cls, raw: Dict[str, Any], name: str, path_fields=(), list_fields=(),
         elif key in path_list_fields:
             kwargs[key] = _strs(value, label, expand=True)
         else:
-            default = known[key].default
-            expected = type(default) if default is not dataclasses.MISSING else None
+            expected = known[key].type
             if expected is bool:
                 ok = isinstance(value, bool)
             elif expected is int:
@@ -198,9 +197,14 @@ def load_config(path: str) -> Config:
     projects_raw = data.get("projects", [])
     if not isinstance(projects_raw, list):
         raise ConfigError("projects must be a list")
-    ids = [p.get("id") for p in projects_raw if isinstance(p, dict)]
+    projects = [_project(p, i) for i, p in enumerate(projects_raw)]
+    ids = [p.id for p in projects]
     if len(ids) != len(set(ids)):
         raise ConfigError("projects: duplicate id")
+    watchdog = _fields(Watchdog, _obj(data, "watchdog"), "watchdog")
+    # A path on the remote host: never expanded with the local home.
+    if watchdog.last_success_path and not watchdog.last_success_path.startswith("/"):
+        raise ConfigError("watchdog.last_success_path must be an absolute path")
     return Config(
         timezone=text("timezone", "UTC"),
         state_dir=_path(data.get("state_dir", "~/.local/state/pa-inspector"), "state_dir"),
@@ -214,8 +218,8 @@ def load_config(path: str) -> Config:
         extra_write_dirs=_strs(data.get("extra_write_dirs", []), "extra_write_dirs", expand=True),
         limits=_fields(Limits, _obj(data, "limits"), "limits"),
         pipeline_repo=_fields(PipelineRepo, _obj(data, "pipeline_repo"), "pipeline_repo"),
-        projects=[_project(p, i) for i, p in enumerate(projects_raw)],
-        host=_fields(Host, _obj(data, "host"), "host", path_list_fields=("disk_paths",)),
-        watchdog=_fields(Watchdog, _obj(data, "watchdog"), "watchdog",
-                         path_fields=("last_success_path",)),
+        projects=projects,
+        host=_fields(Host, _obj(data, "host"), "host", path_list_fields=("disk_paths",),
+                    path_fields=("state_glob",)),
+        watchdog=watchdog,
     )

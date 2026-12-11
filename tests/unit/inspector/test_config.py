@@ -47,6 +47,9 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(lim.lock_wait_seconds, 7200)
         self.assertEqual(lim.retry_limit, 2)
         self.assertEqual(cfg.watchdog.stale_hours, 26)
+        self.assertEqual(cfg.watchdog.realert_hours, 72)
+        self.assertEqual(cfg.model.cc_project, "pa-inspector")
+        self.assertEqual(cfg.model.launcher[0], "bash")
         self.assertTrue(cfg.projects)
         for job in ("daily", "weekly", "watchdog"):
             cfg.require(job)
@@ -79,7 +82,10 @@ class ConfigTests(unittest.TestCase):
         data["session_app"]["pem_path"] = "~/app.pem"
         data["projects"][0]["local_dir"] = "~/proj"
         data["projects"][0]["tick_log"] = "~/proj/tick.log"
-        data["watchdog"]["last_success_path"] = "~/state-x/last-success"
+        data["watchdog"]["last_success_path"] = "/remote/home/last-success"
+        data["host"]["state_glob"] = "~/state-x/autonomous-*"
+        data["model"]["cc_project"] = "~tag"
+        data["model"]["launcher"] = ["bash", "-c", "echo ~", "--"]
         data["extra_write_dirs"] = ["~/extra"]
         data["host"]["disk_paths"] = ["~", "/"]
         cfg = config.load_config(self._write(data))
@@ -89,8 +95,10 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.session_app.pem_path, os.path.join(home, "app.pem"))
         self.assertEqual(cfg.projects[0].local_dir, os.path.join(home, "proj"))
         self.assertEqual(cfg.projects[0].tick_log, os.path.join(home, "proj/tick.log"))
-        self.assertEqual(cfg.watchdog.last_success_path,
-                         os.path.join(home, "state-x/last-success"))
+        self.assertEqual(cfg.watchdog.last_success_path, "/remote/home/last-success")
+        self.assertEqual(cfg.host.state_glob, os.path.join(home, "state-x/autonomous-*"))
+        self.assertEqual(cfg.model.cc_project, "~tag")
+        self.assertEqual(cfg.model.launcher, ["bash", "-c", "echo ~", "--"])
         self.assertEqual(cfg.extra_write_dirs, [os.path.join(home, "extra")])
         self.assertEqual(cfg.host.disk_paths, [home, "/"])
         for p in (cfg.state_dir, cfg.osv_binary):
@@ -107,6 +115,29 @@ class ConfigTests(unittest.TestCase):
             config.load_config(self._write(data))
         with self.assertRaises(config.ConfigError):
             config.load_config(os.path.join(self.tmp.name, "absent.json"))
+
+    def test_required_project_field_types_checked(self):
+        for key, bad in (("public", "false"), ("id", ["x"]), ("id", 5),
+                         ("repo", 1), ("tick_log", 1), ("cron_marker", True)):
+            data = _example()
+            data["projects"][0][key] = bad
+            with self.assertRaises(config.ConfigError, msg="%s=%r" % (key, bad)):
+                config.load_config(self._write(data))
+
+    def test_duplicate_project_id_rejected(self):
+        data = _example()
+        data["projects"].append(dict(data["projects"][0]))
+        with self.assertRaises(config.ConfigError):
+            config.load_config(self._write(data))
+
+    def test_remote_last_success_path_must_be_absolute(self):
+        data = _example()
+        data["watchdog"]["last_success_path"] = "~/last-success"
+        with self.assertRaises(config.ConfigError):
+            config.load_config(self._write(data))
+        data["watchdog"]["last_success_path"] = "rel/last-success"
+        with self.assertRaises(config.ConfigError):
+            config.load_config(self._write(data))
 
     def test_config_check_prints_state_dir(self):
         data = _example()

@@ -8,9 +8,9 @@
     "token_ssm_region": "us-east-1"
   },
   "model": {
-    "launcher": ["cc"],
+    "launcher": ["bash", "-c", "source ~/.bash_aliases && unset CC_USAGE && cc \"$@\"", "--"],
     "model": "opus[1m]",
-    "cc_project": "~/example-inspector-sessions"
+    "cc_project": "pa-inspector"
   },
   "session_app": {
     "app_id": "1234567",
@@ -42,9 +42,9 @@
   "watchdog": {
     "target_instance_id": "i-EXAMPLE",
     "target_region": "us-east-1",
-    "last_success_path": "~/.local/state/pa-inspector/last-success",
+    "last_success_path": "/home/example/.local/state/pa-inspector/last-success",
     "target_label": "example workstation",
     "stale_hours": 26,
-    "realert_hours": 24
+    "realert_hours": 72
   }
 }
