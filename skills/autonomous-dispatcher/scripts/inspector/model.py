@@ -1,6 +1,7 @@
 """Data model shared across the inspector."""
 import dataclasses
-from typing import FrozenSet, List, Optional
+import datetime
+from typing import FrozenSet, List, Optional, Tuple
 
 
 @dataclasses.dataclass(frozen=True)
@@ -46,3 +47,13 @@ class Finding:
     severity: Optional[str] = None
     ids: FrozenSet[str] = frozenset()
     needs_proposal: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class IssueStatus:
+    """Close state of one issue, as the GitHub client reports it."""
+    state: str  # "OPEN" | "CLOSED"
+    state_reason: Optional[str]  # "COMPLETED" | "NOT_PLANNED" | None
+    labels: Tuple[str, ...] = ()
+    last_edited_at: Optional[datetime.datetime] = None
+    created_at: Optional[datetime.datetime] = None
