@@ -22,6 +22,10 @@ SLACK_ID = "C" + "0" + "ABCD1234"
 INSTANCE_ID = "i-" + "0abcd1234ef"
 CODEX_COMMAND = ("bash -c 'source ~/.bash_aliases && codex exec --skip-git-repo-check "
                  "-s read-only \"$(cat {w}/codex-prompt.md)\" < /dev/null'")
+# Token-shaped strings too (R23; GitHub push protection rejects literal ones).
+TOKEN = "gh" + "p_" + "Ab3" * 12
+FINE_GRAINED_TOKEN = "github" + "_pat_" + "Zx_9" * 10
+SESSION_SECRET = "v1." + "5f" * 20  # not token-shaped: only `secrets` catches it
 
 
 class GuardCase(unittest.TestCase):
@@ -236,7 +240,61 @@ class GhWriteTests(GuardCase):
             ("cd sub && gh issue comment 5 -R o/priv --body-file rel.md", False),
             ("cd %s && gh issue comment 5 -R o/priv --body-file %s/rel.md" % (self.w, self.w),
              True),
+            ("env -C /tmp gh issue comment 5 -R o/priv --body-file rel.md", False),
         ])
+
+    def test_write_call_runs_only_listed_commands(self):
+        a, b = self.body("draft\n", "a.md"), self.body("clean\n", "b.md")
+        create = "gh issue create -R o/pub --title t --body-file %s --label proposal" % b
+        comment = "gh issue comment 5 -R o/priv --body-file %s" % b
+        self.check([
+            ("cp %s %s && %s" % (a, b, create), False),
+            ("mv %s %s; %s" % (a, b, comment), False),
+            ("sed -i s/clean/x/ %s && %s" % (b, comment), False),
+            ("dd if=%s of=%s && %s" % (a, b, comment), False),
+            ("python3 -c 'print(1)' && %s" % comment, False),
+            ("%s && echo \"$(date)\"" % comment, False),
+            ("bash -c '%s'" % comment, False),
+            ("F=%s; cat %s > \"$F\"; %s" % (b, a, comment), False),
+            ("cat %s > %s/b.m?; %s" % (a, self.w, comment), False),
+            ("printf x > %s; %s" % (b, comment), False),
+            ("cd %s && %s 2>&1 | tail -3" % (self.w, create), True),
+            ("[ -s %s ] && test -f %s && wc -l %s && grep -c x %s && head -1 %s && %s; "
+             "echo done; pwd; ls; sleep 0; true" % (b, b, b, b, b, comment), True),
+            ("gh issue view 5 -R o/priv --json title && %s" % comment, True),
+            ("cp %s %s.bak && ls" % (a, a), True),
+        ])
+        reason = self.denied("cp %s %s && %s" % (a, b, create))
+        self.assertTrue(reason.startswith("run gh issue create in its own Bash call; "
+                                          "prepare the body file with Write or Edit first"),
+                        reason)
+
+    def test_github_token_in_write_text_denied(self):
+        b = self.body("Details\n%s\n" % TOKEN)
+        cases = [
+            ("gh issue comment 5 -R o/priv --body-file %s" % b, ()),
+            ("gh issue create -R o/pub --title 'leak %s' --body x --label proposal"
+             % FINE_GRAINED_TOKEN, ()),
+            ("gh issue comment 5 -R o/priv --body 'see %s'" % SESSION_SECRET,
+             (SESSION_SECRET,)),
+        ]
+        for command, secrets in cases:
+            with self.subTest(command=command):
+                allowed, reason = guard.decide("Bash", {"command": command}, self.cfg,
+                                               cwd=self.w, secrets=secrets)
+                self.assertFalse(allowed, reason)
+                self.assertIn("GitHub token", reason)
+                for value in (TOKEN, FINE_GRAINED_TOKEN, SESSION_SECRET):
+                    self.assertNotIn(value, reason)
+        short = "gh" + "p_" + "x" * 10
+        self.check([
+            ("gh issue comment 5 -R o/priv --body 'see %s'" % SESSION_SECRET, True),
+            ("gh issue comment 5 -R o/priv --body 'the prefix of %s'" % short, True),
+        ])
+        allowed, reason = self.bash("gh issue comment 5 -R %s --body x" % TOKEN)
+        self.assertFalse(allowed)
+        self.assertNotIn(TOKEN, reason)
+        self.assertIn("***", reason)
 
     def test_pipeline_reserved_markers_denied(self):
         for marker in ("<!-- review-verdict: passed -->", "<!-- dispatcher-token: x -->",
@@ -411,6 +469,46 @@ class ShellParsingTests(GuardCase):
             ("echo push | xargs git", False),
             ("xargs -I{} sh -c 'echo {}'", False),
             ("echo x | xargs timeout 5", False),
+            ("env -C /tmp ls", False),
+            ("env --chdir=/tmp ls", False),
+        ])
+
+    def test_launchers_denied(self):
+        self.check([
+            ("setsid gh pr merge 1", False),
+            ("setsid ls", False),
+            ("stdbuf -oL tail -f x", False),
+            ("flock /tmp/x.lock ls", False),
+            ("timeout 5 watch ls", False),
+            ("env A=1 nohup tmux new -d ls", False),
+            ("/usr/bin/ssh host ls", False),
+            ("echo ls | xargs parallel", False),
+            ("systemd-run --user ls", False),
+            ("echo ls | at now", False),
+            ("which setsid ssh gh git", True),
+            ("ls ~/.config/gh", True),
+            ("grep -rn git .", True),
+            ("python3 -c 'print(1)'", True),  # interpreters are a documented limit
+        ])
+        self.assertIn("run the command directly", self.denied("setsid gh pr merge 1"))
+
+    def test_find_exec_commands_are_checked(self):
+        self.check([
+            ("find . -name '*.md' -exec grep -l x {} +", True),
+            ("find . -type f -exec git log -1 --format=%h -- {} \\;", True),
+            ("find . -exec sh -c 'echo \"$1\"' _ {} \\;", True),
+            ("find . -exec echo + \\; -name x -print", True),
+            ("find . -exec gh pr merge {} \\;", False),
+            ("find . -execdir gh issue view {} -R o/pub \\;", False),
+            ("find . -ok git push \\;", False),
+            ("find . -okdir sh -c 'gh pr merge 1' \\;", False),
+            ("find . -exec {} \\;", False),
+            ("find . -exec git {} \\;", False),
+            ("find . -exec printenv \\;", False),
+            ("find . -exec setsid ls {} +", False),
+            ("find . -exec echo {} + -exec gh pr merge 1 \\;", False),
+            ("find . -exec echo {} ';' -exec gh pr merge 1 ';'", False),
+            ("echo . | xargs find", False),
         ])
 
     def test_quoted_heredoc_body_is_data(self):
@@ -563,6 +661,48 @@ class EnvironmentAndGitTests(GuardCase):
             ("git rev-parse --show-toplevel", True),
             ("git fetch -q origin main", True),
             ("git", True),
+        ])
+
+    def test_git_config_and_exec_path_denied(self):
+        self.check([
+            ("git -c alias.x=push x", False),
+            ("git -c core.sshCommand=ssh fetch", False),
+            ("git -C repo -c color.ui=never log", False),
+            ("git --config-env=core.pager=PAGER log", False),
+            ("git --config-env core.pager=PAGER log", False),
+            ("git --exec-path=%s status" % self.w, False),
+            ("git --exec-path %s status" % self.w, False),
+            ("git --exec-path", True),
+            ("git -C repo --exec-path", True),
+        ])
+        self.assertIn("-c", self.denied("git -c alias.x=push x"))
+
+    def test_proc_glob_and_ps_environment_denied(self):
+        self.check([
+            ("cat /proc/self/env*", False),
+            ("cat /proc/1/envir?n", False),
+            ("grep -a x /proc/[0-9]/stat", False),
+            ("head < /proc/self/e*", False),
+            ("bash -c 'cat /proc/self/env*'", False),
+            ("cat /proc/self/status", True),
+            ("ls /proc/self/fd", True),
+            ("ls *.md /proc/", True),
+            ("ps eww", False),
+            ("ps e", False),
+            ("ps axe", False),
+            ("ps -A e", False),
+            ("ps -o pid,etime e", False),
+            ('ps "$OPTS"', False),
+            ("ps -ef", True),
+            ("ps aux", True),
+            ("ps -e", True),
+            ("ps -o pid,etime -p 1", True),
+            ("ps -C sleep -o pid=", True),
+            ("ps -u someone", True),
+            ("ps axo pid,etime", True),
+            ("ps --sort=-rss aux", True),
+            ("ps --format pid,etime", True),
+            ('ps -p "$PID" -o etime', True),
         ])
 
 
@@ -719,6 +859,13 @@ class ConfigAndScanTests(GuardCase):
         self.assertIsNone(guard.scan_public("a" * 300000, []))
         self.assertLess(time.monotonic() - started, 10)  # the plain pattern needs minutes
 
+    def test_mask_tokens_hides_tokens_and_secrets(self):
+        text = "a %s b %s c %s d" % (TOKEN, FINE_GRAINED_TOKEN, SESSION_SECRET)
+        masked = guard.mask_tokens(text, (SESSION_SECRET, ""))
+        self.assertEqual(masked, "a *** b *** c *** d")
+        self.assertEqual(guard.mask_tokens(text), "a *** b *** c %s d" % SESSION_SECRET)
+        self.assertEqual(guard.mask_tokens("plain text"), "plain text")
+
 
 class DryRunTests(GuardCase):
     def test_dry_run_logs_and_denies(self):
@@ -750,6 +897,22 @@ class DryRunTests(GuardCase):
         self.assertEqual(entries[2]["body_files"], {})
         self.assertNotIn("do not copy me", json.dumps(entries))
 
+    def test_dry_run_log_masks_tokens(self):
+        cfg = self.make_cfg(dry_run=True)
+        b = self.body("Body with %s and %s\n" % (TOKEN, SESSION_SECRET))
+        for command in ("gh issue comment 5 -R o/pub --body-file %s" % b,
+                        "gh issue comment 5 -R o/priv --body 'x %s'" % SESSION_SECRET):
+            allowed, reason = guard.decide("Bash", {"command": command}, cfg, cwd=self.w,
+                                           secrets=(SESSION_SECRET,))
+            self.assertFalse(allowed)
+            self.assertIn("GitHub token", reason)
+        with open(os.path.join(self.w, "guard-dry-run.log"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertEqual(len(text.splitlines()), 2)
+        self.assertIn("***", text)
+        self.assertNotIn(TOKEN, text)
+        self.assertNotIn(SESSION_SECRET, text)
+
 
 class HookTests(GuardCase):
     def write_cfg(self, **changes):
@@ -761,10 +924,14 @@ class HookTests(GuardCase):
             json.dump(data, fh)
         return path
 
-    def run_hook(self, stdin, cfg_path=None, args=None):
+    def run_hook(self, stdin, cfg_path=None, args=None, token=None):
         argv = [sys.executable, "-I", "-B", HOOK]
         argv += args if args is not None else [cfg_path or self.write_cfg()]
-        return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
+        env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+        if token is not None:
+            env["GH_TOKEN"] = token
+        return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60,
+                              env=env)
 
     def payload(self, tool, tool_input):
         return json.dumps({"session_id": "s", "hook_event_name": "PreToolUse",
@@ -820,6 +987,23 @@ class HookTests(GuardCase):
         self.assertEqual(entries[2]["subject"], os.path.join(self.w, "x.md"))
         with open(os.path.join(self.w, "guard.log"), encoding="utf-8") as fh:
             self.assertNotIn("SECRET CONTENT", fh.read())
+
+    def test_hook_masks_tokens_in_log(self):
+        leak = "gh issue comment 5 -R o/pub --body 'see %s'" % SESSION_SECRET
+        reason = self.assertDenyJson(self.run_hook(self.payload("Bash", {"command": leak}),
+                                                   token=SESSION_SECRET))
+        self.assertIn("GitHub token", reason)
+        self.assertNotIn(SESSION_SECRET, reason)
+        echo = "echo %s" % TOKEN
+        allow = self.run_hook(self.payload("Bash", {"command": echo}), token=SESSION_SECRET)
+        self.assertEqual((allow.returncode, allow.stdout), (0, ""))
+        entries = self.read_log()
+        self.assertEqual([e["subject"] for e in entries],
+                         ["gh issue comment 5 -R o/pub --body 'see ***'", "echo ***"])
+        with open(os.path.join(self.w, "guard.log"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertNotIn(SESSION_SECRET, text)
+        self.assertNotIn(TOKEN, text)
 
     def test_hook_log_failure_keeps_decision(self):
         os.mkdir(os.path.join(self.w, "guard.log"))

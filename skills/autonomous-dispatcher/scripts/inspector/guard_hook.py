@@ -6,7 +6,8 @@
 Reads Claude Code's PreToolUse JSON on stdin and asks guard.decide. A denied
 call prints the deny JSON on stdout and an allowed one prints nothing; both
 exit 0. Every error (bad input, an unreadable config, a bug in the guard) is a
-deny. Each decision is appended to <first write_dir>/guard.log, best effort.
+deny. Each decision is appended to <first write_dir>/guard.log, best effort,
+with GitHub tokens and this process's GH_TOKEN replaced by ***.
 
 -I drops the script directory from sys.path, so the parent directory (the one
 that contains the `inspector` package) is inserted explicitly.
@@ -40,12 +41,14 @@ def _subject(tool_input):
     if isinstance(tool_input, dict):
         for key in ("command", "file_path", "notebook_path"):
             if isinstance(tool_input.get(key), str):
-                return tool_input[key][:SUBJECT_LIMIT]
+                return tool_input[key]
     return ""
 
 
 def main(argv):
     cfg, tool, subject = None, "", ""
+    token = os.environ.get("GH_TOKEN", "")
+    secrets = (token,) if token else ()
     try:
         if guard is None:
             raise ImportError(_IMPORT_ERROR)
@@ -57,14 +60,17 @@ def main(argv):
             raise ValueError("the hook input has no tool_name")
         tool, tool_input, cwd = payload["tool_name"], payload.get("tool_input"), payload.get("cwd")
         subject = _subject(tool_input)
-        allow, reason = guard.decide(tool, tool_input, cfg,
+        allow, reason = guard.decide(tool, tool_input, cfg, secrets=secrets,
                                      cwd=cwd if isinstance(cwd, str) else None)
     except Exception as exc:
-        allow, reason = False, "the guard hook failed (%s), so the call is denied" % type(exc).__name__
+        allow = False
+        reason = "the guard hook failed (%s), so the call is denied" % type(exc).__name__
     if cfg is not None:
         try:
-            guard.append_log(os.path.join(cfg.write_dirs[0], LOG_NAME),
-                             {"tool": tool, "allow": allow, "reason": reason, "subject": subject})
+            # Mask before cutting, so no part of a token survives the cut.
+            guard.append_log(os.path.join(cfg.write_dirs[0], LOG_NAME), {
+                "tool": tool, "allow": allow, "reason": guard.mask_tokens(reason, secrets),
+                "subject": guard.mask_tokens(subject, secrets)[:SUBJECT_LIMIT]})
         except Exception as exc:  # best effort: the decision stands
             print("guard_hook: cannot write %s (%s)" % (LOG_NAME, type(exc).__name__),
                   file=sys.stderr)

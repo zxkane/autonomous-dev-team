@@ -17,10 +17,14 @@ A Bash command is judged in four steps:
 2. `shlex` splits the flattened text into words and operators.
 3. `_segments` cuts the words into simple commands at the separators and sets
    redirections aside with their targets.
-4. `_judge_segment` skips assignments, keywords and the wrappers (command,
+4. `_judge_command` skips assignments, keywords and the wrappers (command,
    builtin, exec, env, nohup, timeout, time, nice, xargs) and judges the
-   command word: nested shells, eval, gh, git, privilege tools and the forms
-   that print the environment.
+   command word: nested shells, eval, gh, git, find's -exec commands,
+   launchers and privilege tools, and the forms that print the environment.
+
+A call that runs gh issue create/comment/edit may run only a few other
+commands (`_WRITE_CALL_COMMANDS`), and the text it posts must not carry a
+GitHub token; no reason or log line repeats a token (`mask_tokens`).
 """
 import dataclasses
 import datetime
@@ -29,7 +33,7 @@ import os
 import re
 import shlex
 import stat
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 # Text that the dispatcher reads as its own records. The session posts as the
 # dispatcher's bot, so these must never appear in anything it writes.
@@ -57,6 +61,10 @@ PUBLIC_PATTERNS = (
 # a match exactly when it does (one local-part character before the @ is
 # enough) in linear time; scan_public still reports the pattern above.
 _FAST_SEARCH = {PUBLIC_PATTERNS[3]: re.compile(r"[\w.+-]@[\w-]+\.[\w.]+", re.IGNORECASE)}
+
+# A GitHub token in any form; a gh write must not post one, and mask_tokens
+# keeps it out of reasons and logs.
+_GITHUB_TOKEN = re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")
 
 DRY_RUN_LOG = "guard-dry-run.log"
 
@@ -91,6 +99,7 @@ _SIMPLE_PARAM = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
 _HOME_PREFIX = re.compile("^" + _DYN + r"\$(?:HOME|\{HOME\})(?=/)")
 _BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
 _ENVIRON = re.compile(r"environb?(?![a-z])", re.IGNORECASE)
+_GLOB = re.compile(r"[*?\[]")
 _ISSUE_NUMBER = re.compile(r"[0-9]+")
 
 _KEYWORDS = {"if", "then", "elif", "else", "fi", "while", "until", "do", "done",
@@ -101,7 +110,28 @@ _SHELL_FLAGS = {"--login", "--noprofile", "--norc", "--posix", "--noediting",
                 "--restricted", "--verbose", "--debugger", "--debug",
                 "--dump-strings", "--dump-po-strings", "--pretty-print"}
 _SHELL_VALUE_OPTIONS = {"--rcfile", "--init-file"}
-_PRIVILEGE = {"sudo", "su", "doas"}
+# Commands that run another command with other privileges or in a way the
+# guard does not follow; no session needs them.
+_LAUNCHERS = {"sudo", "su", "doas", "setsid", "stdbuf", "unbuffer", "flock", "ionice",
+              "chrt", "taskset", "watch", "script", "parallel", "runuser", "unshare",
+              "nsenter", "chroot", "strace", "ltrace", "gdb", "busybox", "systemd-run",
+              "ssh", "sg", "newgrp", "at", "batch", "expect", "tmux", "screen"}
+# Interpreters (python, perl, node, ruby, awk, ...) are left alone on purpose:
+# like scripts, the code they run is outside the guard's reach, and no rule
+# here tries to recognize it.
+
+_FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir"}
+# ps options whose value is the next word (UNIX/GNU and BSD style).
+_PS_UNIX_VALUES = set("CGgpqstuUoO")
+_PS_LONG_VALUES = {"--format", "--sort", "--pid", "--ppid", "--quick-pid", "--sid",
+                   "--tty", "--user", "--User", "--group", "--Group", "--cols",
+                   "--columns", "--width", "--rows", "--lines"}
+_PS_BSD_VALUES = set("oOpqtUk")
+# The only other commands a Bash call that runs gh issue create/comment/edit
+# may run: none of them can rewrite the body file after the guard read it.
+_WRITE_CALL_COMMANDS = {"cd", "pushd", "popd", "pwd", "true", "false", "test", "[",
+                        "echo", "printf", "cat", "head", "tail", "grep", "wc", "ls",
+                        "sleep", "gh"}
 _DUMPERS = {"printenv", "set", "export", "declare", "typeset", "compgen"}
 _XARGS_SHORT_FLAGS = "0prtxo"
 _XARGS_SHORT_VALUES = "adEILnPs"  # -e, -i, -l take an optional attached value
@@ -135,15 +165,14 @@ _API_VALUE_OPTIONS = {"--method", "--header", "--jq", "--template", "--preview",
                       "--cache", "--hostname"}
 _API_FLAGS = {"--include", "--paginate", "--slurp", "--silent", "--verbose"}
 
-_GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace",
-                      "--config-env", "--super-prefix", "--attr-source"}
-_GIT_EQUALS_OPTIONS = _GIT_VALUE_OPTIONS | {"--exec-path", "--list-cmds"}
+_GIT_VALUE_OPTIONS = {"-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+                      "--attr-source"}
+_GIT_EQUALS_OPTIONS = _GIT_VALUE_OPTIONS | {"--list-cmds"}
 _GIT_FLAGS = {"--no-pager", "-P", "-p", "--paginate", "--bare",
               "--no-replace-objects", "--no-lazy-fetch", "--no-optional-locks",
               "--no-advice", "--literal-pathspecs", "--glob-pathspecs",
               "--noglob-pathspecs", "--icase-pathspecs", "--html-path",
-              "--man-path", "--info-path", "--exec-path", "-v", "--version",
-              "-h", "--help"}
+              "--man-path", "--info-path", "-v", "--version", "-h", "--help"}
 
 _FILE_TOOLS = {"Write": ("file_path",), "Edit": ("file_path",),
                "MultiEdit": ("file_path",),
@@ -157,6 +186,17 @@ _DUMP_REASON = ("printing the environment is not allowed; print only the variabl
                 "you need (for example: printenv HOME)")
 _ENVIRON_REASON = ("reading the process environment is not allowed; print only "
                    "the variable you need")
+_PROC_GLOB = ("a /proc/ path with *, ? or [ can reach a process environment; write "
+              "the exact path")
+_PS_ENVIRONMENT = ("ps with the BSD-style e option prints every process's environment; "
+                   "leave out the e (ps -ef or ps aux is fine)")
+_LAUNCHER = "%s is not allowed in this session; run the command directly"
+_SAME_CALL = ("run gh issue %s in its own Bash call; prepare the body file with Write "
+              "or Edit first")
+_GIT_CONFIG = ("git -c and --config-env are not allowed here (configuration can run "
+               "programs); run git without them")
+_GIT_EXEC_PATH = ("git --exec-path with a directory is not allowed here (it picks the "
+                  "programs git runs); run git without it")
 _WRAPPER_OPTION = "%s option %s is not supported here; run the command directly"
 _API_READ_ONLY = "gh api may only read: use GET and no -f/-F/--field/--raw-field/--input"
 _SHOW_TOKEN = ("gh auth status --show-token would print the token; run gh auth "
@@ -232,6 +272,13 @@ def scan_public(text: str, patterns: List[str]) -> Optional[str]:
     return None
 
 
+def mask_tokens(text: str, secrets: Sequence[str] = ()) -> str:
+    """text with every GitHub token and every secret value replaced by ***."""
+    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return _GITHUB_TOKEN.sub("***", text)
+
+
 def append_log(path: str, fields: Dict[str, object]) -> None:
     """Append {"time": <UTC ISO>, **fields} as one JSON line to a mode-600 file."""
     entry = {"time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
@@ -242,20 +289,27 @@ def append_log(path: str, fields: Dict[str, object]) -> None:
 
 
 def decide(tool_name: str, tool_input: dict, cfg: GuardConfig, *,
-           cwd: Optional[str] = None) -> Tuple[bool, str]:
-    """Return (allowed, reason) for one tool call; never raises."""
+           cwd: Optional[str] = None, secrets: Sequence[str] = ()) -> Tuple[bool, str]:
+    """Return (allowed, reason) for one tool call; never raises.
+
+    secrets are values (the session's GH_TOKEN) that a gh write must not post;
+    a reason never contains them or anything token-shaped.
+    """
     try:
-        if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
-            raise _Deny("the tool call is malformed (no tool name or input object)")
-        if tool_name == "Bash":
-            _judge_bash(tool_input.get("command"), cfg, cwd)
-        elif tool_name in _FILE_TOOLS:
-            _judge_file_tool(tool_name, tool_input, cfg, cwd)
-        return True, "allowed"
-    except _Deny as deny:
-        return False, deny.reason
+        secrets = tuple(s for s in secrets if isinstance(s, str) and s)
+        try:
+            if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
+                raise _Deny("the tool call is malformed (no tool name or input object)")
+            if tool_name == "Bash":
+                _judge_bash(tool_input.get("command"), cfg, cwd, secrets)
+            elif tool_name in _FILE_TOOLS:
+                _judge_file_tool(tool_name, tool_input, cfg, cwd)
+            return True, "allowed"
+        except _Deny as deny:
+            return False, mask_tokens(deny.reason, secrets)
     except Exception as exc:
-        return False, "the guard could not check this call (%s), so it is denied" % type(exc).__name__
+        reason = "the guard could not check this call (%s), so it is denied"
+        return False, reason % type(exc).__name__
 
 
 # ---------------------------------------------------------------- file tools
@@ -304,21 +358,23 @@ class _Ctx:
     cfg: GuardConfig
     cwd: Optional[str]
     command: str
+    secrets: Tuple[str, ...] = ()
     writes: List[_Write] = dataclasses.field(default_factory=list)
-    written: Set[str] = dataclasses.field(default_factory=set)  # basenames
+    commands: List[str] = dataclasses.field(default_factory=list)  # every command run
+    written: List[str] = dataclasses.field(default_factory=list)  # output redirect targets
     changes_dir: bool = False
 
 
-def _judge_bash(command, cfg, cwd):
+def _judge_bash(command, cfg, cwd, secrets):
     if not isinstance(command, str) or not command.strip():
         raise _Deny("the Bash call has no command")
     if len(command) > _MAX_COMMAND_CHARS:
         raise _Deny("the command is too long to check; write large files with the Write tool")
-    ctx = _Ctx(cfg, cwd, command)
+    ctx = _Ctx(cfg, cwd, command, secrets)
     verdict = None
     try:
         _judge_shell(command, ctx, 0)
-        _check_body_files_unchanged(ctx)
+        _check_write_call(ctx)
     except _Deny as deny:
         verdict = deny.reason
     if cfg.dry_run and ctx.writes:
@@ -350,25 +406,38 @@ def _judge_shell(text, ctx, depth):
         _judge_segment(segment, ctx, depth)
 
 
-def _check_body_files_unchanged(ctx):
-    """The body file was read now; the command must not rewrite it before gh runs."""
+def _check_write_call(ctx):
+    """The body file was read now; nothing else in the call may rewrite it."""
+    if not ctx.writes:
+        return
+    same_call = _SAME_CALL % ctx.writes[0].argv[2]
+    if any(write.relative for write in ctx.writes) and ctx.changes_dir:
+        raise _Deny("the --body-file path is relative and this command changes "
+                    "directory; use the absolute path")
+    for target in ctx.written:
+        if _DYN in target or _GLOB.search(target):
+            raise _Deny("%s (this call writes to %s, which is only known at run time)"
+                        % (same_call, _show(target)))
+    names = {os.path.basename(target) for target in ctx.written}
     for write in ctx.writes:
-        if write.relative and ctx.changes_dir:
-            raise _Deny("the --body-file path is relative and this command changes "
-                        "directory; use the absolute path")
-        rewritten = sorted(write.body_names & ctx.written)
+        rewritten = sorted(write.body_names & names)
         if rewritten:
-            raise _Deny("this command also writes %s; write the body file in an earlier "
-                        "step, then run gh by itself" % rewritten[0])
+            raise _Deny("%s (this call also writes %s)" % (same_call, rewritten[0]))
+    others = [name for name in ctx.commands if name not in _WRITE_CALL_COMMANDS]
+    if others:
+        raise _Deny("%s (this call also runs %s)" % (same_call, others[0]))
 
 
 def _log_dry_run(ctx, verdict):
+    def hide(text):
+        return mask_tokens(text, ctx.secrets)
+
     append_log(os.path.join(ctx.cfg.write_dirs[0], DRY_RUN_LOG), {
-        "command": ctx.command,
-        "gh": [[_show(arg) for arg in write.argv] for write in ctx.writes],
-        "body_files": {path: text for write in ctx.writes
+        "command": hide(ctx.command),
+        "gh": [[hide(_show(arg)) for arg in write.argv] for write in ctx.writes],
+        "body_files": {hide(path): hide(text) for write in ctx.writes
                        for path, text in write.bodies.items()},
-        "verdict": verdict or "allowed (not run: dry run)",
+        "verdict": hide(verdict or "allowed (not run: dry run)"),
     })
 
 
@@ -815,18 +884,31 @@ def _segments(tokens):
 def _judge_segment(segment, ctx, depth):
     for op, target in segment.redirects:
         if op in _OUTPUT_REDIRECTS and not (op == ">&" and (target.isdigit() or target == "-")):
-            ctx.written.add(os.path.basename(target))
+            ctx.written.append(target)
     for word in segment.words + [target for _, target in segment.redirects]:
-        if "GH_TOKEN" in word:
-            raise _Deny(_TOKEN_REASON)
-        if _ENVIRON.search(word):
-            raise _Deny(_ENVIRON_REASON)
-    found = _find_command(segment.words)
+        _check_word(word)
+    _judge_command(segment.words, ctx, depth)
+
+
+def _check_word(word):
+    if "GH_TOKEN" in word:
+        raise _Deny(_TOKEN_REASON)
+    if _ENVIRON.search(word):
+        raise _Deny(_ENVIRON_REASON)
+    if "/proc/" in word and _GLOB.search(word):
+        raise _Deny(_PROC_GLOB)
+
+
+def _judge_command(words, ctx, depth, feeder=None):
+    """Judge the command that words run. feeder names what adds words at run time
+    (xargs, find -exec); the commands they run get stricter rules."""
+    found = _find_command(words, feeder)
     if found is None:
         return
-    name, args, via_xargs = found
-    if name in _PRIVILEGE:
-        raise _Deny("%s is not allowed in this session" % name)
+    name, args, feeder = found
+    ctx.commands.append(name)
+    if name in _LAUNCHERS:
+        raise _Deny(_LAUNCHER % name)
     if name in _SHELLS:
         _judge_nested_shell(name, args, ctx, depth)
     elif name == "eval":
@@ -834,22 +916,24 @@ def _judge_segment(segment, ctx, depth):
     elif name == "trap":
         _judge_trap(args, ctx, depth)
     elif name == "gh":
-        _judge_gh(args, ctx, via_xargs)
+        _judge_gh(args, ctx, feeder)
     elif name == "git":
-        _judge_git(args, via_xargs)
+        _judge_git(args, feeder)
+    elif name == "find":
+        _judge_find(args, ctx, depth, feeder)
+    elif name == "ps":
+        _judge_ps(args)
     elif name in _DUMPERS:
-        _judge_dumper(name, args, via_xargs)
-    elif name == "tee":
-        ctx.written.update(os.path.basename(a) for a in args if not a.startswith("-"))
+        _judge_dumper(name, args, feeder)
     elif name in ("cd", "pushd", "popd"):
         ctx.changes_dir = True
 
 
 # ---------------------------------------------------------------- command word
 
-def _find_command(words):
-    """(name, args, via_xargs) of the command a simple command runs, or None."""
-    i, via_xargs = 0, False
+def _find_command(words, feeder=None):
+    """(name, args, feeder) of the command a simple command runs, or None."""
+    i = 0
     while i < len(words):
         word = words[i]
         if _ASSIGNMENT.match(word) or word in _KEYWORDS:
@@ -868,18 +952,19 @@ def _find_command(words):
             nxt, replace = _unwrap_xargs(words, i + 1)
             if replace:
                 words = words[:nxt] + [w.replace(replace, _DYN) for w in words[nxt:]]
-            via_xargs = True
+            feeder = "xargs"
         elif name in _WRAPPERS:
             nxt = _WRAPPERS[name](words, i + 1)
             if nxt is None:  # command -v: a lookup, nothing runs
                 return None
         else:
-            return name, words[i + 1:], via_xargs
+            return name, words[i + 1:], feeder
         if nxt >= len(words):
             if name == "env":
                 raise _Deny(_DUMP_REASON)
-            if via_xargs and name != "xargs":
-                raise _Deny("xargs would supply the command for %s; write the command out" % name)
+            if feeder and name != "xargs":
+                raise _Deny("%s would supply the command for %s; write the command out"
+                            % (feeder, name))
             return None
         i = nxt
     return None
@@ -931,8 +1016,9 @@ def _unwrap_command(words, i):
 
 
 def _unwrap_env(words, i):
-    i = _skip_options("env", words, i, "i0v", "uC",
-                      ("--ignore-environment", "--null", "--debug"), ("--unset", "--chdir"))
+    # No -C/--chdir: a relative --body-file would then name another file.
+    i = _skip_options("env", words, i, "i0v", "u",
+                      ("--ignore-environment", "--null", "--debug"), ("--unset",))
     if i < len(words) and words[i] == "-":
         i += 1
     while i < len(words) and "=" in words[i] and not words[i].startswith("-"):
@@ -1054,9 +1140,9 @@ def _judge_trap(args, ctx, depth):
         _judge_nested("trap", args[0], ctx, depth)
 
 
-def _judge_dumper(name, args, via_xargs):
+def _judge_dumper(name, args, feeder):
     """Refuse the forms of printenv/set/export/declare/typeset/compgen that dump."""
-    if via_xargs:
+    if feeder:
         raise _Deny(_DUMP_REASON)
     words = [a for a in args if not a.startswith(_DYN)]  # these may expand to nothing
     options = [a for a in words if a.startswith("-")]
@@ -1076,20 +1162,69 @@ def _judge_dumper(name, args, via_xargs):
         raise _Deny(_DUMP_REASON)
 
 
-def _judge_git(args, via_xargs):
+def _judge_find(args, ctx, depth, feeder):
+    """Each -exec/-execdir/-ok/-okdir command gets file names at run time, like a
+    command under xargs; it runs up to `;`, or up to a `+` right after `{}`."""
+    if feeder:
+        raise _Deny("find cannot run under %s, which could add -exec actions at run "
+                    "time; run find directly" % feeder)
+    i = 0
+    while i < len(args):
+        action = args[i]
+        i += 1
+        if action not in _FIND_ACTIONS:
+            continue
+        end = i
+        while end < len(args) and args[end] != ";" and not (
+                args[end] == "+" and args[end - 1] == "{}"):
+            end += 1
+        command = [word.replace("{}", _DYN) for word in args[i:end]]
+        _judge_command(command, ctx, depth, "find " + action)
+        i = end + 1
+
+
+def _judge_ps(args):
+    """BSD-style `e` (ps e, ps eww) prints every process's environment."""
+    value_next = False
+    for word in args:
+        if value_next:  # the value of the option before it
+            value_next = False
+        elif word.startswith("--"):
+            value_next = word in _PS_LONG_VALUES
+        elif word.startswith("-"):
+            for k, ch in enumerate(word[1:], 1):
+                if ch in _PS_UNIX_VALUES:
+                    value_next = k == len(word) - 1
+                    break
+        elif _DYN in word:
+            raise _Deny("the ps options are computed at run time and cannot be checked; "
+                        "write them literally")
+        elif not word[:1].isdigit():  # a BSD-style option word; a number is a PID
+            if "e" in word:
+                raise _Deny(_PS_ENVIRONMENT)
+            value_next = word[-1:] in _PS_BSD_VALUES
+
+
+def _judge_git(args, feeder):
     i = 0
     while i < len(args) and args[i].startswith("-"):
         option, eq, _ = args[i].partition("=")
+        if args[i] == "-c" or option == "--config-env":
+            raise _Deny(_GIT_CONFIG)
+        if option == "--exec-path":
+            if eq or i + 1 < len(args):
+                raise _Deny(_GIT_EXEC_PATH)
+            return  # it prints git's exec path and exits
         if args[i] in _GIT_VALUE_OPTIONS:
             i += 2
         elif (eq and option in _GIT_EQUALS_OPTIONS) or args[i] in _GIT_FLAGS:
             i += 1
         else:
-            raise _Deny("git option %s is not supported here; use only -C, -c, --git-dir, "
+            raise _Deny("git option %s is not supported here; use only -C, --git-dir, "
                         "--work-tree or --no-pager before the subcommand" % _show(args[i]))
     if i >= len(args):
-        if via_xargs:
-            raise _Deny("xargs would supply the git subcommand; write it out")
+        if feeder:
+            raise _Deny("%s would supply the git subcommand; write it out" % feeder)
         return
     sub = args[i]
     if _DYN in sub:
@@ -1101,10 +1236,10 @@ def _judge_git(args, via_xargs):
 
 # ---------------------------------------------------------------- gh
 
-def _judge_gh(args, ctx, via_xargs):
-    if via_xargs:
-        raise _Deny("gh cannot run under xargs, which would add arguments from its input; "
-                    "run each gh command directly")
+def _judge_gh(args, ctx, feeder):
+    if feeder:
+        raise _Deny("gh cannot run under %s, which supplies arguments at run time; run "
+                    "each gh command directly" % feeder)
     group = args[0] if args else ""
     sub = args[1] if len(args) > 1 else ""
     if group == "api":
@@ -1203,10 +1338,10 @@ def _judge_gh_write(op, args, ctx):
         for text in values.get(option, []):
             if _DYN in text:
                 raise _Deny(_DYNAMIC_TEXT[option])
-            _check_text("the --%s text" % option, text, repo, public, ctx.cfg)
+            _check_text("the --%s text" % option, text, repo, public, ctx)
     for path in values.get("body-file", []):
         text = _read_body_file(path, ctx, write)
-        _check_text("the body file %s" % path, text, repo, public, ctx.cfg)
+        _check_text("the body file %s" % path, text, repo, public, ctx)
 
 
 def _parse_write_flags(op, args):
@@ -1278,13 +1413,15 @@ def _read_body_file(path, ctx, write):
     return text
 
 
-def _check_text(what, text, repo, public, cfg):
+def _check_text(what, text, repo, public, ctx):
     for marker in RESERVED_MARKERS:
         if marker in text:
             raise _Deny("%s contains %r, which the dispatcher would read as its own record; "
                         "leave it out" % (what, marker))
+    if _GITHUB_TOKEN.search(text) or any(secret in text for secret in ctx.secrets):
+        raise _Deny("%s contains a GitHub token; leave it out" % what)
     if public:
-        pattern = scan_public(text, cfg.deny_patterns)
+        pattern = scan_public(text, ctx.cfg.deny_patterns)
         if pattern:
             raise _Deny("%s matches the private-detail pattern %s and %s is public; remove "
                         "that detail" % (what, pattern, repo))
