@@ -677,6 +677,46 @@ class EnvironmentAndGitTests(GuardCase):
         ])
         self.assertIn("-c", self.denied("git -c alias.x=push x"))
 
+    def test_git_environment_denied(self):
+        self.check([
+            ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=push git x", False),
+            ("env GIT_SSH_COMMAND=x git fetch", False),
+            ("export GIT_EXEC_PATH=%s; git status" % self.w, False),
+            ("GIT_SSH_COMMAND=x", False),
+            ("GIT_CONFIG_PARAMETERS=\"'alias.x=push'\" git x", False),
+            ("GIT_CONFIG_GLOBAL=%s/c git log" % self.w, False),
+            ("GIT_SSH=x git fetch", False),
+            ("SSH_ASKPASS=x git fetch", False),
+            ("GIT_PROXY_COMMAND=x git fetch", False),
+            ("GIT_TEMPLATE_DIR=%s git init x" % self.w, False),
+            ("declare -x GIT_ASKPASS=x", False),
+            ("typeset GIT_EDITOR=vi", False),
+            ("local GIT_SEQUENCE_EDITOR=x", False),
+            ("readonly GIT_EXTERNAL_DIFF=x", False),
+            ("export GIT_SSH_COMMAND", False),
+            ("PAGER=less git log", False),
+            ('GIT_PAGER="$P" git log', False),
+            ('env "$N=x" git fetch', False),
+            ("bash -c 'GIT_SSH_COMMAND=x git fetch'", False),
+            ("x=$(GIT_EXEC_PATH=%s git status)" % self.w, False),
+            ("find . -exec env GIT_SSH=x git fetch \\;", False),
+            ("GIT_PAGER=cat git log -3", True),
+            ("PAGER= git log -1", True),
+            ("GIT_TERMINAL_PROMPT=0 git clone -q --depth 50 https://github.com/o/pub.git repo",
+             True),
+            ("GIT_DIR=.git LC_ALL=C git log -1", True),
+            ("env -u GIT_SSH_COMMAND git fetch -q origin main", True),
+            ("echo GIT_SSH_COMMAND=x", True),
+            ("grep -rn GIT_CONFIG_COUNT tests/", True),
+        ])
+        for command, name in (("env GIT_SSH_COMMAND=x git fetch", "GIT_SSH_COMMAND"),
+                              ("declare -x GIT_ASKPASS=x", "GIT_ASKPASS"),
+                              ("PAGER=less git log", "PAGER")):
+            with self.subTest(command=command):
+                self.assertEqual(self.denied(command),
+                                 "setting %s is not allowed in this session" % name)
+        self.assertIn("computed at run time", self.denied('env "$N=x" git fetch'))
+
     def test_proc_glob_and_ps_environment_denied(self):
         self.check([
             ("cat /proc/self/env*", False),

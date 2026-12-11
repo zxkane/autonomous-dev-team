@@ -17,10 +17,11 @@ A Bash command is judged in four steps:
 2. `shlex` splits the flattened text into words and operators.
 3. `_segments` cuts the words into simple commands at the separators and sets
    redirections aside with their targets.
-4. `_judge_command` skips assignments, keywords and the wrappers (command,
-   builtin, exec, env, nohup, timeout, time, nice, xargs) and judges the
-   command word: nested shells, eval, gh, git, find's -exec commands,
-   launchers and privilege tools, and the forms that print the environment.
+4. `_judge_command` skips keywords and the wrappers (command, builtin, exec,
+   env, nohup, timeout, time, nice, xargs), refuses the assignments that
+   configure git through the environment (`_check_assignment`), and judges the
+   command word: nested shells, eval, gh, git, find's -exec commands, launchers
+   and privilege tools, and the forms that print the environment.
 
 A call that runs gh issue create/comment/edit may run only a few other
 commands (`_WRITE_CALL_COMMANDS`), and the text it posts must not carry a
@@ -133,6 +134,15 @@ _WRITE_CALL_COMMANDS = {"cd", "pushd", "popd", "pwd", "true", "false", "test", "
                         "echo", "printf", "cat", "head", "tail", "grep", "wc", "ls",
                         "sleep", "gh"}
 _DUMPERS = {"printenv", "set", "export", "declare", "typeset", "compgen"}
+# Variables that configure git or name a program it runs (R23 addendum, like
+# git -c); the pagers only as cat or empty. Not followed: builtins that assign
+# to a variable named by an operand (read, printf -v, mapfile, getopts), loop
+# variables, namerefs (declare -n) and set -a.
+_GIT_ENV_NAMES = {"GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS",
+                  "SSH_ASKPASS", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_EXTERNAL_DIFF",
+                  "GIT_PROXY_COMMAND", "GIT_TEMPLATE_DIR"}
+_PAGER_NAMES = {"GIT_PAGER", "PAGER"}
+_ASSIGNERS = {"export", "declare", "typeset", "local", "readonly"}
 _XARGS_SHORT_FLAGS = "0prtxo"
 _XARGS_SHORT_VALUES = "adEILnPs"  # -e, -i, -l take an optional attached value
 _XARGS_LONG_VALUES = {"--arg-file", "--delimiter", "--max-args", "--max-procs",
@@ -197,6 +207,9 @@ _GIT_CONFIG = ("git -c and --config-env are not allowed here (configuration can 
                "programs); run git without them")
 _GIT_EXEC_PATH = ("git --exec-path with a directory is not allowed here (it picks the "
                   "programs git runs); run git without it")
+_GIT_ENV = "setting %s is not allowed in this session"
+_DYNAMIC_NAME = ("the variable name%s is computed at run time and cannot be checked; "
+                 "write it literally")
 _WRAPPER_OPTION = "%s option %s is not supported here; run the command directly"
 _API_READ_ONLY = "gh api may only read: use GET and no -f/-F/--field/--raw-field/--input"
 _SHOW_TOKEN = ("gh auth status --show-token would print the token; run gh auth "
@@ -899,6 +912,19 @@ def _check_word(word):
         raise _Deny(_PROC_GLOB)
 
 
+def _check_assignment(word):
+    """Refuse an assignment, or a name to export, that configures git."""
+    name, eq, value = word.partition("=")
+    append = name.endswith("+")
+    name = name.rstrip("+").split("[", 1)[0]
+    if _DYN in name:
+        shown = _show(word)
+        raise _Deny(_DYNAMIC_NAME % (" in " + shown if shown else ""))
+    if (name.startswith("GIT_CONFIG") or name in _GIT_ENV_NAMES
+            or name in _PAGER_NAMES and (not eq or append or value not in ("cat", ""))):
+        raise _Deny(_GIT_ENV % name)
+
+
 def _judge_command(words, ctx, depth, feeder=None):
     """Judge the command that words run. feeder names what adds words at run time
     (xargs, find -exec); the commands they run get stricter rules."""
@@ -909,6 +935,10 @@ def _judge_command(words, ctx, depth, feeder=None):
     ctx.commands.append(name)
     if name in _LAUNCHERS:
         raise _Deny(_LAUNCHER % name)
+    if name in _ASSIGNERS:
+        for arg in args:
+            if not arg.startswith(("-", "+")):
+                _check_assignment(arg)
     if name in _SHELLS:
         _judge_nested_shell(name, args, ctx, depth)
     elif name == "eval":
@@ -936,7 +966,11 @@ def _find_command(words, feeder=None):
     i = 0
     while i < len(words):
         word = words[i]
-        if _ASSIGNMENT.match(word) or word in _KEYWORDS:
+        if _ASSIGNMENT.match(word):
+            _check_assignment(word)  # a statement of its own or a prefix of the command
+            i += 1
+            continue
+        if word in _KEYWORDS:
             i += 1
             continue
         if word in ("for", "select") and words[i + 2:i + 3] == ["do"]:
@@ -1022,6 +1056,7 @@ def _unwrap_env(words, i):
     if i < len(words) and words[i] == "-":
         i += 1
     while i < len(words) and "=" in words[i] and not words[i].startswith("-"):
+        _check_assignment(words[i])
         i += 1  # env takes every NAME=VALUE before the command
     return i
 
