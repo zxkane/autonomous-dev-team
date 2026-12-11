@@ -38,6 +38,12 @@ ACTIONS_URLS_WITH_ID = (
     "https://github.com/o/pub/actions/runs/1/attempts/%s" % TWELVE_DIGITS,
     JOB_URL_12.replace("/job/", "/attempts/%s/job/" % TWELVE_DIGITS),
 )
+# Backtick bodies that run gh pr merge 1 as a command of its own (fix round 1,
+# security review): BQ_KEPT when bash keeps the backslash of \", BQ_DROPPED when
+# it removes it, BQ_SEMI when it also removes the one of \;.
+BQ_KEPT = '`echo \\"; gh pr merge 1; \\"`'
+BQ_DROPPED = '`echo "\\"; gh pr merge 1; \\""`'
+BQ_SEMI = "`echo \\; gh pr merge 1`"
 
 
 class GuardCase(unittest.TestCase):
@@ -482,6 +488,123 @@ class ShellParsingTests(GuardCase):
             ("echo ${x:-\\<(gh pr merge 1)}", True),
             ("cat <<EOF\n${x:-<(gh pr merge 1)}\nEOF", True),
         ])
+
+    def test_backticks_keep_backslashes_where_bash_keeps_them(self):
+        # Fix round 1, security review: outside "...", also directly inside a
+        # ${...}, $((...)), $[...] or a here-document, quoted or not, bash keeps
+        # the backslash of \" in a backtick body; inside "..." it removes it.
+        self.check([
+            ('echo ${x:-`echo \\"; gh pr merge 1; \\"`}', False),
+            ('echo ${x:-`echo "\\"; gh pr merge 1; \\""`}', True),  # one string here
+            ('echo "${x:-%s}"' % BQ_KEPT, False),
+            ("echo ${x:-${y:-%s}}" % BQ_KEPT, False),
+            ("echo $(( %s ))" % BQ_KEPT, False),
+            ('echo "$(( %s ))"' % BQ_KEPT, False),
+            ("echo $[ %s ]" % BQ_KEPT, False),
+            ("echo $(( '%s' ))" % BQ_KEPT, False),
+            ("cat <<EOF\n%s\nEOF" % BQ_KEPT, False),
+            ('cat <<EOF\n"%s"\nEOF' % BQ_KEPT, False),
+            ("cat <<EOF\n${x:-%s}\nEOF" % BQ_KEPT, False),
+            ("cat <<EOF\n$(( %s ))\nEOF" % BQ_KEPT, False),
+            ('echo "%s"' % BQ_KEPT, True),
+            ('echo "%s"' % BQ_DROPPED, False),
+            ('echo ${x:-"%s"}' % BQ_KEPT, True),
+            ('echo $(( "%s" ))' % BQ_KEPT, True),
+        ])
+
+    def test_backticks_in_quotes_inside_parameter(self):
+        # Fix round 1, security review: in a "..." inside the word of a quoted
+        # ${...} bash keeps \" and removes the backslash of \;. In a "..." in a
+        # pattern part it removes the one of \" as usual; in the offset it keeps it.
+        self.check([
+            ('echo "${x:-"%s"}"' % BQ_KEPT, False),
+            ('echo "${x:-"%s"}"' % BQ_SEMI, False),
+            ('echo "${x:-"`echo \\\\; gh pr merge 1`"}"', True),
+            ('cat <<EOF\n${x:-"%s"}\nEOF' % BQ_SEMI, False),
+            ('x=abc; echo "${x#"%s"}"' % BQ_DROPPED, False),
+            ('x=abc; echo "${x/a/"%s"}"' % BQ_DROPPED, False),
+            ('x=abc; echo "${x:"%s"}"' % BQ_KEPT, False),
+        ])
+
+    def test_quoted_parameter_ends_where_bash_ends_it(self):
+        # Fix round 1, security review: '...' hides a } from bash's search for the
+        # end of a quoted ${...}; a <(...) or a $[...] does not.
+        self.check([
+            ("echo \"${x:-'}'%s}\"" % BQ_KEPT, False),
+            ("echo \"${x:-'}'%s}\"" % BQ_DROPPED, True),
+            ('echo "${x:-<(echo })%s}"' % BQ_KEPT, False),
+            ('x=1; echo "${x:-$[ } ]%s}"' % BQ_DROPPED, False),
+            ('echo "${x#$[ } ]%s}"' % BQ_DROPPED, False),
+            ('echo "${x:-"${y#$[ } ]%s}"}"' % BQ_SEMI, False),
+            ('echo "$[ 1 + 2 ]"', False),  # not followed inside quotes
+            ("echo $[ 1 + 2 ]", True),
+        ])
+        self.assertIn("holds a }", self.denied('echo "${x:-<(echo })%s}"' % BQ_KEPT))
+        self.assertIn("use $((...))", self.denied('echo "$[ 1 + 2 ]"'))
+
+    def test_parameter_parts_run_what_bash_runs(self):
+        # Fix round 1, security review: in a quoted ${...}, <(...) runs in a
+        # pattern part (# % / ^ , @ ?) but is text in the word of - = +; '...' are
+        # quotes in a pattern part, while the subscript and the offset expand
+        # what they hold, quoted or not.
+        self.check([
+            ('x=abc; echo "${x#<(gh pr merge 1)}"', False),
+            ('x=abc; echo "${x/a/<(gh pr merge 1)}"', False),
+            ('echo "${x:?<(gh pr merge 1)}"', False),
+            ('x=abc; echo "${x#${y:-<(gh pr merge 1)}}"', False),
+            ("echo \"${x:-<(echo '$(gh pr merge 1)')}\"", False),
+            ('echo "${x:-<(gh pr merge 1)}"', True),
+            ("x=abc; echo \"${x#'$(gh pr merge 1)'}\"", True),
+            ("x=abc; echo \"${x/a/'$(gh pr merge 1)'}\"", True),
+            ("x=abc; echo ${x:'$(gh pr merge 1)'}", False),
+            ("x=(a b); echo ${x['$(gh pr merge 1)']}", False),
+            ("x=abc; echo ${x:0:'$(gh pr merge 1)'}", False),
+            ("echo ${x:-'$(gh pr merge 1)'}", True),
+        ])
+
+    def test_single_quotes_that_bash_expands(self):
+        # Fix round 1, security review: in $((...)) and the word of a quoted
+        # ${...}, '...' hides ) and } from the search for the end, yet what it
+        # holds is expanded; a " in it cannot be checked.
+        self.check([
+            ("echo $(( ')' + '$(gh pr merge 1)' ))", False),
+            ("echo $(( ')' + '$(gh issue list -R o/pub)' ))", True),
+            ("echo $(( '\"%s\"' ))" % BQ_DROPPED, False),
+            ("echo \"${x:-'\"%s\"'}\"" % BQ_SEMI, False),
+        ])
+        reason = self.denied("echo $(( '\"%s\"' ))" % BQ_DROPPED)
+        self.assertIn("a \" inside '...'", reason)
+
+    def test_ansi_c_string_inside_expansion_denied(self):
+        # Fix round 1, security review: bash decodes a $'...' inside $((...)) or a
+        # quoted ${...} first and then expands the result.
+        tick = "$'\\x60gh pr merge 1\\x60'"
+        self.check([
+            ('echo "${x:-%s}"' % tick, False),
+            ('x=abc; echo "${x#${y:-%s}}"' % tick, False),
+            ("echo $(( %s ))" % tick, False),
+            ("echo ${x:-$(( %s ))}" % tick, False),
+            ("echo $(( ${x:-%s} ))" % tick, False),
+            ("echo ${x:-%s}" % tick, True),
+            ('echo "%s"' % tick, True),
+        ])
+        self.assertIn("$'...' inside", self.denied("echo $(( %s ))" % tick))
+
+    def test_line_continuation_inside_expansion_denied(self):
+        # Fix round 1, security review: bash removes \<newline> before it reads
+        # the $, the operator of a ${...} or the ( of a <(.
+        self.check([
+            ('echo "$\\\n(gh pr merge 1)"', False),
+            ("cat <<EOF\n$\\\n(gh pr merge 1)\nEOF", False),
+            ("echo ${x:-$\\\n(gh pr merge 1)}", False),
+            ("echo $(( $\\\n(gh pr merge 1) ))", False),
+            ("echo ${x:-<\\\n(gh pr merge 1)}", False),
+            ('echo "${x:\\\n-"%s"}"' % BQ_SEMI, False),
+            ("echo '$\\\n(gh pr merge 1)'", True),
+            ("cat <<'EOF'\n$\\\n(gh pr merge 1)\nEOF", True),
+            ('echo "$HOME" \\\n  ok', True),
+        ])
+        self.assertIn("line continuation", self.denied('echo "$\\\n(gh pr merge 1)"'))
 
     def test_wrappers_and_paths_are_unwrapped(self):
         self.check([

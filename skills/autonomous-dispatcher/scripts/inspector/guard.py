@@ -12,9 +12,14 @@ A Bash command is judged in four steps:
    `;`; comments, line continuations, fd numbers and here-document bodies are
    dropped; punctuation inside quotes is protected from shlex; every expansion
    whose value is only known at run time becomes the marker `_DYN`. The bodies
-   of `$(...)` and backticks -- unquoted, inside double quotes or inside
-   unquoted here-documents -- and of unquoted `<(...)` and `>(...)`, also
-   inside an unquoted `${...}`, are judged as commands too. Text that becomes
+   of `$(...)` and backticks are judged as commands too, wherever bash runs
+   them: unquoted, inside double quotes, unquoted here-documents, `${...}` and
+   `$((...))`, and inside the '...' that bash expands there; so are the bodies
+   of `<(...)` and `>(...)` outside quotes, also in the parts of a `${...}`
+   that bash expands like an unquoted word. A backtick body first loses the
+   backslashes that bash removes at its place (`_BQ_PLAIN`). What bash rereads
+   before it expands -- a `$'...'` or `$[...]` inside these, a line
+   continuation inside `$`, `${...}` or `<(` -- is denied. Text that becomes
    no word must not name GH_TOKEN; a word may name it only as a literal
    argument of grep, egrep, fgrep, rg or git grep (R25).
 2. `shlex` splits the flattened text into words and operators.
@@ -111,6 +116,10 @@ _OPERATORS = _SEPARATORS | _REDIRECTS
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=")
 _PARAM = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]")
 _SIMPLE_PARAM = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+# What follows ${: an optional # (length) or ! (indirection), then the name.
+_PARAM_HEAD = re.compile(r"[#!]?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])")
+_NAME_REST = re.compile(r"[A-Za-z0-9_]*")
+_CONTINUED_PAREN = re.compile(r"(?:\\\n)+\(")
 _HOME_PREFIX = re.compile("^" + _DYN + r"\$(?:HOME|\{HOME\})(?=/)")
 _BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
 _ENVIRON = re.compile(r"environb?(?![a-z])", re.IGNORECASE)
@@ -207,6 +216,18 @@ _FILE_TOOLS = {"Write": ("file_path",), "Edit": ("file_path",),
                "NotebookEdit": ("notebook_path", "file_path")}
 
 _PARSE = "cannot parse the command (%s); simplify it"
+_UNCHECKABLE = "%s cannot be checked; write the command another way"
+# Where bash expands what a '...' holds and decodes a $'...' before it expands.
+_EXPANDING = ("$((...)), $[...], a ${...} subscript or offset, or a ${...} inside double "
+              "quotes, a here-document or $((...))")
+_ANSI_C_INSIDE = _UNCHECKABLE % ("$'...' inside " + _EXPANDING)
+_QUOTE_IN_REGION = _UNCHECKABLE % ("a \" inside '...' in " + _EXPANDING)
+_PROC_IN_PARAM = _UNCHECKABLE % ("a <(...) or >(...) in a ${...} that holds a } or ends "
+                                 "inside quotes")
+_CONTINUATION = ("a line continuation inside $, ${...}, $( or <( cannot be checked; join "
+                 "the lines")
+_OLD_ARITHMETIC = ("$[...] inside double quotes, ${...}, $((...)), $[...] or a here-document "
+                   "cannot be checked; use $((...))")
 _NO_TERMINATOR = ("a here-document has no terminator line; end it with a line "
                   "that is exactly %s")
 _TOKEN_REASON = ("the command mentions GH_TOKEN; the token must never be printed or passed "
@@ -487,6 +508,19 @@ def _show(text):
     return text.replace(_DYN, "")
 
 
+# Which backslashes bash 5.1 removes from a backtick body, by where the
+# backtick sits. It always removes the one in \$, \` and \\ (_BQ_PLAIN:
+# unquoted; directly in a ${...}, $((...)) or $[...]; directly in a
+# here-document, also between double quotes there; in a "..." in the offset of
+# a ${...}). In any other "..." it also removes the one in \" (_BQ_DQUOTE),
+# except in a "..." in the word of a ${...} that is itself in double quotes, a
+# here-document or $((...)): bash drops those quotes first, keeps \" and
+# removes the backslash before any other character but a newline (_BQ_STRIPPED).
+_BQ_PLAIN, _BQ_DQUOTE, _BQ_STRIPPED = range(3)
+# The parts of a ${...} (see _Scanner._parameter).
+_NAME, _SUBSCRIPT, _OPERATOR, _WORD, _PATTERN, _SUBSTRING = range(6)
+
+
 class _Scanner:
     """One pass over shell text, the way bash reads it (see the module docstring).
 
@@ -530,7 +564,7 @@ class _Scanner:
             elif c == '"':
                 self._double_quoted()
             elif c == "`":
-                self._backquoted(quoted=False)
+                self._backquoted(_BQ_PLAIN)
             elif c == "$":
                 self._dollar(quoted=False)
             elif c in "<>" and s.startswith("(", self.i + 1):
@@ -608,7 +642,8 @@ class _Scanner:
         self.out.append(self.s[self.i:end + 1].translate(_PROTECT))
         self.i = end + 1
 
-    def _double_quoted(self):
+    def _double_quoted(self, rule=_BQ_DQUOTE):
+        """A "..." string; `rule` says how bash reads the backslashes of a backtick in it."""
         s = self.s
         self._put('"', 1)
         while True:
@@ -629,17 +664,23 @@ class _Scanner:
             elif c == "$":
                 self._dollar(quoted=True)
             elif c == "`":
-                self._backquoted(quoted=True)
+                self._backquoted(rule)
             else:
                 self._put(c.translate(_PROTECT), 1)
 
-    def _backquoted(self, quoted):
-        """`...` runs to the next unescaped backtick; \\$, \\` and \\\\ are unescaped."""
+    def _backquoted(self, rule):
+        """`...` runs to the next unescaped backtick; `rule` (see _BQ_PLAIN) says
+        which backslashes bash removes from the body."""
         s, j, body = self.s, self.i + 1, []
-        special = "$`\\\"" if quoted else "$`\\"
         while j < len(s) and s[j] != "`":
             if s[j] == "\\" and j + 1 < len(s):
-                body.append(s[j + 1] if s[j + 1] in special else s[j:j + 2])
+                nxt = s[j + 1]
+                if nxt == '"':
+                    body.append(nxt if rule == _BQ_DQUOTE else s[j:j + 2])
+                elif nxt in "$`\\" or (rule == _BQ_STRIPPED and nxt != "\n"):
+                    body.append(nxt)
+                else:
+                    body.append(s[j:j + 2])
                 j += 2
             else:
                 body.append(s[j])
@@ -653,12 +694,16 @@ class _Scanner:
     def _dollar(self, quoted):
         s, i = self.s, self.i
         nxt = s[i + 1:i + 2]
+        if s.startswith("\\\n", i + 1) or (nxt == "(" and _CONTINUED_PAREN.match(s, i + 2)):
+            raise _Deny(_CONTINUATION)  # bash joins the lines before it reads the $
         if s.startswith("$((", i) and self._arithmetic(i + 3, "(", ")"):
             return
         if nxt == "(":
             self.i = i + 2
             self._substitution()
         elif nxt == "[":
+            if quoted:  # not followed: an enclosing ${...} may end inside it
+                raise _Deny(_OLD_ARITHMETIC)
             self._arithmetic(i + 2, "[", "]")
         elif nxt == "{":
             self._parameter(quoted)
@@ -677,16 +722,22 @@ class _Scanner:
     def _substitution(self):
         """$(, <( or >(: self.i is just after the `(`; the body is judged as commands."""
         start = self.i
-        end = self.memo.get(start)
-        if end is None:
-            end = _Scanner(self.s, start, True, self.memo).skip_subst()
-            self.memo[start] = end
+        end = self._substitution_end(start)
         self.bodies.append(self.s[start:end - 1])
         self.out.append(_DYN)
         self.i = end
 
+    def _substitution_end(self, start):
+        """Where the $(, <( or >( whose body starts at `start` ends."""
+        end = self.memo.get(start)
+        if end is None:
+            end = _Scanner(self.s, start, True, self.memo).skip_subst()
+            self.memo[start] = end
+        return end
+
     def _arithmetic(self, j, open_, close):
-        """$((...)) or $[...] from j; substitutions inside run even in single quotes.
+        """$((...)) or $[...] from j. Single quotes hide parentheses from the
+        search for the end, but substitutions inside them run (`_region`).
 
         For $(( bash decides while reading: when the `)` matching the inner `(`
         is not directly followed by `)`, the text is a command substitution that
@@ -725,12 +776,17 @@ class _Scanner:
                 return False
             elif c == "\\":
                 j += 1
+            elif c == "'":
+                j = self._region(j)
+                continue
             elif c in "$`\"":
+                if s.startswith("$'", j):  # bash decodes it, then expands the result
+                    raise _Deny(_ANSI_C_INSIDE)
                 self.i = j
                 if c == "$":
                     self._dollar(quoted=True)
                 elif c == "`":
-                    self._backquoted(quoted=True)
+                    self._backquoted(_BQ_PLAIN)
                 else:
                     self._double_quoted()
                 j = self.i
@@ -744,37 +800,93 @@ class _Scanner:
         self.memo[key] = (j, bodies)
         return True
 
-    def _parameter(self, quoted):
-        """${...} ends at the first plain `}`; substitutions inside it run, and
-        so do <(...) and >(...) when the ${...} is not inside double quotes."""
+    def _parameter(self, quoted, in_dq=False):
+        """${...}: a name, maybe a [subscript], maybe an operator and its text.
+
+        bash ends it at the first plain `}`, finding the end of each <(...) or
+        >(...) on the way (`ends`). Substitutions inside run and backticks keep
+        \\" (_BQ_PLAIN). How the rest is expanded depends on the part (bash
+        5.1). The text of - = + (with or without :) is a word: unquoted, its
+        '...' are real quotes and its <(...) and >(...) run; when the ${...} is
+        `quoted` (inside double quotes, a here-document or $((...))), bash
+        removes the word's quotes first, so what a '...' holds is expanded
+        (`_region`), a "..." follows _BQ_STRIPPED and <(...) is plain text. The
+        text of ? # % / ^ , @ is expanded like an unquoted word even then. The
+        subscript and the :offset:length are arithmetic: '...' is expanded,
+        <(...) is plain text, and a "..." in the offset keeps \\" too.
+        `in_dq`: the ${...} sits, unquoted, inside a quoted ${...}; bash has
+        already turned each $'...' in it into raw text, which then runs.
+        """
         s, start, mark = self.s, self.i, len(self.out)
-        j = self.i + 2
+        head = _PARAM_HEAD.match(s, start + 2)
+        if not head:
+            raise _Deny(_PARSE % "bash cannot expand this ${...}")
+        j, part, depth, ends = head.end(), _NAME, 0, []
+        dq = quoted or in_dq
         while True:
             if j >= len(s):
                 raise _Deny(_PARSE % "a ${ has no closing }")
+            while ends and j >= ends[-1]:
+                if j > ends[-1]:
+                    raise _Deny(_PROC_IN_PARAM)
+                ends.pop()
             c = s[j]
+            if part in (_NAME, _OPERATOR) and s.startswith("\\\n", j):
+                j += 2  # bash removes the line continuation; the name may go on
+                if part == _NAME:
+                    j = _NAME_REST.match(s, j).end()
+                continue
+            if part in (_NAME, _OPERATOR) and c != "}":
+                if c == "[" and part == _NAME:
+                    part, depth, j = _SUBSCRIPT, 1, j + 1
+                else:
+                    part, j = self._parameter_part(j, head.group(0).startswith("!"))
+                continue
             if c == "}":
+                if ends:
+                    raise _Deny(_PROC_IN_PARAM)
+                if part == _SUBSCRIPT:
+                    raise _Deny(_PARSE % "a ${...} subscript has no closing ]")
                 j += 1
                 break
+            expanded = (quoted and part == _WORD) or part in (_SUBSCRIPT, _SUBSTRING)
             if c == "\\":
                 j += 2
-            elif c == "'" and not quoted:
+            elif c == "'" and expanded:
+                j = self._region(j)
+            elif c == "'":
                 end = s.find("'", j + 1)
                 if end < 0:
                     raise _Deny(_PARSE % "a single quote is not closed")
                 j = end + 1
-            elif c in "<>" and not quoted and s.startswith("(", j + 1):
-                self.i = j + 2
-                self._substitution()
-                j = self.i
+            elif c in "<>" and _CONTINUED_PAREN.match(s, j + 1):
+                raise _Deny(_CONTINUATION)
+            elif c in "<>" and s.startswith("(", j + 1):
+                end = self._substitution_end(j + 2)
+                if not expanded:  # it runs
+                    self.bodies.append(s[j + 2:end - 1])
+                ends.append(end)
+                j += 2
+            elif part == _SUBSCRIPT and c in "[]":
+                depth += 1 if c == "[" else -1
+                j += 1
+                if not depth:
+                    part = _OPERATOR
+            elif c == "$" and s.startswith("$[", j):  # bash ends the ${...} at a } in it
+                raise _Deny(_OLD_ARITHMETIC)
+            elif c == "$" and s.startswith("$'", j) and (dq or expanded):
+                raise _Deny(_ANSI_C_INSIDE)  # bash decodes it, then expands the result
             elif c in "\"$`":
                 self.i = j
                 if c == '"':
-                    self._double_quoted()
+                    self._double_quoted(_BQ_STRIPPED if quoted and part == _WORD else
+                                        _BQ_PLAIN if part == _SUBSTRING else _BQ_DQUOTE)
+                elif s.startswith("${", j):
+                    self._parameter(expanded, in_dq=dq)
                 elif c == "$":
-                    self._dollar(quoted)
+                    self._dollar(expanded)
                 else:
-                    self._backquoted(quoted=True)
+                    self._backquoted(_BQ_PLAIN)
                 j = self.i
             else:
                 j += 1
@@ -783,6 +895,31 @@ class _Scanner:
         _check_dropped(raw)
         self.out.append(_DYN + raw if _SIMPLE_PARAM.fullmatch(raw) else _DYN)
         self.i = j
+
+    def _parameter_part(self, j, indirect):
+        """The operator of a ${...} at j: (the part that follows, its start)."""
+        c, nxt = self.s[j], self.s[j + 1:j + 2]
+        if nxt == "\\" and self.s.startswith("\n", j + 2):
+            raise _Deny(_CONTINUATION)
+        if c == ":":
+            if nxt and nxt in "-=+":
+                return _WORD, j + 2
+            return (_PATTERN, j + 2) if nxt == "?" else (_SUBSTRING, j + 1)
+        if c in "-=+":
+            return _WORD, j + 1
+        if c in "?#%/^,@" or (c == "*" and indirect):
+            return _PATTERN, j + 1
+        raise _Deny(_PARSE % "bash cannot expand this ${...}")
+
+    def _region(self, j):
+        """'...' at j in $((...)), $[...], a ${...} subscript or offset, or the
+        word of a quoted ${...}: it hides ) and } from bash's search for the
+        end, yet what it holds is expanded. Returns the position after it."""
+        end = self.s.find("'", j + 1)
+        if end < 0:
+            raise _Deny(_PARSE % "a single quote is not closed")
+        self._expanded(self.s[j + 1:end], region=True)
+        return end + 1
 
     def _ansi_c(self):
         s, j = self.s, self.i + 2
@@ -838,7 +975,7 @@ class _Scanner:
                     break
             _check_dropped(s[start:self.i])
             if not quoted:
-                self._heredoc_substitutions(s[start:line_start])
+                self._expanded(s[start:line_start])
 
     def _heredoc_line(self, quoted):
         """Read one line; with an unquoted word, backslash-newline joins lines."""
@@ -853,17 +990,22 @@ class _Scanner:
                 return "".join(parts)
             parts.append(piece[:-1])
 
-    def _heredoc_substitutions(self, body):
-        """An unquoted here-document runs its $(...), `...` and ${...} parts."""
-        sub = _Scanner(body)
-        while sub.i < len(body):
-            c = body[sub.i]
+    def _expanded(self, text, region=False):
+        """Text that bash expands like the inside of "..." without its quotes: an
+        unquoted here-document body, or what a '...' holds (`region`, see
+        _region). Only its $..., `...` and \\ parts matter. A " in a region is
+        refused: bash would read what follows it as quoted."""
+        sub = _Scanner(text)
+        while sub.i < len(text):
+            c = text[sub.i]
             if c == "\\":
                 sub.i += 2
             elif c == "$":
                 sub._dollar(quoted=True)
             elif c == "`":
-                sub._backquoted(quoted=False)
+                sub._backquoted(_BQ_PLAIN)
+            elif c == '"' and region:
+                raise _Deny(_QUOTE_IN_REGION)
             else:
                 sub.i += 1
         self.bodies.extend(sub.bodies)
