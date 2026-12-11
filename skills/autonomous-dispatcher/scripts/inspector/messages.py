@@ -1,0 +1,229 @@
+"""Slack message templates (Chinese). Every dynamic value goes through clean()."""
+import dataclasses
+import datetime
+import re
+import zoneinfo
+from typing import List, Optional, Tuple
+
+from .model import Finding
+
+FOOTER = "回 OK 加 autonomous，回 不做 关闭；有多个提案时写编号，如「做 #12」"
+REVIEW_TEXT = {
+    "reviewed": "评审通过",
+    "needs-decision": "评审未通过，需要你决定",
+    "pending": "评审未完成，明天重试",
+    "review-stuck": "两次没评审完，需要你看日志",
+}
+DAILY_ORDER = ("stalled", "idle", "dispatcher", "ci", "cve", "cve_held", "fetch_failed")
+_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+@dataclasses.dataclass(frozen=True)
+class Item:
+    kind: str
+    project: str
+    finding: Optional[Finding] = None
+    issue_url: Optional[str] = None
+    issue_no: Optional[int] = None
+    state: Optional[str] = None
+    stage: Optional[str] = None
+
+
+def clean(text) -> str:
+    text = _COMMENT.sub("", str(text))
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return " ".join(text.split())
+
+
+def _link(url, text: str) -> str:
+    """text is already cleaned; the URL is linked only when it is safe."""
+    if (url and url.startswith("https://")
+            and not re.search(r"[\s<>|]", url)):
+        return "<%s|%s>" % (url.replace("&", "&amp;"), text)
+    return text
+
+
+def _proposal(item: Item) -> Tuple[str, bool]:
+    """Returns (suffix, has_proposal_link)."""
+    state = item.state
+    if state == "create-retry":
+        return " → 提案未建成，明天重试", False
+    if state == "create-stuck":
+        return " → 提案两次没建成，需要你看日志", False
+    if state is not None and state not in REVIEW_TEXT:
+        raise ValueError("unknown proposal state: %r" % state)
+    if not item.issue_url:
+        return "", False
+    num = "#%s" % clean(item.issue_no)
+    linked = _link(item.issue_url, num)
+    suffix = " → 提案 %s" % linked
+    if state:
+        suffix += "（%s）" % REVIEW_TEXT[state]
+    return suffix, linked != num
+
+
+def _key_parts(finding: Finding) -> dict:
+    """The one place that reads the pinned key formats (see model.Finding)."""
+    key = finding.key
+    kind = key.split(":", 1)[0]
+    if kind in ("stalled", "idle"):
+        tail = key.split("#", 1)[1]
+        number, _, label = tail.partition(":")
+        return {"n": number, "label": label}
+    if kind == "ci":
+        return {"workflow": key.split(":", 2)[2]}
+    if kind == "dispatcher":
+        return {"check": key.rsplit(":", 1)[1]}
+    return {}
+
+
+def _need(item: Item) -> Finding:
+    if item.finding is None:
+        raise ValueError("%s item needs a finding" % item.kind)
+    return item.finding
+
+
+def _line(item: Item) -> Tuple[str, bool]:
+    p = clean(item.project)
+    kind = item.kind
+    if kind in ("stalled", "idle"):
+        f = _need(item)
+        parts = _key_parts(f)
+        reason = clean(f.detail)
+        why = "：" + reason if reason else ""
+        if kind == "stalled":
+            return "• %s #%s 已停（stalled）%s → 回「重试 #%s」" % (
+                p, parts["n"], why, parts["n"]), False
+        return "• %s #%s 在 %s 已 %s 小时没有动静%s" % (
+            p, parts["n"], clean(parts["label"]), clean(f.hours), why), False
+    if kind == "dispatcher":
+        f = _need(item)
+        check = _key_parts(f)["check"]
+        detail = clean(f.detail)
+        if check == "cron_missing":
+            body = "crontab 里没有调度行"
+        elif check == "tick_stale":
+            body = {"missing": "找不到 tick 日志",
+                    "no-complete": "tick 日志里没有完成记录"}.get(
+                        detail, "%s 分钟没有完成一轮 tick" % detail)
+        elif check == "tick_error":
+            body = "最近一轮 tick 报错：%s" % detail
+        else:
+            raise ValueError("unknown dispatcher check: %r" % check)
+        return "• %s 调度器：%s" % (p, body), False
+    if kind == "ci":
+        f = _need(item)
+        suffix, linked = _proposal(item)
+        run = _link(f.url, "运行记录")
+        return "• %s main 上「%s」失败（%s）%s" % (
+            p, clean(_key_parts(f)["workflow"]), run, suffix), linked
+    if kind == "fetch_failed":
+        return "• %s 数据读取失败：%s（详见日志）" % (p, clean(item.stage or "")), False
+    if kind == "suggestion":
+        suffix, linked = _proposal(item)
+        return "• 建议：%s%s" % (clean(_need(item).title), suffix), linked
+    if kind == "suggestion_config":
+        return "• 建议（只改本机配置）：%s" % clean(_need(item).title), False
+    raise ValueError("unknown item kind: %r" % kind)
+
+
+def _daily_lines(items: List[Item]) -> List[Tuple[str, bool]]:
+    out = []
+    for kind in DAILY_ORDER:
+        group = [i for i in items if i.kind == kind]
+        if kind in ("cve", "cve_held"):
+            by_project = {}
+            for i in group:
+                by_project.setdefault(i.project, []).append(i)
+            for project, members in by_project.items():
+                p, k = clean(project), len(members)
+                if kind == "cve":
+                    suffix, linked = _proposal(members[0])
+                    out.append(("• %s 依赖有 %d 个高危/严重漏洞%s" % (p, k, suffix), linked))
+                else:
+                    m = clean(members[0].issue_no)
+                    out.append(("• %s 又发现 %d 个高危/严重漏洞，等 #%s 关闭后再提" % (p, k, m), False))
+        else:
+            out.extend(_line(i) for i in group)
+    unknown = {i.kind for i in items} - set(DAILY_ORDER)
+    if unknown:
+        raise ValueError("unknown item kind: %r" % sorted(unknown)[0])
+    return out
+
+
+def cap_note(deferred: int, cap: int) -> str:
+    return "• 另有 %d 个提案今天已达上限（%d 个），明天继续" % (deferred, cap)
+
+
+def daily(date_label: str, items: List[Item], cap_note: Optional[str],
+          limit_lines: int) -> Tuple[Optional[str], Optional[str]]:
+    lines = _daily_lines(items)
+    if not lines and not cap_note:
+        return None, None
+    header = "巡检 %s：%d 项新发现" % (clean(date_label), len(lines))
+
+    def build(k: int) -> List[str]:
+        shown = lines[:k]
+        out = [header] + [t for t, _ in shown]
+        if k < len(lines):
+            out.append("另有 %d 项，见线程" % (len(lines) - k))
+        if cap_note:
+            out.append(cap_note)
+        if any(link for _, link in shown):
+            out.append(FOOTER)
+        return out
+
+    k = len(lines)
+    while k > 0 and len(build(k)) > limit_lines:
+        k -= 1
+    root = "\n".join(build(k))
+    if k == len(lines):
+        return root, None
+    rest = lines[k:]
+    over = [t for t, _ in rest]
+    if any(link for _, link in rest):
+        over.append(FOOTER)
+    return root, "\n".join(over)
+
+
+def _tz_time(when: datetime.datetime, tz: str) -> datetime.datetime:
+    if when.tzinfo is None:
+        raise ValueError("naive datetime")
+    return when.astimezone(zoneinfo.ZoneInfo(tz))
+
+
+def date_label(when: datetime.datetime, tz: str) -> str:
+    return _tz_time(when, tz).strftime("%m-%d")
+
+
+def time_label(when: datetime.datetime, tz: str) -> str:
+    return _tz_time(when, tz).strftime("%m-%d %H:%M")
+
+
+def failure(stage: str, error: str, log_path: str) -> str:
+    return "巡检失败（%s）：%s。日志：%s" % (clean(stage), clean(error), clean(log_path))
+
+
+def rereview(issue_no: int, state: str) -> str:
+    if state not in REVIEW_TEXT:
+        raise ValueError("unknown review state: %r" % state)
+    return "#%s 复评：%s" % (clean(issue_no), REVIEW_TEXT[state])
+
+
+def watchdog_stale(hours, last_time: str, label: str) -> str:
+    return "巡检已 %s 小时没有成功运行（最后一次 %s），请检查%s上的巡检 cron" % (
+        clean(hours), clean(last_time), clean(label))
+
+
+def watchdog_unreachable(error: str, label: str) -> str:
+    return "读不到巡检状态（%s），请检查%s" % (clean(error), clean(label))
+
+
+def weekly(range_label: str, summary_lines: List[str], suggestions: List[Item]) -> str:
+    out = ["周报 %s" % clean(range_label)]
+    out.extend(clean(s) for s in summary_lines)
+    rendered = [_line(i) for i in suggestions]
+    out.extend(t for t, _ in rendered)
+    if any(link for _, link in rendered):
+        out.append(FOOTER)
+    return "\n".join(out)

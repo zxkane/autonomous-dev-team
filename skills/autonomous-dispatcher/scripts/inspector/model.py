@@ -47,6 +47,7 @@ class Finding:
     severity: Optional[str] = None
     ids: FrozenSet[str] = frozenset()
     needs_proposal: bool = False
+    hours: Optional[int] = None  # idle findings: whole hours since last activity
 
 
 @dataclasses.dataclass(frozen=True)

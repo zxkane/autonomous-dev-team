@@ -80,6 +80,8 @@ class IssueTests(unittest.TestCase):
         found = {f.key: f for f in self.run_checks()}
         self.assertIn("idle:example-org/example-repo#7:in-progress", found)
         self.assertEqual(found["idle:example-org/example-repo#7:in-progress"].kind, "idle")
+        self.assertEqual(found["idle:example-org/example-repo#7:in-progress"].hours, 7)
+        self.assertIsNone(found["stalled:example-org/example-repo#5"].hours)
         # issue 8 was touched 30 minutes ago; issue 9 has no pipeline label
         self.assertEqual(sorted(found), [
             "idle:example-org/example-repo#7:in-progress",

@@ -104,13 +104,15 @@ def issue_findings(project, issues, prs, comments_by_issue, trusted, now,
         active = max([parse_time(issue["updatedAt"])] + pr_updates.get(n, []))
         if active >= cutoff:
             continue
+        idle_for = int((now - active).total_seconds() // 3600)
         for label in PIPELINE_LABELS:
             if label in labels:
                 out.append(Finding(
                     key="idle:%s#%d:%s" % (repo, n, label), kind="idle",
                     project=project.id, repo=repo,
                     title="#%d idle in %s: %s" % (n, label, issue.get("title", "")),
-                    detail=detail(), url=issue.get("url", "")))
+                    detail=detail(), url=issue.get("url", ""),
+                    hours=idle_for))
     return out
 
 
