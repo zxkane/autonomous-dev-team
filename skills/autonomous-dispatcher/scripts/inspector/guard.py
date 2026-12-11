@@ -49,24 +49,30 @@ RESERVED_MARKERS = (
 )
 
 # Private details that must not reach a public repository, always applied
-# together with the config's deny_patterns (R24). The built-ins are searched
-# through _BUILTIN_SEARCH, case-insensitively except the Slack ID; deny_patterns
-# are case-insensitive.
+# together with the config's deny_patterns (R24, R24a). The built-ins are
+# searched through _BUILTIN_SEARCH, case-insensitively except the Slack ID;
+# deny_patterns are case-insensitive. Only the account ID is searched in the
+# text without its GitHub Actions run and job URLs.
 PUBLIC_PATTERNS = (
     r"issuecomment-\d+",
-    r"(?<!/runs/)(?<!/job/)(?<!/jobs/)\b\d{12}\b",  # not a GitHub Actions run or job ID
+    r"\b\d{12}\b",
     r"arn:aws[\w-]*:[^\s]*:\d{12}:",
-    r"[\w.+-]+@[a-z][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}\b",  # not pkg@1.2.3 or action@v4.1.0
+    r"[\w.+-]+@[a-z0-9][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}\b",  # not pkg@1.2.3 or action@v4.1.0
     r"\b[CUW]0[A-Z0-9]{8,10}\b",  # upper case only: c0ffee1234 is a short commit SHA
     r"\bi-[0-9a-f]{8,17}\b",
 )
+_ACCOUNT_ID = PUBLIC_PATTERNS[1]
 _BUILTIN_SEARCH = {pattern: re.compile(pattern, re.IGNORECASE) for pattern in PUBLIC_PATTERNS}
 # The e-mail pattern backtracks quadratically on a long word. This search finds
 # a match exactly when it does (one local-part character before the @ is
 # enough) in linear time; scan_public still reports the pattern itself.
 _BUILTIN_SEARCH[PUBLIC_PATTERNS[3]] = re.compile(
-    r"[\w.+-]@[a-z][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}\b", re.IGNORECASE)
+    r"[\w.+-]@[a-z0-9][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}\b", re.IGNORECASE)
 _BUILTIN_SEARCH[PUBLIC_PATTERNS[4]] = re.compile(PUBLIC_PATTERNS[4])
+# A GitHub Actions run or job URL; the IDs in it are not account IDs.
+_ACTIONS_URL = re.compile(
+    r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+(?:/attempts/\d+)?(?:/jobs?/\d+)?",
+    re.IGNORECASE)
 
 # A GitHub token in any form; a gh write must not post one, and mask_tokens
 # keeps it out of reasons and logs.
@@ -284,7 +290,8 @@ def load(path: str) -> GuardConfig:
 def scan_public(text: str, patterns: List[str]) -> Optional[str]:
     """Return the first private-detail pattern that matches text (never the match)."""
     for pattern in PUBLIC_PATTERNS:
-        if _BUILTIN_SEARCH[pattern].search(text):
+        searched = _ACTIONS_URL.sub("", text) if pattern == _ACCOUNT_ID else text
+        if _BUILTIN_SEARCH[pattern].search(searched):
             return pattern
     for pattern in patterns:
         if re.search(pattern, text, re.IGNORECASE):

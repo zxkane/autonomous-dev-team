@@ -29,6 +29,8 @@ SESSION_SECRET = "v1." + "5f" * 20  # not token-shaped: only `secrets` catches i
 USER_EMAIL = "user" + "@" + "example.com"
 LOWER_HEX = "c0" + "ffee1234"  # an abbreviated SHA, not a Slack ID (R24)
 JOB_URL = "https://github.com/o/pub/actions/runs/123/job/" + TWELVE_DIGITS
+JOB_URL_12 = "https://github.com/o/pub/actions/runs/%s/job/%s" % (TWELVE_DIGITS, TWELVE_DIGITS)
+DIGIT_EMAIL = "x" + "@" + "163.com"  # the first domain label starts with a digit (R24a)
 
 
 class GuardCase(unittest.TestCase):
@@ -115,13 +117,17 @@ class GhWriteTests(GuardCase):
 
     def test_public_patterns_allow_versions_and_job_urls(self):
         b = self.body("Bump pkg@1.2.3, actions/checkout@v4.1.0 and @types/node@20.1.0.\n"
-                      "Failing job: %s (commit %s)\n" % (JOB_URL, LOWER_HEX))
+                      "Failing job: %s (commit %s), retried in %s\n"
+                      % (JOB_URL, LOWER_HEX, JOB_URL_12))
         self.check([
             ("gh issue create -R o/pub --title 'Bump pkg@1.2.3' --body-file %s "
              "--label proposal" % b, True),
             ("gh issue comment 5 -R o/pub --body 'see %s'" % JOB_URL, True),
+            ("gh issue comment 5 -R o/pub --body 'see %s'" % JOB_URL_12, True),
         ])
-        for text in (USER_EMAIL, TWELVE_DIGITS, SLACK_ID):
+        for text in (USER_EMAIL, DIGIT_EMAIL, TWELVE_DIGITS, SLACK_ID,
+                     "s3://bucket/runs/" + TWELVE_DIGITS, "see /job/" + TWELVE_DIGITS,
+                     "https://github.com/o/secretproj/actions/runs/123"):
             with self.subTest(text=text):
                 reason = self.denied("gh issue comment 5 -R o/pub --body 'x %s'" % text)
                 self.assertIn("public", reason)
@@ -900,28 +906,36 @@ class ConfigAndScanTests(GuardCase):
         self.assertIsNotNone(hit)
         self.assertNotIn(EMAIL, hit)
         for text in (TWELVE_DIGITS, COMMENT_LINK, ARN, SLACK_ID, INSTANCE_ID,
-                     INSTANCE_ID.upper(), USER_EMAIL, "AWSLogs/%s/" % TWELVE_DIGITS,
-                     "/run/" + TWELVE_DIGITS):
+                     INSTANCE_ID.upper(), USER_EMAIL, DIGIT_EMAIL, "AWSLogs/%s/" % TWELVE_DIGITS,
+                     "/run/" + TWELVE_DIGITS, "/runs/" + TWELVE_DIGITS, "/jobs/" + TWELVE_DIGITS,
+                     "s3://bucket/runs/" + TWELVE_DIGITS, "see /job/" + TWELVE_DIGITS,
+                     JOB_URL_12 + " for " + TWELVE_DIGITS,
+                     "https://github.com/o/%s/actions/runs/1" % INSTANCE_ID):
             with self.subTest(text=text):
                 self.assertIsNotNone(guard.scan_public("x %s y" % text, []))
         for text in ("pkg@1.2.3", "actions/checkout@v4.1.0", "@types/node@20.1.0", JOB_URL,
-                     "/jobs/" + TWELVE_DIGITS, "/runs/" + TWELVE_DIGITS, LOWER_HEX,
+                     JOB_URL_12, JOB_URL_12.upper(), JOB_URL_12.split("/job/")[0],
+                     JOB_URL_12.replace("/job/", "/attempts/2/jobs/"), LOWER_HEX,
                      SLACK_ID.lower()):
             with self.subTest(text=text):
                 self.assertIsNone(guard.scan_public("x %s y" % text, []))
+        # Only the account-ID search skips Actions URLs; deny_patterns see them.
+        self.assertEqual(guard.scan_public("see https://github.com/o/secretproj/actions/runs/1",
+                                           ["secretproj"]), "secretproj")
 
     def test_email_search_agrees_with_pattern_and_is_linear(self):
         email = guard.PUBLIC_PATTERNS[3]
         shaped = tuple(local + "@" + domain for local, domain in (  # R9: built at run time
             ("a", "b.cd"), ("Foo", "Example.COM"), ("a", "1b.cd"), ("a", "b.cd1"),
-            ("a", "b.cd.e"), ("x", "y-z.ab")))
+            ("a", "b.cd.e"), ("x", "y-z.ab"), ("a", "1.2.cd"), ("a", "-b.cd"), ("a", "_b.cd")))
         for text in (EMAIL, "a@b.c", "x a@b y", "@b.c", "a@b", "a@.c", "a.@b.c", "pkg@1.2",
                      "a" * 50 + "@" + "b" * 50, "no at sign here", "+@-.x", "a@b-c.d",
-                     "a@b.c1", "pkg@1.2.3", "actions/checkout@v4.1.0", "a@b.c-d.ef") + shaped:
+                     "a@b.c1", "pkg@1.2.3", "actions/checkout@v4.1.0", "a@b.c-d.ef",
+                     DIGIT_EMAIL) + shaped:
             with self.subTest(text=text):
                 expected = re.search(email, text, re.IGNORECASE) is not None
                 self.assertEqual(guard.scan_public(text, []) == email, expected)
-        for text in ("a" * 300000, "a@b." + "x" * 300000 + "1"):
+        for text in ("a" * 300000, "a@b." + "x" * 300000 + "1", "a@1." + "x" * 300000 + "1"):
             started = time.monotonic()
             self.assertIsNone(guard.scan_public(text, []))
             self.assertLess(time.monotonic() - started, 10)  # the plain pattern needs minutes
