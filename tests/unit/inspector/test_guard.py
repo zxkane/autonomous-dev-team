@@ -710,6 +710,58 @@ class EnvironmentAndGitTests(GuardCase):
             ("grep -rn 'test environment' .github/", True),
         ])
 
+    def test_gh_token_as_search_pattern(self):
+        # R25: the name may be searched for; it may not be read, set or passed on.
+        self.check([
+            ("grep -rn GH_TOKEN .github/", True),
+            ("git grep -n GH_TOKEN", True),
+            ("git -C repo grep -n GH_TOKEN -- .github", True),
+            ("git grep -neGH_TOKEN", True),
+            ("rg -n GH_TOKEN .github", True),
+            ("egrep -rn 'GH_TOKEN|GITHUB_TOKEN' .github", True),
+            ("fgrep -r GH_TOKEN .", True),
+            ("timeout 10 grep -rln GH_TOKEN .github/workflows | head -5", True),
+            ("n=$(grep -c GH_TOKEN .github/workflows/ci.yml); echo \"$n\"", True),
+        ])
+        for command in (
+                "grep -e \"$GH_TOKEN\" f",
+                "unset GH_TOKEN; gh issue list",
+                "printenv GH_TOKEN",
+                "grep \"${GH_TOKEN}\" f",
+                "grep ${GH_TOKEN:0:4} f",
+                "grep '$GH_TOKEN' f",  # R25: no $ in the word, even a quoted one
+                "grep '`GH_TOKEN`' f",
+                "grep \"$(echo x)GH_TOKEN\" f",
+                "git -C GH_TOKEN grep -n x",
+                "git log --grep=GH_TOKEN",
+                "echo GH_TOKEN",
+                "export GH_TOKEN",
+                "GH_TOKEN=x gh issue list -R o/pub",
+                "env -u GH_TOKEN gh issue list -R o/pub",
+                "env -u GH_TOKEN grep x f",
+                "grep x f > GH_TOKEN.txt",
+                "bash -c 'grep GH_TOKEN f'",
+                "find .github -exec grep -l GH_TOKEN {} +",
+                "grep -rn GH_TOKEN . # GH_TOKEN",
+                "cat <<EOF\n$GH_TOKEN\nEOF",
+                "cat <<GH_TOKEN\nx\nGH_TOKEN",
+                "python3 <<'EOF'\nimport os; print(os.getenv('GH_TOKEN'))\nEOF",
+                "echo $(( GH_TOKEN ))",
+                "echo ${#GH_TOKEN}",
+                "echo ${x:-$GH_TOKEN}",
+                "echo ${GH_TO\\\nKEN:0:4}",
+                "python3 -c $'import os\\nprint(os.getenv(\"GH_TOKEN\"))'",
+                # A search that runs another program on what it finds is not
+                # exempt: git grep -O runs a shell command, rg --pre a program.
+                "git grep -O'printenv GH_TOKEN' -e x",
+                "git grep -nOprintenv -e x -- GH_TOKEN",
+                "git grep --open-files-in-pager=printenv GH_TOKEN",
+                "git grep --op=printenv GH_TOKEN",
+                "rg --pre printenv . GH_TOKEN",
+                "rg --pre=printenv . GH_TOKEN"):
+            with self.subTest(command=command):
+                self.assertIn("mentions GH_TOKEN", self.denied(command))
+
     def test_git_push_denied(self):
         self.check([
             ("git push", False),

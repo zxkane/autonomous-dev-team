@@ -14,7 +14,9 @@ A Bash command is judged in four steps:
    whose value is only known at run time becomes the marker `_DYN`. The bodies
    of `$(...)` and backticks -- unquoted, inside double quotes or inside
    unquoted here-documents -- and of unquoted `<(...)` and `>(...)`, also
-   inside an unquoted `${...}`, are judged as commands too.
+   inside an unquoted `${...}`, are judged as commands too. Text that becomes
+   no word must not name GH_TOKEN; a word may name it only as a literal
+   argument of grep, egrep, fgrep, rg or git grep (R25).
 2. `shlex` splits the flattened text into words and operators.
 3. `_segments` cuts the words into simple commands at the separators and sets
    redirections aside with their targets.
@@ -146,6 +148,10 @@ _WRITE_CALL_COMMANDS = {"cd", "pushd", "popd", "pwd", "true", "false", "test", "
                         "echo", "printf", "cat", "head", "tail", "grep", "wc", "ls",
                         "sleep", "gh"}
 _DUMPERS = {"printenv", "set", "export", "declare", "typeset", "compgen"}
+# Commands whose arguments may name GH_TOKEN, with git grep (R25); a word with
+# $, a backtick or a run-time part may not.
+_SEARCHERS = {"grep", "egrep", "fgrep", "rg"}
+_NOT_LITERAL = "$`" + _DYN
 # Variables that configure git or name a program it runs (R23 addendum, like
 # git -c); the pagers only as cat or empty. Not followed: builtins that assign
 # to a variable named by an operand (read, printf -v, mapfile, getopts), loop
@@ -203,7 +209,9 @@ _FILE_TOOLS = {"Write": ("file_path",), "Edit": ("file_path",),
 _PARSE = "cannot parse the command (%s); simplify it"
 _NO_TERMINATOR = ("a here-document has no terminator line; end it with a line "
                   "that is exactly %s")
-_TOKEN_REASON = "the command mentions GH_TOKEN; the token must never be printed or passed on"
+_TOKEN_REASON = ("the command mentions GH_TOKEN; the token must never be printed or passed "
+                 "on (grep, egrep, fgrep, rg and git grep may search for the name, written "
+                 "literally)")
 _DUMP_REASON = ("printing the environment is not allowed; print only the variable "
                 "you need (for example: printenv HOME)")
 _ENVIRON_REASON = ("reading the process environment is not allowed; print only "
@@ -426,8 +434,6 @@ def _judge_bash(command, cfg, cwd, secrets):
 def _judge_shell(text, ctx, depth):
     if depth > _MAX_DEPTH:
         raise _Deny("the command nests shells or substitutions too deeply to check; split it up")
-    if "GH_TOKEN" in text:
-        raise _Deny(_TOKEN_REASON)
     if _RESERVED_CHARS.search(text):
         raise _Deny("the command contains private-use Unicode characters; remove them")
     scanner = _Scanner(text)
@@ -539,7 +545,9 @@ class _Scanner:
                 self._heredoc_bodies()
             elif c == "#" and self._word_start():
                 end = s.find("\n", self.i)
-                self.i = len(s) if end < 0 else end
+                end = len(s) if end < 0 else end
+                _check_dropped(s[self.i:end])
+                self.i = end
             elif c in "0123456789" and self._word_start():
                 self._fd_number()
             elif self.in_subst and c == "(":
@@ -728,6 +736,7 @@ class _Scanner:
                 j = self.i
                 continue
             j += 1
+        _check_dropped(s[start:j])
         bodies = tuple(self.bodies[marks[1]:])
         del self.out[marks[0]:]
         self.out.append(_DYN)
@@ -771,6 +780,7 @@ class _Scanner:
                 j += 1
         del self.out[mark:]
         raw = s[start:j]
+        _check_dropped(raw)
         self.out.append(_DYN + raw if _SIMPLE_PARAM.fullmatch(raw) else _DYN)
         self.i = j
 
@@ -780,6 +790,7 @@ class _Scanner:
             j += 2 if s[j] == "\\" else 1
         if j >= len(s):
             raise _Deny(_PARSE % "a $'...' string is not closed")
+        _check_dropped(s[self.i:j + 1])
         self.out.append(_DYN)
         self.i = j + 1
 
@@ -825,6 +836,7 @@ class _Scanner:
                 line = self._heredoc_line(quoted)
                 if (line.lstrip("\t") if strip else line) == word:
                     break
+            _check_dropped(s[start:self.i])
             if not quoted:
                 self._heredoc_substitutions(s[start:line_start])
 
@@ -928,13 +940,67 @@ def _judge_segment(segment, ctx, depth):
     for op, target in segment.redirects:
         if op in _OUTPUT_REDIRECTS and not (op == ">&" and (target.isdigit() or target == "-")):
             ctx.written.append(target)
-    for word in segment.words + [target for _, target in segment.redirects]:
-        _check_word(word)
+    searched = (_search_arguments(segment.words)
+                if any("GH_TOKEN" in word for word in segment.words) else ())
+    for k, word in enumerate(segment.words):
+        _check_word(word, k in searched)
+    for _, target in segment.redirects:
+        _check_word(target)
     _judge_command(segment.words, ctx, depth)
 
 
-def _check_word(word):
-    if "GH_TOKEN" in word:
+def _search_arguments(words):
+    """Indexes of the words that grep, egrep, fgrep, rg or git grep takes as
+    arguments, where GH_TOKEN may be searched for (R25). Empty when the search
+    runs another program on what it finds (git grep -O, rg --pre)."""
+    try:
+        found = _find_command(words)
+        if found is None:
+            return ()
+        name, args, _ = found
+        start = len(words) - len(args)
+        if name == "git":
+            i = _git_subcommand(args)
+            if i is None or args[i:i + 1] != ["grep"]:
+                return ()
+            start += i + 1
+            if any(_git_grep_pager(word) for word in words[start:]):
+                return ()
+        elif name not in _SEARCHERS:
+            return ()
+        elif name == "rg" and any(word == "--pre" or word.startswith("--pre=") for word in args):
+            return ()
+    except _Deny:
+        return ()  # the command is refused anyway; the word gets the token reason
+    return range(start, len(words))
+
+
+def _git_grep_pager(word):
+    """git grep -O[PAGER] or --open-files-in-pager[=PAGER] (git accepts --op):
+    git runs PAGER through the shell with the matching file names."""
+    if word.startswith("--"):
+        return word.startswith("--op")
+    if word.startswith("-"):
+        for ch in word[1:]:
+            if ch == "O":
+                return True
+            if ch in "efABCm":  # the rest of the word is this option's value
+                return False
+    return False
+
+
+def _check_dropped(text):
+    """Text that becomes no word (a comment, a here-document with its terminator
+    line, $((...)), ${...}, $'...') must not name GH_TOKEN (R25). Line continuations
+    are removed first, since bash removes them inside most of these; in a quoted
+    here-document, where bash keeps them, that only denies more."""
+    if "GH_TOKEN" in text.replace("\\\n", ""):
+        raise _Deny(_TOKEN_REASON)
+
+
+def _check_word(word, searched=False):
+    # R25: a word may name GH_TOKEN only as a search argument, and only literally.
+    if "GH_TOKEN" in word and (not searched or any(c in word for c in _NOT_LITERAL)):
         raise _Deny(_TOKEN_REASON)
     if _ENVIRON.search(word):
         raise _Deny(_ENVIRON_REASON)
@@ -1270,7 +1336,9 @@ def _judge_ps(args):
             value_next = word[-1:] in _PS_BSD_VALUES
 
 
-def _judge_git(args, feeder):
+def _git_subcommand(args):
+    """Index of git's subcommand in args (len(args) or more without one), or
+    None for a lone --exec-path, which prints git's exec path and exits."""
     i = 0
     while i < len(args) and args[i].startswith("-"):
         option, eq, _ = args[i].partition("=")
@@ -1279,7 +1347,7 @@ def _judge_git(args, feeder):
         if option == "--exec-path":
             if eq or i + 1 < len(args):
                 raise _Deny(_GIT_EXEC_PATH)
-            return  # it prints git's exec path and exits
+            return None
         if args[i] in _GIT_VALUE_OPTIONS:
             i += 2
         elif (eq and option in _GIT_EQUALS_OPTIONS) or args[i] in _GIT_FLAGS:
@@ -1287,6 +1355,13 @@ def _judge_git(args, feeder):
         else:
             raise _Deny("git option %s is not supported here; use only -C, --git-dir, "
                         "--work-tree or --no-pager before the subcommand" % _show(args[i]))
+    return i
+
+
+def _judge_git(args, feeder):
+    i = _git_subcommand(args)
+    if i is None:
+        return
     if i >= len(args):
         if feeder:
             raise _Deny("%s would supply the git subcommand; write it out" % feeder)
