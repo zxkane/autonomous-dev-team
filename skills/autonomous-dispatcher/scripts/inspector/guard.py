@@ -4,35 +4,47 @@ The guard stops model mistakes; it is not a sandbox against a determined
 adversary (host credentials stay readable, Bash redirections can write
 anywhere, and scripts and interpreters are not inspected). Code stored in a
 variable's value runs when bash evaluates the value as a number (`$((x))`,
-`[[ $x -eq 0 ]]`, `declare -i`, `let`, with x holding `a[$(...)]`; checked in
-bash 5.1.16): as with scripts, the guard judged the assignment as data. The
-real boundary is trusted input plus a per-repository, issues-only token.
-Whatever the guard cannot judge statically it denies, with a reason the model
-can act on.
+`[[ $x -eq 0 ]]`, with x holding `a[$(...)]`): as with scripts, the guard
+judged the assignment as data. Aliases and functions that the session host's
+`~/.bashrc` defines reach the session through Claude Code's shell snapshot;
+the guard judges the names as written. The real boundary is trusted input plus
+a per-repository, issues-only token. Whatever the guard cannot judge
+statically it denies, with a reason the model can act on.
+
+The guard models GNU bash: the scanner was checked against bash 5.1.16 and
+5.3.9, and guard_hook.py denies every Bash call unless the session's shell is
+bash (R28).
 
 A Bash command is judged in four steps:
 
 1. `_Scanner` reads the raw text the way bash does. Unquoted newlines become
    `;`; comments, line continuations between words, fd numbers and
-   here-document bodies are dropped; punctuation inside quotes is protected
-   from shlex; every expansion whose value is only known at run time becomes
-   the marker `_DYN`. The bodies of `$(...)` and backticks are judged as
-   commands too, wherever bash runs them: unquoted, inside double quotes and in
-   unquoted here-documents; so are the bodies of `<(...)` and `>(...)` outside
-   quotes. A backtick body first loses the backslashes that bash removes at its
+   here-document bodies are dropped, and so is a `{NAME}` right before a
+   redirection, which names the variable that receives the file descriptor
+   (the name is checked like an assignment's); punctuation inside quotes is
+   protected from shlex; every expansion whose value is only known at run
+   time becomes the marker `_DYN`. The bodies of `$(...)` and backticks are
+   judged as commands too, wherever bash runs them: unquoted, inside double
+   quotes and in unquoted here-documents; so are the bodies of `<(...)` and
+   `>(...)` outside quotes. A backtick body first loses the backslashes that bash removes at its
    place (`_BQ_PLAIN`). `${...}` and arithmetic (`$((...))`, `((...))`) hold
    no code: the scanner accepts the few forms of R26 there and denies anything
    else, as it denies `$[...]` and a line continuation inside a word or an
-   operator. Text that becomes no word must not name GH_TOKEN; a word may name
-   it only as a literal argument of grep, egrep, fgrep, rg or git grep (R25).
+   operator. Inside `[[ ... ]]` it marks the brackets and denies parentheses,
+   which bash reads as part of a pattern. Text that becomes no word must not
+   name GH_TOKEN; a word may name it only as a literal argument of grep, egrep,
+   fgrep, rg or git grep (R25).
 2. `shlex` splits the flattened text into words and operators.
 3. `_segments` cuts the words into simple commands at the separators and sets
    redirections aside with their targets.
 4. `_judge_command` skips keywords and the wrappers (command, builtin, exec,
-   env, nohup, timeout, time, nice, xargs), refuses the assignments that
-   configure git through the environment (`_check_assignment`), and judges the
-   command word: nested shells, eval, gh, git, find's -exec commands, launchers
-   and privilege tools, and the forms that print the environment.
+   env, nohup, timeout, time, nice, xargs), refuses the assignment words and
+   variable names that configure git or that bash evaluates
+   (`_check_assignment`, `_check_name`, `_check_conditionals`; R27), and
+   judges the command word: nested shells (bash only), eval, gh, git, find's
+   -exec commands, launchers and privilege tools, the options and aliases that
+   change how bash reads text (R28.5), and the forms that print the
+   environment.
 
 A call that runs gh issue create/comment/edit may run only a few other
 commands (`_WRITE_CALL_COMMANDS`), and the text it posts must not carry a
@@ -101,13 +113,19 @@ _MAX_COMMAND_CHARS = 1_000_000
 _MAX_WORD_TEXT_CHARS = 100_000
 
 # Scanner output markers, all in the Unicode private use area. _DYN stands for
-# text the shell computes at run time; the others protect quoted punctuation,
-# which shlex would otherwise return as operators.
+# text the shell computes at run time, followed by _OPAQUE where the guard does
+# not see that text (a substitution, a backtick, $'...' or $"..."); the
+# protected characters keep quoted punctuation from shlex, which would return
+# it as operators; _COND_START and _COND_END are the [[ and ]] that bash reads
+# as a conditional expression (R27.4), and words lose their markers in _items.
 _DYN = "\ue000"
 _PUNCT = "();<>|&"
 _PROTECTED = _PUNCT + "{}!"
 _PROTECT = str.maketrans({c: chr(0xE001 + k) for k, c in enumerate(_PROTECTED)})
-_RESTORE = str.maketrans({chr(0xE001 + k): c for k, c in enumerate(_PROTECTED)})
+_OPAQUE, _COND_OPEN, _COND_CLOSE = "\ue00b", "\ue00c", "\ue00d"
+_COND_START, _COND_END = "[[" + _COND_OPEN, "]]" + _COND_CLOSE
+_RESTORE = str.maketrans({**{chr(0xE001 + k): c for k, c in enumerate(_PROTECTED)},
+                          _COND_OPEN: None, _COND_CLOSE: None})
 _RESERVED_CHARS = re.compile("[\ue000-\ue00f]")
 
 _SEPARATORS = {";", ";;", ";&", ";;&", "&&", "||", "|", "|&", "&", "(", ")",
@@ -117,6 +135,11 @@ _OUTPUT_REDIRECTS = {">", ">>", ">|", "<>", "&>", "&>>", ">&"}
 _OPERATORS = _SEPARATORS | _REDIRECTS
 
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=")
+# A name and a [ start a subscript, which may hold ] after quote removal.
+_SUBSCRIPTED = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\[")
+# A name whose subscript, if any, holds no code (R27.1).
+_PLAIN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[0-9]+|[@*])\])?")
+_DIGITS = re.compile(r"[0-9]*")
 _PARAM = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]")
 _SIMPLE_PARAM = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
 # The forms of ${...} that the scanner accepts (R26.1). P is a name with an
@@ -133,16 +156,29 @@ _ARITH_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01
 _MAX_ARITH_DEPTH = 8
 _CONTINUED_PAREN = re.compile(r"(?:\\\n)+\(")
 _META = ";&|()<>"
+# What a word starts after (with a blank); inside [[ ]] a | may sit in a
+# regular expression, where it continues the word.
+_BREAKS, _COND_BREAKS = " \t\n;&|()", " \t\n;&()"
+_WORD_ENDS = " \t\n" + _META  # what a word ends at, for _Scanner.word
+_COND_FOLLOW = frozenset(("", " ", "\t", "\n") + tuple(_META))  # what may follow [[ or ]]
 _HOME_PREFIX = re.compile("^" + _DYN + r"\$(?:HOME|\{HOME\})(?=/)")
 _BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
 _ENVIRON = re.compile(r"environb?(?![a-z])", re.IGNORECASE)
 _GLOB = re.compile(r"[*?\[]")
 _ISSUE_NUMBER = re.compile(r"[0-9]+")
 
+# { } and ! are keywords only in front of a command; elsewhere they are words
+# (`find . ! -name x -exec ...`, `test ! -v x`), which _segments keeps.
 _KEYWORDS = {"if", "then", "elif", "else", "fi", "while", "until", "do", "done",
-             "esac", "in", "coproc"}
+             "esac", "in", "{", "}", "!"}
 _NO_COMMAND_KEYWORDS = {"for", "select", "case"}
-_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "ash"}
+# The words that start a compound command: after `coproc NAME` they make NAME
+# the coprocess's name, not a command.
+_COMPOUND_STARTS = {"{", "if", "while", "until", "for", "select", "case", "[["}
+# Nested shells: bash text is judged; the others read text in their own way
+# (sh is dash on Ubuntu, and zsh runs `=gh ...` as gh), so they are denied (R28.4).
+_BASH_NAMES = {"bash", "rbash"}
+_OTHER_SHELLS = {"sh", "dash", "ash", "zsh", "ksh", "mksh"}
 _SHELL_FLAGS = {"--login", "--noprofile", "--norc", "--posix", "--noediting",
                 "--restricted", "--verbose", "--debugger", "--debug",
                 "--dump-strings", "--dump-po-strings", "--pretty-print"}
@@ -177,12 +213,27 @@ _NOT_LITERAL = "$`" + _DYN
 # Variables that configure git or name a program it runs (R23 addendum, like
 # git -c); the pagers only as cat or empty. Not followed: builtins that assign
 # to a variable named by an operand (read, printf -v, mapfile, getopts), loop
-# variables, namerefs (declare -n) and set -a.
+# variables, the := and = forms of ${...}, and set -a.
 _GIT_ENV_NAMES = {"GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS",
                   "SSH_ASKPASS", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_EXTERNAL_DIFF",
                   "GIT_PROXY_COMMAND", "GIT_TEMPLATE_DIR"}
 _PAGER_NAMES = {"GIT_PAGER", "PAGER"}
+# Variables whose value bash runs as code: PS4 when it traces, BASH_ENV and ENV
+# when a shell starts; an environment entry BASH_FUNC_<name>%% defines a function.
+_SHELL_CODE_NAMES = {"PS4", "BASH_ENV", "ENV"}
+# Variables that change how bash reads text: its options (R28.5) and its aliases.
+_READING_NAMES = {"BASHOPTS", "SHELLOPTS", "BASH_ALIASES"}
+# Variables with the integer attribute, whose assignments bash evaluates as
+# numbers (declare -p in bash 5.1.16 and 5.3.9; BASHPID, EUID, PPID and UID
+# ignore or refuse assignments).
+_INTEGER_NAMES = {"RANDOM", "SRANDOM", "OPTIND", "HISTCMD"}
 _ASSIGNERS = {"export", "declare", "typeset", "local", "readonly"}
+# Builtins with variable names among their operands or option values (R27.1),
+# with the option letters that take a value.
+_NAME_BUILTINS = {"read": "adinNptu", "printf": "v", "mapfile": "dnOsuCc",
+                  "readarray": "dnOsuCc", "getopts": "", "wait": "p", "unset": "",
+                  "test": None, "[": None}
+_ARITH_TESTS = {"-eq", "-ne", "-lt", "-le", "-gt", "-ge"}
 _XARGS_SHORT_FLAGS = "0prtxo"
 _XARGS_SHORT_VALUES = "adEILnPs"  # -e, -i, -l take an optional attached value
 _XARGS_LONG_VALUES = {"--arg-file", "--delimiter", "--max-args", "--max-procs",
@@ -262,6 +313,35 @@ _GIT_EXEC_PATH = ("git --exec-path with a directory is not allowed here (it pick
 _GIT_ENV = "setting %s is not allowed in this session"
 _DYNAMIC_NAME = ("the variable name%s is computed at run time and cannot be checked; "
                  "write it literally")
+_SUBSCRIPT = ("an array subscript other than digits, @ or * cannot be checked (bash "
+              "evaluates it, and it can run commands); write the index as digits, as in "
+              "a[0]=x")
+_LET = "use (( ... )) instead of let"
+_INTEGER_ATTRIBUTE = ("%s -i makes bash evaluate every value as a number, which can run "
+                      "commands; compute the number with $((...)) instead")
+_NAMEREF = ("%s -n (a reference to another variable) is not allowed in this session; use "
+            "the variable's own name instead")
+_INTEGER_VALUE = ("%s is evaluated as a number, which can run commands; assign it digits "
+                  "only, as in OPTIND=1")
+_INTEGER_TARGET = ("%s is evaluated as a number, which can run commands; read into another "
+                   "variable")
+_QUOTED_COMPOUND = ("%s reads a quoted value that starts with ( again as a list, which can "
+                    "run commands; write the list unquoted, as in %s -a a=(x y)")
+_MAPFILE_CALLBACK = ("mapfile -C and readarray -C run a command the guard cannot follow; read "
+                     "the lines first, then loop over them")
+_READING = ("%s changes how bash reads commands, which the guard cannot follow; run the "
+            "command directly")
+_DYNAMIC_OPTION = ("the shell options or aliases are computed at run time and cannot be "
+                   "checked; write them literally")
+_NOT_BASH = ("%s does not read commands the way bash does, so the guard cannot judge them; "
+             "run it with bash -c instead")
+_PROCESS_SUBSHELL = ("a <(( or >(( cannot be checked (bash finds its end without "
+                     "here-documents); for a subshell write <( ( with a space")
+_COND_PAREN = ("parentheses inside [[ ]] cannot be checked (bash reads them as part of a "
+               "pattern or a regular expression); put the pattern in a variable first, as in "
+               "re='^(a|b)$'; [[ $x =~ $re ]]")
+_COND_HEREDOC = "a << inside [[ ]] cannot be checked; end the [[ ]] first"
+_COND_UNCLOSED = _PARSE % "a [[ has no closing ]]"
 _WRAPPER_OPTION = "%s option %s is not supported here; run the command directly"
 _API_READ_ONLY = "gh api may only read: use GET and no -f/-F/--field/--raw-field/--input"
 _SHOW_TOKEN = ("gh auth status --show-token would print the token; run gh auth "
@@ -475,7 +555,9 @@ def _judge_shell(text, ctx, depth):
                     "text in a file (Write tool or a quoted here-document)")
     for body in scanner.bodies:
         _judge_shell(body, ctx, depth + 1)
-    for segment in _segments(_words(flat)):
+    tokens = _words(flat)
+    _check_conditionals(tokens)
+    for segment in _segments(tokens):
         _judge_segment(segment, ctx, depth)
 
 
@@ -515,8 +597,8 @@ def _log_dry_run(ctx, verdict):
 
 
 def _show(text):
-    """Text for a reason or log: without the run-time marker."""
-    return text.replace(_DYN, "")
+    """Text for a reason or log: without the run-time markers."""
+    return text.replace(_DYN, "").replace(_OPAQUE, "")
 
 
 # Which backslashes bash 5.1 removes from a backtick body, by where the
@@ -535,8 +617,13 @@ class _Scanner:
     body of a `$(`, `<(` or `>(` and stops after its closing `)`; skip_subst()
     returns that position. It reads that body the way bash 5.1 finds its end,
     which knows no (( ... )): its here-documents, comments and `case` count
-    there. `memo` caches substitution ends per position, so text that bash
-    would reread is not rescanned exponentially.
+    there. Where bash 5.1 finds the end without here-documents, at a `$((`,
+    `<((` or `>((` that it reads as arithmetic first, the text is denied
+    (R26, R28.6), as is `case` in a body, which bash 5.3's full parser reads
+    otherwise. `memo` caches substitution ends per position, so text that bash
+    would reread is not rescanned exponentially. Inside `[[ ... ]]` (`cond`)
+    bash reads parentheses as part of a pattern, where neither `#` nor `<<`
+    means what it does outside, and a `|` in a regular expression is text.
     """
 
     def __init__(self, text, start=0, in_subst=False, memo=None):
@@ -548,6 +635,8 @@ class _Scanner:
         self.bodies: List[str] = []
         self.heredocs: List[Tuple[str, bool, bool]] = []  # (word, strip tabs, quoted)
         self.parens = 0
+        self.cond = False  # inside [[ ... ]]
+        self.word = (start, 0)  # where the current word began: in the text and in out
 
     def scan(self):
         self._read()
@@ -565,6 +654,10 @@ class _Scanner:
         s = self.s
         while self.i < len(s):
             c = s[self.i]
+            if self._word_start(_WORD_ENDS):
+                self.word = (self.i, len(self.out))
+            elif c in "<>" and not self.cond and not s.startswith("(", self.i + 1):
+                self._redirect_word()
             if c == "\\":
                 self._escape()
             elif c == "'":
@@ -576,22 +669,28 @@ class _Scanner:
             elif c == "$":
                 self._dollar(quoted=False)
             elif c in "<>" and s.startswith("(", self.i + 1):
+                if s.startswith("((", self.i + 1):
+                    raise _Deny(_PROCESS_SUBSHELL)
                 self.i += 2
                 self._substitution()
             elif s.startswith("<<<", self.i):
                 self._put("<<<", 3)
             elif s.startswith("<<", self.i):
+                if self.cond:
+                    raise _Deny(_COND_HEREDOC)
                 self._heredoc_operator()
             elif c == "\n":
                 self._put(" ; ", 1)
                 self._heredoc_bodies()
-            elif c == "#" and self._word_start():
+            elif c == "#" and self._word_start(_COND_BREAKS if self.cond else _BREAKS):
                 end = s.find("\n", self.i)
                 end = len(s) if end < 0 else end
                 _check_dropped(s[self.i:end])
                 self.i = end
             elif c in "0123456789" and self._word_start():
                 self._fd_number()
+            elif c in "()" and self.cond:
+                raise _Deny(_COND_PAREN)
             elif c == "(" and not self.in_subst and s.startswith("((", self.i):
                 if not self._arithmetic(self.i + 2, command=True):
                     self._put(c, 1)  # two subshells: ( (
@@ -602,27 +701,67 @@ class _Scanner:
                 if not self.parens:
                     if self.heredocs:
                         raise _Deny(_NO_TERMINATOR % self.heredocs[0][0])
+                    if self.cond:
+                        raise _Deny(_COND_UNCLOSED)
                     self.i += 1
                     return
                 self.parens -= 1
                 self._put(c, 1)
             elif self.in_subst and self._at_word("case"):
                 raise _Deny("case ... esac inside $(...) cannot be checked; use if/elif instead")
+            elif c in "[]" and self._cond_bracket():
+                pass
             else:
                 self._put(c, 1)
         if self.in_subst:
             raise _Deny(_PARSE % "a $(, <( or >( has no closing )")
         if self.heredocs:
             raise _Deny(_NO_TERMINATOR % self.heredocs[0][0])
+        if self.cond:
+            raise _Deny(_COND_UNCLOSED)
 
-    def _word_start(self):
-        """True when the next character starts a word. An escaped blank (`a\\ #b`)
-        is part of the word before it, like any escaped character."""
+    def _word_start(self, breaks=_BREAKS):
+        """True when the next character starts a word: at the start or after one
+        of `breaks` (bash starts a comment at a # right after `)` too). An
+        escaped blank (`a\\ #b`) is part of the word before it, like any
+        escaped character."""
         for piece in reversed(self.out):
             if piece:
                 escaped = len(piece) == 2 and piece[0] == "\\"  # from _escape
-                return not escaped and piece[-1] in " \t\n;&|("
+                return not escaped and piece[-1] in breaks
         return True
+
+    def _cond_bracket(self):
+        """[[ or ]] as a word of its own starts or ends a conditional expression.
+        The scanner starts one wherever [[ is such a word, where bash needs a
+        command position: it reads more text as one, which only denies more."""
+        s, word = self.s, "]]" if self.cond else "[["
+        if not (s.startswith(word, self.i) and self._word_start()):
+            return False
+        end = self.i + 2
+        while s.startswith("\\\n", end):  # bash joins the lines first
+            end += 2
+        if s[end:end + 1] not in _COND_FOLLOW:
+            return False
+        self._put(_COND_END if self.cond else _COND_START, 2)
+        self.cond = not self.cond
+        return True
+
+    def _redirect_word(self):
+        """A {NAME} or {NAME[SUBSCRIPT]} right before < or > is no word: bash
+        stores the redirection's file descriptor in that variable and runs the
+        words after it as the command. It is dropped, and the name is checked
+        like an assignment's (R27.1); bash evaluates the subscript."""
+        begin, at = self.word
+        raw = self.s[begin:self.i]
+        if not (raw.startswith("{") and raw.endswith("}") and self.out[-1:] == ["}"]):
+            return
+        name = raw[1:-1]
+        if _PLAIN_NAME.fullmatch(name) or (_SUBSCRIPTED.match(name) and name.endswith("]")):
+            _check_word(name)
+            _check_assignment(name)
+            del self.out[at:]
+            self.out.append(" ")
 
     def _at_word(self, word):
         end = self.i + len(word)
@@ -711,7 +850,7 @@ class _Scanner:
         if j >= len(s):
             raise _Deny(_PARSE % "a backtick is not closed")
         self.bodies.append("".join(body))
-        self.out.append(_DYN)
+        self.out.append(_DYN + _OPAQUE)
         self.i = j + 1
 
     def _dollar(self, quoted):
@@ -735,7 +874,7 @@ class _Scanner:
         elif nxt == "'" and not quoted:
             self._ansi_c()
         elif nxt == '"' and not quoted:
-            self._put(_DYN, 1)  # $"..." is translated text; the string follows
+            self._put(_DYN + _OPAQUE, 1)  # $"..." is translated text; the string follows
         else:
             match = _PARAM.match(s, i + 1)
             if match:
@@ -749,7 +888,7 @@ class _Scanner:
         start = self.i
         end = self._substitution_end(start)
         self.bodies.append(self.s[start:end - 1])
-        self.out.append(_DYN)
+        self.out.append(_DYN + _OPAQUE)
         self.i = end
 
     def _substitution_end(self, start):
@@ -877,7 +1016,7 @@ class _Scanner:
         if j >= len(s):
             raise _Deny(_PARSE % "a $'...' string is not closed")
         _check_dropped(s[self.i:j + 1])
-        self.out.append(_DYN)
+        self.out.append(_DYN + _OPAQUE)
         self.i = j + 1
 
     def _heredoc_operator(self):
@@ -1019,6 +1158,8 @@ def _segments(tokens):
             pending = None
         elif is_op and text in _REDIRECTS:
             pending = text
+        elif is_op and text in ("{", "}", "!") and current.words:
+            current.words.append(text)
         elif is_op:
             if current.words or current.redirects:
                 segments.append(current)
@@ -1104,17 +1245,61 @@ def _check_word(word, searched=False):
         raise _Deny(_PROC_GLOB)
 
 
-def _check_assignment(word):
-    """Refuse an assignment, or a name to export, that configures git."""
-    name, eq, value = word.partition("=")
-    append = name.endswith("+")
-    name = name.rstrip("+").split("[", 1)[0]
+def _check_name(word, target=False):
+    """Return the variable that a name or an assignment word names, after the
+    checks every such word gets: no run-time part in the name, which could be
+    anything; not a variable that changes how bash reads text (R28.5); no
+    subscript but [digits], [@] or [*], which bash evaluates (R27.1). A
+    target receives a value at run time, which a variable with the integer
+    attribute would evaluate as a number."""
+    name = word.split("=", 1)[0].rstrip("+").split("[", 1)[0]
     if _DYN in name:
         shown = _show(word)
         raise _Deny(_DYNAMIC_NAME % (" in " + shown if shown else ""))
+    if name in _READING_NAMES:
+        raise _Deny(_READING % ("setting " + name))
+    plain = _PLAIN_NAME.match(word)
+    if plain and word.startswith("[", plain.end()):
+        raise _Deny(_SUBSCRIPT)
+    if target and name in _INTEGER_NAMES:
+        raise _Deny(_INTEGER_TARGET % name)
+    return name
+
+
+def _check_assignment(word, builtin=None):
+    """Refuse an assignment word, or a name that export or declare takes, that
+    bash would run code from or that configures git (_check_name; the R23
+    addendum, like git -c; the pagers only as cat or empty). builtin is the
+    declare, typeset, local or readonly that takes the word: it reads a quoted
+    value that starts with ( again as a list."""
+    name = _check_name(word)
+    _, eq, value = word.partition("=")
+    append = word.split("=", 1)[0].endswith("+")
     if (name.startswith("GIT_CONFIG") or name in _GIT_ENV_NAMES
-            or name in _PAGER_NAMES and (not eq or append or value not in ("cat", ""))):
+            or name in _PAGER_NAMES and (not eq or append or value not in ("cat", ""))
+            or name in _SHELL_CODE_NAMES or name.startswith("BASH_FUNC_")):
         raise _Deny(_GIT_ENV % name)
+    if name in _INTEGER_NAMES and not _DIGITS.fullmatch(value):
+        raise _Deny(_INTEGER_VALUE % name)
+    if builtin and value.startswith("("):
+        raise _Deny(_QUOTED_COMPOUND % (builtin, builtin))
+
+
+def _check_conditionals(tokens):
+    """In [[ ... ]], bash evaluates the operands of -eq, -ne, -lt, -le, -gt
+    and -ge as numbers (R27.4) and the operand of -v as a name (R27.1), so a
+    subscript there runs code; the scanner marks the [[ and ]] of each."""
+    inside = False
+    for k, token in enumerate(tokens):
+        if token in (_COND_START, _COND_END):
+            inside = token == _COND_START
+        elif inside and token == "-v" and k + 1 < len(tokens):
+            _check_name(tokens[k + 1].translate(_RESTORE))
+        elif inside and token in _ARITH_TESTS:
+            for operand in tokens[k - 1:k] + tokens[k + 1:k + 2]:
+                text = operand.translate(_RESTORE)
+                if _OPAQUE in text or "[" in text:
+                    raise _Deny(_ARITH_FORM)
 
 
 def _judge_command(words, ctx, depth, feeder=None):
@@ -1127,14 +1312,18 @@ def _judge_command(words, ctx, depth, feeder=None):
     ctx.commands.append(name)
     if name in _LAUNCHERS:
         raise _Deny(_LAUNCHER % name)
+    if name in _OTHER_SHELLS:
+        raise _Deny(_NOT_BASH % name)
+    if name == "let":
+        raise _Deny(_LET)
     if name in _ASSIGNERS:
-        for arg in args:
-            if not arg.startswith(("-", "+")):
-                _check_assignment(arg)
-    if name in _SHELLS:
+        _judge_declaration(name, args)
+    elif name in _NAME_BUILTINS:
+        _judge_names(name, args)
+    if name in _BASH_NAMES:
         _judge_nested_shell(name, args, ctx, depth)
     elif name == "eval":
-        _judge_nested("eval", " ".join(args), ctx, depth)
+        _judge_nested("eval", " ".join(args[1:] if args[:1] == ["--"] else args), ctx, depth)
     elif name == "trap":
         _judge_trap(args, ctx, depth)
     elif name == "gh":
@@ -1145,7 +1334,13 @@ def _judge_command(words, ctx, depth, feeder=None):
         _judge_find(args, ctx, depth, feeder)
     elif name == "ps":
         _judge_ps(args)
+    elif name == "shopt":
+        _judge_shopt(args)
+    elif name == "alias":
+        _judge_alias(args)
     elif name in _DUMPERS:
+        if name == "set":
+            _judge_set(args)
         _judge_dumper(name, args, feeder)
     elif name in ("cd", "pushd", "popd"):
         ctx.changes_dir = True
@@ -1158,7 +1353,7 @@ def _find_command(words, feeder=None):
     i = 0
     while i < len(words):
         word = words[i]
-        if _ASSIGNMENT.match(word):
+        if _ASSIGNMENT.match(word) or (_SUBSCRIPTED.match(word) and "=" in word):
             _check_assignment(word)  # a statement of its own or a prefix of the command
             i += 1
             continue
@@ -1172,6 +1367,9 @@ def _find_command(words, feeder=None):
             return None  # `for NAME in WORDS`, `case WORD in PATTERN`: data only
         if word == "function":
             i += 2
+            continue
+        if word == "coproc":
+            i += 2 if words[i + 2:i + 3] and words[i + 2] in _COMPOUND_STARTS else 1
             continue
         name = _command_name(word)
         if name == "xargs":
@@ -1268,7 +1466,7 @@ def _unwrap_nice(words, i):
 
 _WRAPPERS = {
     "command": _unwrap_command,
-    "builtin": lambda words, i: i,
+    "builtin": lambda words, i: i + (words[i:i + 1] == ["--"]),  # bash skips one --
     "exec": lambda words, i: _skip_options("exec", words, i, "cl", "a"),
     "env": _unwrap_env,
     "nohup": lambda words, i: _skip_options("nohup", words, i, "", ""),
@@ -1337,10 +1535,17 @@ def _judge_nested_shell(name, args, ctx, depth):
                 raise _Deny(_WRAPPER_OPTION % (name, arg))
             continue
         if arg[:1] in ("-", "+") and len(arg) > 1:
-            letters = arg[1:]
+            sign, letters = arg[0], arg[1:]
             command_mode = command_mode or "c" in letters
             read_stdin = read_stdin or "s" in letters
-            i += 1 + letters.count("o") + letters.count("O")  # -o NAME, -O NAME
+            i += 1
+            for ch in letters:
+                if ch in "oO":  # -o NAME, -O NAME: the next words, in order
+                    option = args[i] if i < len(args) else ""
+                    i += 1
+                    _check_shell_option(option, sign == "-", ch == "o", either_way=True)
+                elif ch == "k" and sign == "-":
+                    _check_shell_option("keyword", True, True)
             continue
         break
     operands = args[i:]
@@ -1360,11 +1565,131 @@ def _judge_nested(name, text, ctx, depth):
     _judge_shell(text, ctx, depth + 1)
 
 
+def _check_shell_option(name, on, set_option, either_way=False):
+    """A shell option that set, shopt or a nested bash turns on (`on`) or off,
+    named as for set -o (`set_option`) or for shopt: refuse a run-time name
+    and the options that change how bash reads text (R28.5): extglob on (for
+    bash -O and +O either way), keyword on (set -k) and comments off."""
+    if _DYN in name:
+        raise _Deny(_DYNAMIC_OPTION)
+    if set_option:
+        reads = name == ("keyword" if on else "interactive-comments")
+    else:
+        reads = (name == "extglob" and (on or either_way)
+                 or name == "interactive_comments" and not on)
+    if reads:
+        raise _Deny(_READING % ("the shell option " + name))
+
+
+def _judge_set(args):
+    """set -k (-o keyword) and set +o interactive-comments; set's options end
+    at the first word that is not one, which a run-time word might be."""
+    i = 0
+    while i < len(args):
+        word = args[i]
+        i += 1
+        if word.startswith(_DYN) or (word[:1] in ("-", "+") and _DYN in word):
+            raise _Deny(_DYNAMIC_OPTION)
+        if word[:1] not in ("-", "+") or word in ("-", "--"):
+            return
+        for ch in word[1:]:
+            if ch == "o":
+                option = args[i] if i < len(args) else ""
+                i += 1
+                _check_shell_option(option, word[0] == "-", True)
+            elif ch == "k" and word[0] == "-":
+                _check_shell_option("keyword", True, True)
+
+
+def _judge_shopt(args):
+    """shopt -s/-u NAME..., with -o for the names of set -o (_check_shell_option)."""
+    letters, names = "", []
+    for word in args:
+        if _DYN in word:
+            raise _Deny(_DYNAMIC_OPTION)
+        if word.startswith("-") and not names:
+            letters += word[1:]
+        else:
+            names.append(word)
+    for name in names:
+        if "s" in letters:
+            _check_shell_option(name, True, "o" in letters)
+        if "u" in letters:
+            _check_shell_option(name, False, "o" in letters)
+
+
+def _judge_alias(args):
+    """alias NAME=VALUE defines an alias, which bash expands as it reads the
+    following lines (R28.5); alias and alias NAME only print."""
+    for word in args:
+        if _DYN in word:
+            raise _Deny(_DYNAMIC_OPTION)
+        if "=" in word:
+            raise _Deny(_READING % "defining an alias")
+
+
 def _judge_trap(args, ctx, depth):
     if args[:1] == ["--"]:
         args = args[1:]
     if args and not args[0].startswith("-"):  # trap -p, trap -l, trap - SIGNAL
         _judge_nested("trap", args[0], ctx, depth)
+
+
+def _judge_declaration(name, args):
+    """export, declare, typeset, local and readonly: every operand is checked
+    as an assignment word or a name; declare, typeset and local may not give
+    the integer or nameref attribute (R27.3), which export -n does not."""
+    for arg in args:
+        if not arg.startswith(("-", "+")):
+            _check_assignment(arg, None if name == "export" else name)
+        elif name in ("declare", "typeset", "local"):
+            if "i" in arg[1:]:
+                raise _Deny(_INTEGER_ATTRIBUTE % name)
+            if "n" in arg[1:]:
+                raise _Deny(_NAMEREF % name)
+
+
+def _builtin_options(args, values):
+    """Split a builtin's args the way bash reads its options: return the
+    operands and the (letter, value) pairs of the options in `values`, whose
+    value is the rest of the word or the next word."""
+    found, i = [], 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "-":
+        word = args[i]
+        i += 1
+        if word == "--":
+            break
+        for k, ch in enumerate(word[1:], 1):
+            if ch in values:
+                value = word[k + 1:]
+                if not value and i < len(args):
+                    value = args[i]
+                    i += 1
+                found.append((ch, value))
+                break
+    return args[i:], found
+
+
+def _judge_names(name, args):
+    """The variable names among the operands of read, mapfile, readarray,
+    getopts and unset, the values of printf -v and wait -p, and the operand
+    after -v of test and [ (R27.1, _check_name). Other option values are not
+    names; mapfile -C runs a command."""
+    if _NAME_BUILTINS[name] is None:  # test, [
+        for k, arg in enumerate(args[:-1]):
+            if arg == "-v":
+                _check_name(args[k + 1])
+        return
+    operands, options = _builtin_options(args, _NAME_BUILTINS[name])
+    for letter, value in options:
+        if letter == "C":
+            raise _Deny(_MAPFILE_CALLBACK)
+        if (name, letter) in (("printf", "v"), ("wait", "p")):
+            _check_name(value, target=True)
+    if name in ("printf", "wait"):
+        return
+    for word in operands[1:2] if name == "getopts" else operands:
+        _check_name(word, target=name != "unset")
 
 
 def _judge_dumper(name, args, feeder):

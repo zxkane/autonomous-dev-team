@@ -6,8 +6,11 @@
 Reads Claude Code's PreToolUse JSON on stdin and asks guard.decide. A denied
 call prints the deny JSON on stdout and an allowed one prints nothing; both
 exit 0. Every error (bad input, an unreadable config, a bug in the guard) is a
-deny. Each decision is appended to <first write_dir>/guard.log, best effort,
-with GitHub tokens and this process's GH_TOKEN replaced by ***.
+deny. The guard models bash, and Claude Code runs a Bash call in the shell it
+detects, so a Bash call is denied unless this process's CLAUDE_CODE_SHELL is
+an absolute path to bash (R28.2). Each decision is appended to
+<first write_dir>/guard.log, best effort, with GitHub tokens and this
+process's GH_TOKEN replaced by ***.
 
 -I drops the script directory from sys.path, so the parent directory (the one
 that contains the `inspector` package) is inserted explicitly.
@@ -26,6 +29,7 @@ except Exception as exc:  # a broken guard module must still deny
 
 LOG_NAME = "guard.log"
 SUBJECT_LIMIT = 500
+NOT_BASH = "this session's shell is not bash; the guard can only judge bash commands"
 
 
 def deny_json(reason):
@@ -45,6 +49,11 @@ def _subject(tool_input):
     return ""
 
 
+def _bash_session():
+    shell = os.environ.get("CLAUDE_CODE_SHELL", "")
+    return os.path.isabs(shell) and os.path.basename(shell) == "bash"
+
+
 def main(argv):
     cfg, tool, subject = None, "", ""
     token = os.environ.get("GH_TOKEN", "").strip()
@@ -60,8 +69,11 @@ def main(argv):
             raise ValueError("the hook input has no tool_name")
         tool, tool_input, cwd = payload["tool_name"], payload.get("tool_input"), payload.get("cwd")
         subject = _subject(tool_input)
-        allow, reason = guard.decide(tool, tool_input, cfg, secrets=secrets,
-                                     cwd=cwd if isinstance(cwd, str) else None)
+        if tool == "Bash" and not _bash_session():
+            allow, reason = False, NOT_BASH
+        else:
+            allow, reason = guard.decide(tool, tool_input, cfg, secrets=secrets,
+                                         cwd=cwd if isinstance(cwd, str) else None)
     except Exception as exc:
         allow = False
         reason = "the guard hook failed (%s), so the call is denied" % type(exc).__name__

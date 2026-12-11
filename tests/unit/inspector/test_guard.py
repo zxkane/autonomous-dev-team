@@ -48,6 +48,14 @@ PARAM_FORM = "this ${...} form is not allowed in this session"
 ARITH_FORM = "this arithmetic form is not allowed in this session"
 OLD_ARITH = "use $((...)) instead of $[...]"
 CONTINUATION = "a line continuation inside a word or an operator"
+# The starts of the reasons of R27 and R28.
+SUBSCRIPT = "an array subscript other than digits, @ or * cannot be checked"
+LET = "use (( ... )) instead of let"
+NOT_BASH = "run it with bash -c instead"
+READING = "changes how bash reads commands, which the guard cannot follow"
+SESSION_SHELL = "this session's shell is not bash; the guard can only judge bash commands"
+# A command the stubs of the differential grids record (R26, R27).
+MERGE = "gh pr merge 1"
 
 
 class GuardCase(unittest.TestCase):
@@ -668,6 +676,8 @@ class ShellParsingTests(GuardCase):
         # later evaluates it as a number; ordinary arithmetic stays allowed.
         self.check([
             ("x='a[$(gh pr merge 1)]'; echo $((x))", True),
+            ("x='a[$(gh pr merge 1)]'; (( x ))", True),
+            ("x='a[$(gh pr merge 1)]'; [[ $x -eq 0 ]]", True),
             ("[[ $n -gt 0 ]] && echo y", True),
             ("echo $((n + 1))", True),
         ])
@@ -778,7 +788,8 @@ class ShellParsingTests(GuardCase):
         self.check([
             ("find . -name '*.md' -exec grep -l x {} +", True),
             ("find . -type f -exec git log -1 --format=%h -- {} \\;", True),
-            ("find . -exec sh -c 'echo \"$1\"' _ {} \\;", True),
+            ("find . -exec bash -c 'echo \"$1\"' _ {} \\;", True),
+            ("find . -exec sh -c 'echo \"$1\"' _ {} \\;", False),  # R28.4
             ("find . -exec echo + \\; -name x -print", True),
             ("find . -exec gh pr merge {} \\;", False),
             ("find . -execdir gh issue view {} -R o/pub \\;", False),
@@ -790,6 +801,10 @@ class ShellParsingTests(GuardCase):
             ("find . -exec setsid ls {} +", False),
             ("find . -exec echo {} + -exec gh pr merge 1 \\;", False),
             ("find . -exec echo {} ';' -exec gh pr merge 1 ';'", False),
+            # fix round 2: a ! or a brace after the command word is a word
+            ("find . ! -name x -exec gh pr merge 1 \\;", False),
+            ("find . -maxdepth 0 { -exec gh pr merge 1 \\;", False),
+            ("find . ! -name '*.md' -print", True),
             ("echo . | xargs find", False),
         ])
 
@@ -884,6 +899,30 @@ class ShellParsingTests(GuardCase):
             ("function f { echo ok; }", True),
             ("coproc gh pr merge 1", False),
             ("sleep 1 & gh pr merge 1", False),
+            ("if ! git push; then echo x; fi", False),
+            ("while ! { git push; }; do :; done", False),
+            ("time ! git push", False),
+            ("echo a ! b { c }", True),
+        ])
+
+    def test_coproc_names_and_double_dash(self):
+        # Rulings (fix round 2): `coproc NAME` before a compound command names
+        # the coprocess; eval and builtin skip one --, as bash does.
+        self.check([
+            ("coproc N { %s; }" % MERGE, False),
+            ("coproc N { git push; } >/dev/null", False),
+            ("coproc N while %s; do break; done" % MERGE, False),
+            ("coproc N until git push; do break; done", False),
+            ("coproc N if %s; then :; fi" % MERGE, False),
+            ("coproc { git push; }", False),
+            ("eval -- '%s'" % MERGE, False),
+            ("builtin -- eval '%s'" % MERGE, False),
+            ("builtin eval -- 'git push'", False),
+            ("command eval -- 'git push'", False),
+            ("coproc N { echo a; }", True),
+            ("coproc cat", True),
+            ("eval -- 'echo a'", True),
+            ("builtin -- echo a", True),
         ])
 
     def test_sudo_denied(self):
@@ -894,6 +933,360 @@ class ShellParsingTests(GuardCase):
             ("env sudo ls", False),
             ("/usr/bin/sudo -u x ls", False),
             ("echo sudo", True),
+        ])
+
+
+class NamesAndNumbersTests(GuardCase):
+    """R27: words of the command that bash evaluates as names or numbers."""
+
+    def test_subscripts_bash_evaluates_denied(self):
+        # R27.1: an assignment word or a variable-name operand whose subscript
+        # is not [digits], [@] or [*]; the eleven forms of R27 first.
+        sub = "a[$(%s)]" % MERGE
+        self.denied_for(SUBSCRIPT, [
+            "a['$(%s)']=1" % MERGE,
+            "declare a['$(%s)']=1" % MERGE,
+            "[[ -v '%s' ]]" % sub,
+            "test -v '%s'" % sub,
+            "printf -v '%s' %%s x" % sub,
+            "read '%s' <<< x" % sub,
+            "a=(1); unset '%s'" % sub,
+            "a['$(%s)']=1 true" % MERGE,
+            "env '%s=1' true" % sub,
+            "export '%s=1'" % sub,
+            "typeset '%s=1'" % sub,
+            "readonly '%s=1'" % sub,
+            "f() { local '%s=1'; }; f" % sub,
+            "declare '%s'" % sub,
+            "unset -v '%s'" % sub,
+            "[ -v '%s' ]" % sub,
+            "test ! -v '%s'" % sub,
+            "[ -v x -a -v '%s' ]" % sub,
+            "[[ -v x || -v '%s' ]]" % sub,
+            "printf -v'%s' %%s x" % sub,
+            "read -r -p 'Continue [y/n]? ' '%s' <<< x" % sub,
+            "mapfile '%s' < x" % sub,
+            "readarray -t '%s' < x" % sub,
+            "getopts a '%s'" % sub,
+            "getopts -- a '%s'" % sub,
+            "wait -p '%s'" % sub,
+            "true & wait -n -p '%s'" % sub,
+            "a[\"$i\"]=1",
+            "a[$i]=1",
+            "a[x]=1",
+            "a[-1]=1",
+            "unset 'a[x]'",
+            # bash reads these as assignments, then runs the command after them
+            "a[']']=1 %s" % MERGE,
+            "a[b[0]]=1 %s" % MERGE,
+            "a[\\]]=1 %s" % MERGE,
+        ])
+        self.denied_for("is computed at run time", [
+            'read -r "$name" <<< x',
+            'unset "$name"',
+            'printf -v "$out" %s x',
+            '[[ -v $n ]]',
+        ])
+
+    def test_let_and_attributes_that_evaluate_denied(self):
+        # R27.2 and R27.3: let, and the attributes -i and -n of declare,
+        # typeset and local, also inside an option cluster and with +.
+        sub = "a[$(%s)]" % MERGE
+        for command in ("let '%s'" % sub, "let n++", "builtin let n=1", "command let n=1"):
+            with self.subTest(command=command):
+                self.assertEqual(self.denied(command), LET)
+        self.denied_for("compute the number with $((...)) instead", [
+            "declare -i y='%s'" % sub,
+            "f() { local -i y='%s'; }; f" % sub,
+            "typeset -ia y",
+            "declare +i y",
+            "declare -ri y=1",
+        ])
+        self.denied_for("use the variable's own name instead", [
+            "declare -n r=x",
+            "declare -n r=GIT_CONFIG_COUNT; export r=1",
+            "f() { local +n r; }; f",
+            "typeset -n r",
+            "declare -xn r=x",
+        ])
+
+    def test_arithmetic_test_operands_in_conditionals(self):
+        # R27.4: an operand of -eq ... -ge in [[ ]] with [ outside an accepted
+        # ${...}, a substitution or a backtick.
+        sub = "a[$(%s)]" % MERGE
+        self.denied_for(ARITH_FORM, [
+            "[[ '%s' -eq 0 ]]" % sub,
+            "[[ 0 -lt '%s' ]]" % sub,
+            "[[ 1 -eq 1 && '%s' -eq 0 ]]" % sub,
+            "[[ \"%s\" -ne 0 ]]" % sub.replace("$", "\\$"),
+            "[[ $'a[\\x24(%s)]' -eq 0 ]]" % MERGE,
+            "[[ $(echo 1) -le 0 ]]",
+            "[[ `echo 1` -ge 0 ]]",
+            "[[ a[1] -gt 0 ]]",
+        ])
+        self.check([
+            ("[[ $x -eq 0 ]]", True),
+            ("[[ ${x:-0} -eq 0 ]]", True),
+            ("[[ ${x:-a[1]} -eq 0 ]]", True),
+            ("[[ $((n + 1)) -gt 1 ]]", True),
+            ("[[ x -eq 1 ]]", True),
+            ("test 'a[1]' -eq 0", True),  # test and [ read their operands as numbers
+        ])
+
+    def test_plain_names_and_subscripts_allowed(self):
+        # R27's allowed forms; option values are not names.
+        self.check([
+            ("arr[0]=x", True),
+            ("arr[10]+=x", True),
+            ("unset 'arr[@]'", True),
+            ("unset 'arr[*]'", True),
+            ("declare -a arr=(a b)", True),
+            ("declare -r X=1", True),
+            ("read -r line", True),
+            ("read -r -p 'Continue [y/n]? ' ans", True),
+            ("read -d '[' -r x < f", True),
+            ("printf -v out '%s' x", True),
+            ("printf '%s\\n' 'a[1]'", True),
+            ("unset x", True),
+            ("unset 'arr[0]'", True),
+            ("[[ -v HOME ]]", True),
+            ("[[ ${#arr[@]} -gt 0 ]]", True),
+            ('[[ "$n" -eq 1 ]]', True),
+            ("test -e 'a[1]'", True),
+            ("export -n X", True),
+            ("mapfile -t lines < f", True),
+            ("while getopts 'ab:' opt; do echo \"$opt\"; done", True),
+            ("echo 'a[$(x)]=1' a[x]=1", True),
+        ])
+
+    def test_redirection_variables(self):
+        # Ruling next to R27.1 (fix round 2): a {NAME} right before < or > is
+        # the variable that receives the file descriptor; bash runs the words
+        # after it and evaluates the subscript of {NAME[SUBSCRIPT]}.
+        self.check([
+            ("{fd}>/dev/null %s" % MERGE, False),
+            ("{fd}</dev/null git push", False),
+            ("x=1 {fd}>/dev/null %s" % MERGE, False),
+            ("{a[0]}>/dev/null %s" % MERGE, False),
+            ("{fd}<<<x %s" % MERGE, False),
+            ("{fd}<<EOF %s\nx\nEOF" % MERGE, False),
+            ("echo a; {fd}>>/dev/null git push", False),
+            ("{GH_TOKEN}>/dev/null", False),
+            ("exec {fd}</dev/null", True),
+            ("{fd}>/dev/null", True),
+            ("cat {fd}</dev/null", True),
+            ("exec {a[0]}</dev/null", True),
+            ("echo {fd} >/dev/null", True),
+            ("echo '{a[$(%s)]}'>/dev/null" % MERGE, True),
+            ("[[ {fd}<b ]]", True),
+        ])
+        self.denied_for(SUBSCRIPT, [
+            "a=(); cat {a['$(%s)']}<<<x" % MERGE,
+            "a=(); cat {a['$(%s)']}<<EOF\nx\nEOF" % MERGE,
+            "a=(); : {a['$(%s)']}>/dev/null" % MERGE,
+            "a=(); echo hi {a['$(%s)']}>&-" % MERGE,
+            "a=(); cat {a[$'\\x24(%s)']}</dev/null" % MERGE,
+            "a=(); cat {a['$(%s)',1]}<>/dev/null" % MERGE,
+            "a=(); ( : ) {a['$(%s)']}>|/dev/null" % MERGE,
+            "a=(); time {a['$(%s)']}<&0" % MERGE,
+            "i='b[$(%s)]'; a=(); cat {a[i]}</dev/null" % MERGE,
+        ])
+
+    def test_values_bash_reads_again_denied(self):
+        # Rulings next to R27 (fix round 2): a quoted compound value, a value of
+        # a variable with the integer attribute, the alias table, mapfile -C and
+        # variables whose value bash runs.
+        self.denied_for("write the list unquoted", [
+            "declare -a a='($(%s))'" % MERGE,
+            "typeset -a a='($(%s))'" % MERGE,
+            "f() { local -a a='($(%s))'; }; f" % MERGE,
+            "readonly -a a='($(%s))'" % MERGE,
+            "declare -A m='([k]=$(%s))'" % MERGE,
+            "declare -a a+='($(%s))'" % MERGE,
+            "declare -a 'a=($(%s))'" % MERGE,
+            "declare -a a=\\(\\$\\(%s\\)\\)" % MERGE.replace(" ", "\\ "),
+            "a=(); declare a='($(%s))'" % MERGE,
+        ])
+        self.denied_for("is evaluated as a number", [
+            "RANDOM='a[$(%s)]'" % MERGE,
+            "SRANDOM='a[$(%s)]'" % MERGE,
+            "OPTIND='a[$(%s)]'" % MERGE,
+            "HISTCMD='a[$(%s)]'" % MERGE,
+            "OPTIND+='a[$(%s)]'" % MERGE,
+            "export OPTIND='a[$(%s)]'" % MERGE,
+            "declare OPTIND='a[$(%s)]'" % MERGE,
+            "printf -v OPTIND %%s 'a[$(%s)]'" % MERGE,
+            "read RANDOM <<< x",
+        ])
+        self.check([("OPTIND=1", True), ("RANDOM=42; echo $RANDOM", True), ("OPTIND=", True)])
+        self.denied_for(READING, [
+            "BASH_ALIASES=([g]='%s')" % MERGE,
+            "BASH_ALIASES[g]='%s'" % MERGE,
+            "read BASH_ALIASES <<< x",
+            "declare -A BASH_ALIASES",
+        ])
+        self.denied_for("mapfile -C", [
+            "mapfile -C '%s' -c 1 a < f" % MERGE,
+            "readarray -tC 'echo' a < f",
+        ])
+        for name in ("PS4", "BASH_ENV", "ENV"):
+            with self.subTest(name=name):
+                self.assertEqual(self.denied("%s='$(%s)' true" % (name, MERGE)),
+                                 "setting %s is not allowed in this session" % name)
+        self.check([
+            ("env 'BASH_FUNC_ls%%%%=() { %s; }' bash -c ls" % MERGE, False),
+            ("export PS4='+ '", False),
+            ("echo PS4", True),
+        ])
+
+
+class SessionShellTests(GuardCase):
+    """R28: the session's shell is bash, and only bash text is judged."""
+
+    def test_other_shells_denied(self):
+        # R28.4: only bash is judged; rbash is bash.
+        self.denied_for(NOT_BASH, [
+            "sh -c 'ls'",
+            "dash -c 'ls'",
+            "zsh -c '=%s'" % MERGE,
+            "ash -c ls",
+            "ksh -c ls",
+            "mksh -c ls",
+            "/bin/sh ./x.sh",
+            "env sh -c ls",
+            "echo ls | xargs sh -c",
+            "sh --version",
+        ])
+        self.check([
+            ("bash -c 'ls'", True),
+            ("rbash -c 'ls'", True),
+            ("rbash -c '%s'" % MERGE, False),
+        ])
+
+    def test_options_and_aliases_that_change_reading_denied(self):
+        # R28.5, and the re-review's OOS-2 and OOS-3.
+        self.denied_for(READING, [
+            "shopt -s extglob",
+            "shopt -s nullglob extglob",
+            "shopt -qs extglob",
+            "shopt -s extglob\necho @(a #) ; %s" % MERGE,
+            "shopt -s extglob\nls !(x #) ; %s" % MERGE,
+            "bash -O extglob -c ls",
+            "bash +O extglob -c ls",
+            "env BASHOPTS=extglob bash -c ls",
+            "BASHOPTS=extglob bash -c ls",
+            "export SHELLOPTS",
+            "alias g='%s'" % MERGE,
+            "shopt -s expand_aliases\nalias g='%s'\ng" % MERGE,
+            "shopt -s expand_aliases\nalias g='git push'\ng",
+            "alias ll='ls -l' g=x",
+            # rulings next to R28.5: keyword mode and comments in interactive shells
+            "set -k",
+            "set -ek",
+            "set -o keyword",
+            "set -eo keyword",
+            "shopt -s -o keyword",
+            "bash -k -c ls",
+            "bash -o keyword -c ls",
+            "set +o interactive-comments",
+            "shopt -u interactive_comments",
+            "shopt -u -o interactive-comments",
+            "bash -i +O interactive_comments -c ls",
+            "bash +o interactive-comments -c ls",
+        ])
+        self.denied_for("computed at run time", [
+            'shopt -s "$opt"',
+            'alias "$definition"',
+            "set $opts",
+            'bash -O "$o" -c ls',
+        ])
+        self.check([
+            ("shopt -s nullglob", True),
+            ("shopt -u extglob", True),
+            ("shopt extglob", True),
+            ("alias", True),
+            ("alias ll", True),
+            ("alias -p", True),
+            ("set -euo pipefail", True),
+            ("set +k", True),
+            ("set -o pipefail -o errexit", True),
+            ("set -- a b", True),
+            ("bash -O nullglob -c ls", True),
+            ("bash -o pipefail -c ls", True),
+        ])
+
+    def test_bash53_function_substitutions_denied(self):
+        # R28.3: bash 5.3's ${ cmd; } and ${| cmd; } run commands.
+        self.denied_for(PARAM_FORM, [
+            "echo ${ %s; }" % MERGE,
+            'echo "${ %s; }"' % MERGE,
+            "echo ${| %s; }" % MERGE,
+            'echo "${| %s; }"' % MERGE,
+            "cat <<EOF\n${ %s; }\nEOF" % MERGE,
+            "cat <<EOF\n${| %s; }\nEOF" % MERGE,
+            "x=${\t%s; }" % MERGE,
+            "echo $(( ${ %s; } ))" % MERGE,
+        ])
+
+    def test_process_substitution_starting_with_a_paren_denied(self):
+        # R28.6 (re-review OOS-1): bash finds the end of <(( and >(( without
+        # here-documents.
+        commands = [
+            "cat <((cat <<EOF)\n)\n%s\nEOF\n)" % MERGE,
+            "tee >((cat <<EOF)\n)\n%s\nEOF\n) </dev/null" % MERGE,
+            "diff <((cat <<'X')\n) a\ngit push\nX\n) /dev/null",
+            "echo $(cat <((echo a)))",
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIn("write <( ( with a space", self.denied(command))
+        self.check([("cat <( (echo a) )", True), ("diff <(ls a) <(ls b)", True)])
+
+    def test_comment_after_a_closing_paren(self):
+        # Ruling (fix round 2): bash starts a comment at a # right after ),
+        # so what follows on that line is no here-document.
+        self.check([
+            ("(echo)#<<EOF\n%s\nEOF" % MERGE, False),
+            ("case x in x)#<<EOF\n%s\nEOF\n;; esac" % MERGE, False),
+            ("f()#<<EOF\n{ :; }\n%s\nEOF" % MERGE, False),
+            ("echo $( (echo)#<<EOF\n%s\nEOF\n)" % MERGE, False),
+            ("(echo a)#comment", True),
+            ("(echo a) # comment", True),
+        ])
+
+    def test_conditional_expressions_read_as_bash_does(self):
+        # Ruling (fix round 2): inside [[ ]] bash reads ( ... ) as part of a
+        # pattern or a regular expression, where # starts no comment and
+        # << opens no here-document, and a | in a regular expression is text.
+        self.denied_for("parentheses inside [[ ]] cannot be checked", [
+            "[[ x == @(a #) ]]; %s" % MERGE,
+            "[[ x =~ (a #) ]]; %s" % MERGE,
+            "[[ x =~ (]] #) ]]; %s" % MERGE,
+            "[[ x =~ a(b #) ]]; %s" % MERGE,
+            "[[ x =~ (<<EOF) ]]\n%s\nEOF" % MERGE,
+            "f()[[ x =~ (a #) ]]; %s" % MERGE,
+            "time [[ x =~ (a #) ]]; %s" % MERGE,
+            "! [[ x == !(y) ]]",
+            "[[ ( -n a ) ]]",
+            "echo $( [[ x =~ (a) ]] )",
+            "[[\\\n x =~ (a #) ]]; %s" % MERGE,
+        ])
+        self.check([
+            ("[[ x =~ a|#b ]]; %s\n]]" % MERGE, False),
+            ("[[ x =~ a||#b ]]; %s\n]]" % MERGE, False),
+            ("[[ x == a <<EOF ]]\n%s\nEOF" % MERGE, False),
+            ("[[ -n x", False),
+            ("echo $( [[ -n x )", False),
+            ("[[ x == a ]] && echo ok", True),
+            ("[[ -n x ]] # done", True),
+            ("[[ $x =~ ^[0-9]+$ ]] && echo n", True),
+            ("[[ -n $x || -z $y ]]", True),
+            ("[[ -f a && ! -d a ]]; echo $?", True),
+            ("[[ x < y ]]", True),
+            ("[[ x == a ]] <<EOF\n%s\nEOF" % MERGE, True),
+            ("echo $( [[ -n x ]] && echo y )", True),
+            ("[ -f x ] && echo '[[ (a) ]]'", True),
+            ("echo [[x]]", True),
         ])
 
 
@@ -1329,12 +1722,15 @@ class HookTests(GuardCase):
             json.dump(data, fh)
         return path
 
-    def run_hook(self, stdin, cfg_path=None, args=None, token=None):
+    def run_hook(self, stdin, cfg_path=None, args=None, token=None, shell="/bin/bash"):
         argv = [sys.executable, "-I", "-B", HOOK]
         argv += args if args is not None else [cfg_path or self.write_cfg()]
-        env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GH_TOKEN", "CLAUDE_CODE_SHELL")}
         if token is not None:
             env["GH_TOKEN"] = token
+        if shell is not None:  # R28.2: the hook reads the session's shell from here
+            env["CLAUDE_CODE_SHELL"] = shell
         return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60,
                               env=env)
 
@@ -1409,6 +1805,22 @@ class HookTests(GuardCase):
             text = fh.read()
         self.assertNotIn(SESSION_SECRET, text)
         self.assertNotIn(TOKEN, text)
+
+    def test_hook_denies_bash_unless_the_session_shell_is_bash(self):
+        # R28.2: CLAUDE_CODE_SHELL must be an absolute path to bash.
+        ls = self.payload("Bash", {"command": "ls"})
+        allow = self.run_hook(ls)
+        self.assertEqual((allow.returncode, allow.stdout), (0, ""))
+        for shell in (None, "/usr/bin/zsh", "bash", "", "/bin/sh"):
+            with self.subTest(shell=shell):
+                self.assertEqual(self.assertDenyJson(self.run_hook(ls, shell=shell)),
+                                 SESSION_SHELL)
+        write = self.payload("Write", {"file_path": os.path.join(self.w, "x.md"),
+                                       "content": "x"})
+        other = self.run_hook(write, shell="/usr/bin/zsh")  # only Bash calls depend on it
+        self.assertEqual((other.returncode, other.stdout), (0, ""))
+        self.assertEqual([(e["tool"], e["allow"], e["reason"]) for e in self.read_log()][-2:],
+                         [("Bash", False, SESSION_SHELL), ("Write", True, "allowed")])
 
     def test_hook_log_failure_keeps_decision(self):
         os.mkdir(os.path.join(self.w, "guard.log"))
