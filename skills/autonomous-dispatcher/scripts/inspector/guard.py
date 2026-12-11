@@ -48,20 +48,25 @@ RESERVED_MARKERS = (
     "Review process appears to have crashed",
 )
 
-# Private details that must not reach a public repository (always applied,
-# together with the config's deny_patterns; all case-insensitive).
+# Private details that must not reach a public repository, always applied
+# together with the config's deny_patterns (R24). The built-ins are searched
+# through _BUILTIN_SEARCH, case-insensitively except the Slack ID; deny_patterns
+# are case-insensitive.
 PUBLIC_PATTERNS = (
     r"issuecomment-\d+",
-    r"\b\d{12}\b",
+    r"(?<!/runs/)(?<!/job/)(?<!/jobs/)\b\d{12}\b",  # not a GitHub Actions run or job ID
     r"arn:aws[\w-]*:[^\s]*:\d{12}:",
-    r"[\w.+-]+@[\w-]+\.[\w.]+",
-    r"\b[CUW]0[A-Z0-9]{8,10}\b",
+    r"[\w.+-]+@[a-z][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}\b",  # not pkg@1.2.3 or action@v4.1.0
+    r"\b[CUW]0[A-Z0-9]{8,10}\b",  # upper case only: c0ffee1234 is a short commit SHA
     r"\bi-[0-9a-f]{8,17}\b",
 )
+_BUILTIN_SEARCH = {pattern: re.compile(pattern, re.IGNORECASE) for pattern in PUBLIC_PATTERNS}
 # The e-mail pattern backtracks quadratically on a long word. This search finds
 # a match exactly when it does (one local-part character before the @ is
-# enough) in linear time; scan_public still reports the pattern above.
-_FAST_SEARCH = {PUBLIC_PATTERNS[3]: re.compile(r"[\w.+-]@[\w-]+\.[\w.]+", re.IGNORECASE)}
+# enough) in linear time; scan_public still reports the pattern itself.
+_BUILTIN_SEARCH[PUBLIC_PATTERNS[3]] = re.compile(
+    r"[\w.+-]@[a-z][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}\b", re.IGNORECASE)
+_BUILTIN_SEARCH[PUBLIC_PATTERNS[4]] = re.compile(PUBLIC_PATTERNS[4])
 
 # A GitHub token in any form; a gh write must not post one, and mask_tokens
 # keeps it out of reasons and logs.
@@ -278,9 +283,11 @@ def load(path: str) -> GuardConfig:
 
 def scan_public(text: str, patterns: List[str]) -> Optional[str]:
     """Return the first private-detail pattern that matches text (never the match)."""
-    for pattern in PUBLIC_PATTERNS + tuple(patterns):
-        regex = _FAST_SEARCH.get(pattern) or re.compile(pattern, re.IGNORECASE)
-        if regex.search(text):
+    for pattern in PUBLIC_PATTERNS:
+        if _BUILTIN_SEARCH[pattern].search(text):
+            return pattern
+    for pattern in patterns:
+        if re.search(pattern, text, re.IGNORECASE):
             return pattern
     return None
 

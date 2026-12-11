@@ -26,6 +26,9 @@ CODEX_COMMAND = ("bash -c 'source ~/.bash_aliases && codex exec --skip-git-repo-
 TOKEN = "gh" + "p_" + "Ab3" * 12
 FINE_GRAINED_TOKEN = "github" + "_pat_" + "Zx_9" * 10
 SESSION_SECRET = "v1." + "5f" * 20  # not token-shaped: only `secrets` catches it
+USER_EMAIL = "user" + "@" + "example.com"
+LOWER_HEX = "c0" + "ffee1234"  # an abbreviated SHA, not a Slack ID (R24)
+JOB_URL = "https://github.com/o/pub/actions/runs/123/job/" + TWELVE_DIGITS
 
 
 class GuardCase(unittest.TestCase):
@@ -109,6 +112,19 @@ class GhWriteTests(GuardCase):
                     reason = self.denied(command)
                     self.assertIn("public", reason)
                     self.assertNotIn(text, reason)
+
+    def test_public_patterns_allow_versions_and_job_urls(self):
+        b = self.body("Bump pkg@1.2.3, actions/checkout@v4.1.0 and @types/node@20.1.0.\n"
+                      "Failing job: %s (commit %s)\n" % (JOB_URL, LOWER_HEX))
+        self.check([
+            ("gh issue create -R o/pub --title 'Bump pkg@1.2.3' --body-file %s "
+             "--label proposal" % b, True),
+            ("gh issue comment 5 -R o/pub --body 'see %s'" % JOB_URL, True),
+        ])
+        for text in (USER_EMAIL, TWELVE_DIGITS, SLACK_ID):
+            with self.subTest(text=text):
+                reason = self.denied("gh issue comment 5 -R o/pub --body 'x %s'" % text)
+                self.assertIn("public", reason)
 
     def test_private_repo_body_not_scanned(self):
         b = self.body("see secretproj and %s and %s\n" % (EMAIL, TWELVE_DIGITS))
@@ -884,20 +900,31 @@ class ConfigAndScanTests(GuardCase):
         self.assertIsNotNone(hit)
         self.assertNotIn(EMAIL, hit)
         for text in (TWELVE_DIGITS, COMMENT_LINK, ARN, SLACK_ID, INSTANCE_ID,
-                     INSTANCE_ID.upper()):
+                     INSTANCE_ID.upper(), USER_EMAIL, "AWSLogs/%s/" % TWELVE_DIGITS,
+                     "/run/" + TWELVE_DIGITS):
             with self.subTest(text=text):
                 self.assertIsNotNone(guard.scan_public("x %s y" % text, []))
+        for text in ("pkg@1.2.3", "actions/checkout@v4.1.0", "@types/node@20.1.0", JOB_URL,
+                     "/jobs/" + TWELVE_DIGITS, "/runs/" + TWELVE_DIGITS, LOWER_HEX,
+                     SLACK_ID.lower()):
+            with self.subTest(text=text):
+                self.assertIsNone(guard.scan_public("x %s y" % text, []))
 
     def test_email_search_agrees_with_pattern_and_is_linear(self):
         email = guard.PUBLIC_PATTERNS[3]
+        shaped = tuple(local + "@" + domain for local, domain in (  # R9: built at run time
+            ("a", "b.cd"), ("Foo", "Example.COM"), ("a", "1b.cd"), ("a", "b.cd1"),
+            ("a", "b.cd.e"), ("x", "y-z.ab")))
         for text in (EMAIL, "a@b.c", "x a@b y", "@b.c", "a@b", "a@.c", "a.@b.c", "pkg@1.2",
-                     "a" * 50 + "@" + "b" * 50, "no at sign here", "+@-.x", "a@b-c.d"):
+                     "a" * 50 + "@" + "b" * 50, "no at sign here", "+@-.x", "a@b-c.d",
+                     "a@b.c1", "pkg@1.2.3", "actions/checkout@v4.1.0", "a@b.c-d.ef") + shaped:
             with self.subTest(text=text):
                 expected = re.search(email, text, re.IGNORECASE) is not None
                 self.assertEqual(guard.scan_public(text, []) == email, expected)
-        started = time.monotonic()
-        self.assertIsNone(guard.scan_public("a" * 300000, []))
-        self.assertLess(time.monotonic() - started, 10)  # the plain pattern needs minutes
+        for text in ("a" * 300000, "a@b." + "x" * 300000 + "1"):
+            started = time.monotonic()
+            self.assertIsNone(guard.scan_public(text, []))
+            self.assertLess(time.monotonic() - started, 10)  # the plain pattern needs minutes
 
     def test_mask_tokens_hides_tokens_and_secrets(self):
         text = "a %s b %s c %s d" % (TOKEN, FINE_GRAINED_TOKEN, SESSION_SECRET)
