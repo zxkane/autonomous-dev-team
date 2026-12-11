@@ -40,10 +40,14 @@ ACTIONS_URLS_WITH_ID = (
 )
 # Backtick bodies that run gh pr merge 1 as a command of its own (fix round 1,
 # security review): BQ_KEPT when bash keeps the backslash of \", BQ_DROPPED when
-# it removes it, BQ_SEMI when it also removes the one of \;.
+# it removes it.
 BQ_KEPT = '`echo \\"; gh pr merge 1; \\"`'
 BQ_DROPPED = '`echo "\\"; gh pr merge 1; \\""`'
-BQ_SEMI = "`echo \\; gh pr merge 1`"
+# The starts of the reasons of R26.
+PARAM_FORM = "this ${...} form is not allowed in this session"
+ARITH_FORM = "this arithmetic form is not allowed in this session"
+OLD_ARITH = "use $((...)) instead of $[...]"
+CONTINUATION = "a line continuation inside a word or an operator"
 
 
 class GuardCase(unittest.TestCase):
@@ -81,6 +85,11 @@ class GuardCase(unittest.TestCase):
         allowed, reason = self.bash(command, **kw)
         self.assertFalse(allowed, "%r was allowed" % command)
         return reason
+
+    def denied_for(self, reason, commands):
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIn(reason, self.denied(command))
 
 
 class GhWriteTests(GuardCase):
@@ -464,147 +473,238 @@ class ShellParsingTests(GuardCase):
             ("x=$(echo $(gh pr merge 1))", False),
             ('echo "`gh pr merge 1`"', False),
             ("echo `echo \\`gh pr merge 1\\``", False),
-            ("echo ${x:-$(gh pr merge 1)}", False),
-            ('echo "${x:-\'$(gh pr merge 1)\'}"', False),
-            ("echo ${x:-'$(gh pr merge 1)'}", True),
-            ("echo $(( 1 + $(gh pr merge 1) ))", False),
-            ("echo $(( '$(gh pr merge 1)' ))", False),
-            ("echo $((echo a) | (gh pr merge 1))", False),
-            ("echo $[ $(gh pr merge 1) ]", False),
             ('x=$(cat <<EOF\n)\nEOF\n); echo "$x"', True),
             ("D=$(dirname \"$(readlink -f ~/x/SKILL.md)\"); ls \"$D\"", True),
         ])
 
-    def test_process_substitution_in_unquoted_parameter_is_checked(self):
-        # Fix round 1, Important 1: bash runs <( ) and >( ) inside an unquoted ${ }.
-        self.check([
-            ("echo ${x:-<(gh pr merge 1)}", False),
-            ("cat ${f:->(gh pr merge 1)}", False),
-            ("echo ${x:-${y:-<(gh pr merge 1)}}", False),
-            ("echo ${x/<(gh pr merge 1)/y}", False),
-            ("echo ${x:-<(gh issue list -R o/pub)}", True),
-            ('echo "${x:-<(gh pr merge 1)}"', True),  # inside double quotes: plain text
-            ("echo ${x:-'<(gh pr merge 1)'}", True),
-            ("echo ${x:-\\<(gh pr merge 1)}", True),
-            ("cat <<EOF\n${x:-<(gh pr merge 1)}\nEOF", True),
-        ])
-
     def test_backticks_keep_backslashes_where_bash_keeps_them(self):
-        # Fix round 1, security review: outside "...", also directly inside a
-        # ${...}, $((...)), $[...] or a here-document, quoted or not, bash keeps
-        # the backslash of \" in a backtick body; inside "..." it removes it.
+        # Fix round 1, security review: unquoted and in a here-document, also
+        # between double quotes there, bash keeps the backslash of \" in a
+        # backtick body; inside "..." it removes it (R26.3).
         self.check([
-            ('echo ${x:-`echo \\"; gh pr merge 1; \\"`}', False),
-            ('echo ${x:-`echo "\\"; gh pr merge 1; \\""`}', True),  # one string here
-            ('echo "${x:-%s}"' % BQ_KEPT, False),
-            ("echo ${x:-${y:-%s}}" % BQ_KEPT, False),
-            ("echo $(( %s ))" % BQ_KEPT, False),
-            ('echo "$(( %s ))"' % BQ_KEPT, False),
-            ("echo $[ %s ]" % BQ_KEPT, False),
-            ("echo $(( '%s' ))" % BQ_KEPT, False),
+            ("echo %s" % BQ_KEPT, False),
+            ("echo %s" % BQ_DROPPED, True),  # one string here
             ("cat <<EOF\n%s\nEOF" % BQ_KEPT, False),
             ('cat <<EOF\n"%s"\nEOF' % BQ_KEPT, False),
-            ("cat <<EOF\n${x:-%s}\nEOF" % BQ_KEPT, False),
-            ("cat <<EOF\n$(( %s ))\nEOF" % BQ_KEPT, False),
             ('echo "%s"' % BQ_KEPT, True),
             ('echo "%s"' % BQ_DROPPED, False),
-            ('echo ${x:-"%s"}' % BQ_KEPT, True),
-            ('echo $(( "%s" ))' % BQ_KEPT, True),
         ])
 
-    def test_backticks_in_quotes_inside_parameter(self):
-        # Fix round 1, security review: in a "..." inside the word of a quoted
-        # ${...} bash keeps \" and removes the backslash of \;. In a "..." in a
-        # pattern part it removes the one of \" as usual; in the offset it keeps it.
+    def test_parameter_forms_allowed(self):
+        # R26.1: the forms of ${...} that hold no code.
         self.check([
-            ('echo "${x:-"%s"}"' % BQ_KEPT, False),
-            ('echo "${x:-"%s"}"' % BQ_SEMI, False),
-            ('echo "${x:-"`echo \\\\; gh pr merge 1`"}"', True),
-            ('cat <<EOF\n${x:-"%s"}\nEOF' % BQ_SEMI, False),
-            ('x=abc; echo "${x#"%s"}"' % BQ_DROPPED, False),
-            ('x=abc; echo "${x/a/"%s"}"' % BQ_DROPPED, False),
-            ('x=abc; echo "${x:"%s"}"' % BQ_KEPT, False),
+            ('echo "${HOME}"', True),
+            ('echo "${f%.md}.txt"', True),
+            ("echo ${TMPDIR:-/tmp}", True),
+            ('echo "${x:-$HOME/tmp}"', True),
+            ("echo ${sha:0:7}", True),
+            ("echo ${x: -3}", True),
+            ("echo ${#x}", True),
+            ('echo "${x//a/b}"', True),
+            ('echo "${arr[@]}"', True),
+            ("echo ${x@Q}", True),
+            ("echo ${!} ${#} ${##} ${10} ${@:2} ${#arr[*]} ${arr[0]:1: 2}", True),
+            ('echo "${x:-${y}-${#z}-$1}" ${x/#a/b} ${x,,} ${x^} ${x:?unset} ${x%%.*}', True),
+            ("echo ${x:-{a}} ${x:-a;b|c&d} ${x:-$}; echo ok", True),
+            ("cat <<EOF\n${x:-$HOME/tmp} ${#y}\nEOF", True),
         ])
 
-    def test_quoted_parameter_ends_where_bash_ends_it(self):
-        # Fix round 1, security review: '...' hides a } from bash's search for the
-        # end of a quoted ${...}; a <(...) or a $[...] does not.
-        self.check([
-            ("echo \"${x:-'}'%s}\"" % BQ_KEPT, False),
-            ("echo \"${x:-'}'%s}\"" % BQ_DROPPED, True),
-            ('echo "${x:-<(echo })%s}"' % BQ_KEPT, False),
-            ('x=1; echo "${x:-$[ } ]%s}"' % BQ_DROPPED, False),
-            ('echo "${x#$[ } ]%s}"' % BQ_DROPPED, False),
-            ('echo "${x:-"${y#$[ } ]%s}"}"' % BQ_SEMI, False),
-            ('echo "$[ 1 + 2 ]"', False),  # not followed inside quotes
-            ("echo $[ 1 + 2 ]", True),
-        ])
-        self.assertIn("holds a }", self.denied('echo "${x:-<(echo })%s}"' % BQ_KEPT))
-        self.assertIn("use $((...))", self.denied('echo "$[ 1 + 2 ]"'))
-
-    def test_parameter_parts_run_what_bash_runs(self):
-        # Fix round 1, security review: in a quoted ${...}, <(...) runs in a
-        # pattern part (# % / ^ , @ ?) but is text in the word of - = +; '...' are
-        # quotes in a pattern part, while the subscript and the offset expand
-        # what they hold, quoted or not.
-        self.check([
-            ('x=abc; echo "${x#<(gh pr merge 1)}"', False),
-            ('x=abc; echo "${x/a/<(gh pr merge 1)}"', False),
-            ('echo "${x:?<(gh pr merge 1)}"', False),
-            ('x=abc; echo "${x#${y:-<(gh pr merge 1)}}"', False),
-            ("echo \"${x:-<(echo '$(gh pr merge 1)')}\"", False),
-            ('echo "${x:-<(gh pr merge 1)}"', True),
-            ("x=abc; echo \"${x#'$(gh pr merge 1)'}\"", True),
-            ("x=abc; echo \"${x/a/'$(gh pr merge 1)'}\"", True),
-            ("x=abc; echo ${x:'$(gh pr merge 1)'}", False),
-            ("x=(a b); echo ${x['$(gh pr merge 1)']}", False),
-            ("x=abc; echo ${x:0:'$(gh pr merge 1)'}", False),
-            ("echo ${x:-'$(gh pr merge 1)'}", True),
-        ])
-
-    def test_single_quotes_that_bash_expands(self):
-        # Fix round 1, security review: in $((...)) and the word of a quoted
-        # ${...}, '...' hides ) and } from the search for the end, yet what it
-        # holds is expanded; a " in it cannot be checked.
-        self.check([
-            ("echo $(( ')' + '$(gh pr merge 1)' ))", False),
-            ("echo $(( ')' + '$(gh issue list -R o/pub)' ))", True),
-            ("echo $(( '\"%s\"' ))" % BQ_DROPPED, False),
-            ("echo \"${x:-'\"%s\"'}\"" % BQ_SEMI, False),
-        ])
-        reason = self.denied("echo $(( '\"%s\"' ))" % BQ_DROPPED)
-        self.assertIn("a \" inside '...'", reason)
-
-    def test_ansi_c_string_inside_expansion_denied(self):
-        # Fix round 1, security review: bash decodes a $'...' inside $((...)) or a
-        # quoted ${...} first and then expands the result.
+    def test_other_parameter_forms_denied(self):
+        # R26.1: any other ${...} is denied, not judged, wherever it sits; the
+        # cases of fix round 1 that bash ran or kept as text are denied alike.
         tick = "$'\\x60gh pr merge 1\\x60'"
-        self.check([
-            ('echo "${x:-%s}"' % tick, False),
-            ('x=abc; echo "${x#${y:-%s}}"' % tick, False),
-            ("echo $(( %s ))" % tick, False),
-            ("echo ${x:-$(( %s ))}" % tick, False),
-            ("echo $(( ${x:-%s} ))" % tick, False),
-            ("echo ${x:-%s}" % tick, True),
-            ('echo "%s"' % tick, True),
+        self.denied_for(PARAM_FORM, [
+            "x='$(gh pr merge 1)'; echo \"${x@P}\"",
+            "echo ${!x}",
+            "echo ${!x[@]} ${!-}",
+            "echo ${a[$i]}",
+            "echo ${a[i]}",
+            "echo ${x:$y}",
+            "echo ${x:1+1}",
+            "echo ${x:-$(gh pr merge 1)}",
+            "echo ${x:-`gh pr merge 1`}",
+            "echo ${x~} ${x@} ${x@QQ}",
+            "echo ${x",
+            "echo ${x:-${y:-a}}",
+            "echo ${x:-${!y}}",
+            "echo ${x:-$((1))}",
+            "echo ${x:-'a'}",
+            'echo ${x:-"a"}',
+            "echo ${x:-\\a}",
+            "echo ${x:-%s}" % tick,
+            'echo ${x:-$"a"}',
+            'echo "${x:-%s}"' % tick,
+            'x=abc; echo "${x#${y:-%s}}"' % tick,
+            "echo ${x:-$(( %s ))}" % tick,
+            "echo ${x:-<(gh pr merge 1)}",
+            "cat ${f:->(gh pr merge 1)}",
+            "echo ${x:-${y:-<(gh pr merge 1)}}",
+            "echo ${x/<(gh pr merge 1)/y}",
+            "echo ${x:-<(gh issue list -R o/pub)}",
+            'echo "${x:-<(gh pr merge 1)}"',
+            "echo ${x:-'<(gh pr merge 1)'}",
+            "echo ${x:-\\<(gh pr merge 1)}",
+            "cat <<EOF\n${x:-<(gh pr merge 1)}\nEOF",
+            'x=abc; echo "${x#<(gh pr merge 1)}"',
+            'x=abc; echo "${x/a/<(gh pr merge 1)}"',
+            'echo "${x:?<(gh pr merge 1)}"',
+            'x=abc; echo "${x#${y:-<(gh pr merge 1)}}"',
+            "echo \"${x:-<(echo '$(gh pr merge 1)')}\"",
+            "echo ${x:-'$(gh pr merge 1)'}",
+            'echo "${x:-\'$(gh pr merge 1)\'}"',
+            "x=abc; echo \"${x#'$(gh pr merge 1)'}\"",
+            "x=abc; echo \"${x/a/'$(gh pr merge 1)'}\"",
+            "x=abc; echo ${x:'$(gh pr merge 1)'}",
+            "x=(a b); echo ${x['$(gh pr merge 1)']}",
+            "x=abc; echo ${x:0:'$(gh pr merge 1)'}",
+            "echo \"${x:-'}'%s}\"" % BQ_KEPT,
+            "echo \"${x:-'}'%s}\"" % BQ_DROPPED,
+            'echo "${x:-<(echo })%s}"' % BQ_KEPT,
+            "echo ${x:-$\\\n(gh pr merge 1)}",
+            'echo "${x:\\\n-a}"',
+            "echo ${HO\\\nME}",
         ])
-        self.assertIn("$'...' inside", self.denied("echo $(( %s ))" % tick))
+        self.check([('echo "%s"' % tick, True)])  # inside "...", $' is plain text
 
-    def test_line_continuation_inside_expansion_denied(self):
-        # Fix round 1, security review: bash removes \<newline> before it reads
-        # the $, the operator of a ${...} or the ( of a <(.
+    def test_backticks_inside_expansions_denied(self):
+        # R26.3: no backtick is accepted inside ${...} or arithmetic, whatever
+        # bash would remove from its body; this covers fix round 1's allowed
+        # twins and runs of 2, 4, 6 and 7 backslashes in a quoted ${...}.
+        commands = [
+            "echo ${x:-%s}" % BQ_KEPT,
+            "echo ${x:-%s}" % BQ_DROPPED,
+            'echo "${x:-%s}"' % BQ_KEPT,
+            "echo ${x:-${y:-%s}}" % BQ_KEPT,
+            'echo ${x:-"%s"}' % BQ_KEPT,
+            'echo "${x:-"%s"}"' % BQ_KEPT,
+            "cat <<EOF\n${x:-%s}\nEOF" % BQ_KEPT,
+            'x=abc; echo "${x#"%s"}"' % BQ_DROPPED,
+            'x=abc; echo "${x:"%s"}"' % BQ_KEPT,
+        ]
+        for run in (2, 4, 6, 7):
+            for op in (";", "|", "&", "$("):
+                text = "\\" * run + op + ("gh pr merge 1)" if op == "$(" else " gh pr merge 1")
+                commands.append('echo "${x:-`echo %s`}"' % text)
+                commands.append('echo "${x:-"`echo %s`"}"' % text)
+        self.denied_for(PARAM_FORM, commands)
+        self.denied_for(ARITH_FORM, [
+            "echo $((`echo 1`))",
+            "echo $(( %s ))" % BQ_KEPT,
+            'echo "$(( %s ))"' % BQ_KEPT,
+            'echo $(( "%s" ))' % BQ_KEPT,
+            "echo $(( '%s' ))" % BQ_KEPT,
+            "cat <<EOF\n$(( %s ))\nEOF" % BQ_KEPT,
+        ])
+
+    def test_arithmetic_forms(self):
+        # R26.2: names, numbers, operators, parentheses, base notation and plain
+        # parameters. A (( that bash reads as two subshells is judged as such.
         self.check([
-            ('echo "$\\\n(gh pr merge 1)"', False),
-            ("cat <<EOF\n$\\\n(gh pr merge 1)\nEOF", False),
-            ("echo ${x:-$\\\n(gh pr merge 1)}", False),
-            ("echo $(( $\\\n(gh pr merge 1) ))", False),
-            ("echo ${x:-<\\\n(gh pr merge 1)}", False),
-            ('echo "${x:\\\n-"%s"}"' % BQ_SEMI, False),
+            ("echo $((n + 1))", True),
+            ("(( i += 1 ))", True),
+            ("echo $(( (n + 1) * ${#arr[@]} - $# + 16#ff + ${x:-0} ))", True),
+            ("if (( n > 0 && m != 1 )); then echo y; fi", True),
+            ("for ((i = 0; i < 3; i++)); do echo $i; done", True),
+            ("x=$(( 1 << 2 )); (( y = x >> 1, z = 1<(2) ))", True),
+            ("((cd /w && ls) | wc -l)", True),
+            ("((cd /w; gh pr merge 1) | wc -l)", False),
+            ("(( i++ )) && gh pr merge 1", False),
+            ("for ((;;)) do gh pr merge 1; done", False),
+            ("echo $((1+2)); now=$(date +%s); export D=$((now + 300))", True),
+        ])
+        self.denied_for(ARITH_FORM, [
+            "echo $(( $(gh pr merge 1) ))",
+            "export D=$(($(date +%s)+300))",
+            "echo $(( '1' + 2 ))",
+            'echo $(( "1" + 2 ))',
+            "echo $(( 1 \\\n+ 2 ))",
+            "echo $(( $'1' ))",
+            "echo $(( $((1)) ))",
+            "echo $(( a[1] ))",
+            "echo $(( x; y ))",
+            "(( a[0] = 1 ))",
+            "(( x = 'a[$(gh pr merge 1)]' ))",
+            "if true; then((y = 'a[$(gh pr merge 1)]')); fi",
+            "echo $(( ')' + '$(gh pr merge 1)' ))",
+            "echo $(( ')' + '$(gh issue list -R o/pub)' ))",
+            "echo $(( '\"%s\"' ))" % BQ_DROPPED,
+            "echo $(( $'\\x60gh pr merge 1\\x60' ))",
+            "echo $(( $\\\n(gh pr merge 1) ))",
+            # bash reads a # after a blank as a comment when it expands $((...)),
+            # and counts the parentheses in a ${...} there.
+            "cat <<EOF\n$(( 1 #))\ngh pr merge 1\n))\nEOF",
+            'echo "$(( 1 #))\ngh pr merge 1\n))"',
+            "echo $(( ${x:-(} ))",
+            "echo $(( ${x:- #} ))",
+        ])
+        self.assertIn(PARAM_FORM, self.denied("echo $(( ${x:-$(gh pr merge 1)} ))"))
+        self.assertIn("too deeply", self.denied("echo $((" + "(" * 9 + "1" + ")" * 11))
+
+    def test_old_arithmetic_denied(self):
+        # R26.2: $[...] wherever it appears.
+        self.denied_for(OLD_ARITH, [
+            "echo $[1+2]",
+            'echo "$[ 1 + 2 ]"',
+            "echo $[ $(gh pr merge 1) ]",
+            "echo $[ %s ]" % BQ_KEPT,
+            "cat <<EOF\n$[1+2]\nEOF",
+            "echo ${x:-$[1]} $(( $[1] ))",
+            'x=1; echo "${x:-$[ } ]%s}"' % BQ_DROPPED,
+            'echo "${x#$[ } ]%s}"' % BQ_DROPPED,
+        ])
+
+    def test_dollar_double_paren_that_is_not_arithmetic_denied(self):
+        # A $(( that bash reads as a command substitution: bash finds its end
+        # without here-documents or comments, unlike the commands it then runs.
+        self.denied_for("for a subshell write $( (", [
+            "echo $((cat <<EOF)\n)\ngh pr merge 1\nEOF\n)",
+            "echo $((echo a) | (gh pr merge 1))",
+            "n=$((cd /w && ls) | wc -l)",
+        ])
+        self.check([("n=$( (cd /w && ls) | wc -l)", True)])
+
+    def test_numeric_evaluation_is_a_documented_limit(self):
+        # R26.4: a variable's value is data when it is assigned, even if bash
+        # later evaluates it as a number; ordinary arithmetic stays allowed.
+        self.check([
+            ("x='a[$(gh pr merge 1)]'; echo $((x))", True),
+            ("[[ $n -gt 0 ]] && echo y", True),
+            ("echo $((n + 1))", True),
+        ])
+
+    def test_line_continuations(self):
+        # R26.5: bash joins the lines before it reads words and operators, which
+        # the scanner reads in the raw text: a continuation inside a word or an
+        # operator is denied, one between words is dropped.
+        self.denied_for(CONTINUATION, [
+            "cat <\\\n<EOF\n$(gh pr merge 1)\nEOF",
+            'echo "$(ca\\\nse x in x) gh pr merge 1 ;; esac)"',
+            "echo $(ca\\\nse x in x) gh pr merge 1 ;; esac)",
+            "git 2\\\n>/dev/null push",
+            "echo 2\\\n>f",
+            "(\\\n\\\n(y = 1))",
+            "echo a\\\n#b; gh pr merge 1",
+            "true &\\\n& echo ok",
+            "echo a\\\n| cat",
+            'echo "$\\\n(gh pr merge 1)"',
+            "cat <<EOF\n$\\\n(gh pr merge 1)\nEOF",
+            "echo $(\\\n(gh pr merge 1) )",
+        ])
+        self.check([
+            ("gh pr \\\nmerge 1", False),
+            ("gh issue list -R o/pub \\\n  --limit 5", True),
+            ("echo a \\\n b", True),
+            ("git status |\\\ngrep x", True),
+            ("git status &&\\\n  git log -1", True),
+            ("x=$(\\\ngit log -1)", True),
+            ('echo "$HOME" \\\n  ok', True),
+            ('echo "a\\\nb"', True),
             ("echo '$\\\n(gh pr merge 1)'", True),
             ("cat <<'EOF'\n$\\\n(gh pr merge 1)\nEOF", True),
-            ('echo "$HOME" \\\n  ok', True),
         ])
-        self.assertIn("line continuation", self.denied('echo "$\\\n(gh pr merge 1)"'))
+        # One between words still ends the word in front of it.
+        reason = self.denied("echo $(case\\\n x in x) gh pr merge 1 ;; esac)")
+        self.assertIn("case ... esac", reason)
 
     def test_wrappers_and_paths_are_unwrapped(self):
         self.check([
@@ -784,7 +884,6 @@ class ShellParsingTests(GuardCase):
             ("function f { echo ok; }", True),
             ("coproc gh pr merge 1", False),
             ("sleep 1 & gh pr merge 1", False),
-            ("echo $((1+2)); export D=$(($(date +%s)+300))", True),
         ])
 
     def test_sudo_denied(self):
@@ -872,7 +971,6 @@ class EnvironmentAndGitTests(GuardCase):
                 "echo $(( GH_TOKEN ))",
                 "echo ${#GH_TOKEN}",
                 "echo ${x:-$GH_TOKEN}",
-                "echo ${GH_TO\\\nKEN:0:4}",
                 "python3 -c $'import os\\nprint(os.getenv(\"GH_TOKEN\"))'",
                 # A search that runs another program on what it finds is not
                 # exempt: git grep -O runs a shell command, rg --pre a program.
@@ -884,6 +982,8 @@ class EnvironmentAndGitTests(GuardCase):
                 "rg --pre=printenv . GH_TOKEN"):
             with self.subTest(command=command):
                 self.assertIn("mentions GH_TOKEN", self.denied(command))
+        # R26.1: a backslash inside ${...} is denied before the name is read.
+        self.assertIn(PARAM_FORM, self.denied("echo ${GH_TO\\\nKEN:0:4}"))
 
     def test_git_push_denied(self):
         self.check([
