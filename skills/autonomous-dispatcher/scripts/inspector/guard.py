@@ -12,8 +12,9 @@ A Bash command is judged in four steps:
    `;`; comments, line continuations, fd numbers and here-document bodies are
    dropped; punctuation inside quotes is protected from shlex; every expansion
    whose value is only known at run time becomes the marker `_DYN`. The bodies
-   of `$(...)`, backticks, `<(...)` and `>(...)` -- unquoted, inside double
-   quotes or inside unquoted here-documents -- are judged as commands too.
+   of `$(...)` and backticks -- unquoted, inside double quotes or inside
+   unquoted here-documents -- and of unquoted `<(...)` and `>(...)`, also
+   inside an unquoted `${...}`, are judged as commands too.
 2. `shlex` splits the flattened text into words and operators.
 3. `_segments` cuts the words into simple commands at the separators and sets
    redirections aside with their targets.
@@ -562,9 +563,12 @@ class _Scanner:
             raise _Deny(_NO_TERMINATOR % self.heredocs[0][0])
 
     def _word_start(self):
+        """True when the next character starts a word. An escaped blank (`a\\ #b`)
+        is part of the word before it, like any escaped character."""
         for piece in reversed(self.out):
             if piece:
-                return piece[-1] in " \t\n;&|("
+                escaped = len(piece) == 2 and piece[0] == "\\"  # from _escape
+                return not escaped and piece[-1] in " \t\n;&|("
         return True
 
     def _at_word(self, word):
@@ -732,7 +736,8 @@ class _Scanner:
         return True
 
     def _parameter(self, quoted):
-        """${...} ends at the first plain `}`; substitutions inside it run."""
+        """${...} ends at the first plain `}`; substitutions inside it run, and
+        so do <(...) and >(...) when the ${...} is not inside double quotes."""
         s, start, mark = self.s, self.i, len(self.out)
         j = self.i + 2
         while True:
@@ -749,12 +754,16 @@ class _Scanner:
                 if end < 0:
                     raise _Deny(_PARSE % "a single quote is not closed")
                 j = end + 1
+            elif c in "<>" and not quoted and s.startswith("(", j + 1):
+                self.i = j + 2
+                self._substitution()
+                j = self.i
             elif c in "\"$`":
                 self.i = j
                 if c == '"':
                     self._double_quoted()
                 elif c == "$":
-                    self._dollar(quoted=True)
+                    self._dollar(quoted)
                 else:
                     self._backquoted(quoted=True)
                 j = self.i
@@ -1102,9 +1111,9 @@ _WRAPPERS = {
     "env": _unwrap_env,
     "nohup": lambda words, i: _skip_options("nohup", words, i, "", ""),
     "timeout": _unwrap_timeout,
-    "time": lambda words, i: _skip_options(
-        "time", words, i, "apqv", "fo",
-        ("--portability", "--append", "--verbose", "--quiet"), ("--format", "--output")),
+    # Only -p, like bash's time keyword: GNU time's -o/--output writes a file the
+    # guard would not see (a gh write's --body-file, for one).
+    "time": lambda words, i: _skip_options("time", words, i, "p", ""),
     "nice": _unwrap_nice,
 }
 

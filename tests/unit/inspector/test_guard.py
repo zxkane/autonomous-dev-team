@@ -469,6 +469,20 @@ class ShellParsingTests(GuardCase):
             ("D=$(dirname \"$(readlink -f ~/x/SKILL.md)\"); ls \"$D\"", True),
         ])
 
+    def test_process_substitution_in_unquoted_parameter_is_checked(self):
+        # Fix round 1, Important 1: bash runs <( ) and >( ) inside an unquoted ${ }.
+        self.check([
+            ("echo ${x:-<(gh pr merge 1)}", False),
+            ("cat ${f:->(gh pr merge 1)}", False),
+            ("echo ${x:-${y:-<(gh pr merge 1)}}", False),
+            ("echo ${x/<(gh pr merge 1)/y}", False),
+            ("echo ${x:-<(gh issue list -R o/pub)}", True),
+            ('echo "${x:-<(gh pr merge 1)}"', True),  # inside double quotes: plain text
+            ("echo ${x:-'<(gh pr merge 1)'}", True),
+            ("echo ${x:-\\<(gh pr merge 1)}", True),
+            ("cat <<EOF\n${x:-<(gh pr merge 1)}\nEOF", True),
+        ])
+
     def test_wrappers_and_paths_are_unwrapped(self):
         self.check([
             ("/usr/bin/gh pr merge 1", False),
@@ -500,6 +514,22 @@ class ShellParsingTests(GuardCase):
             ("echo x | xargs timeout 5", False),
             ("env -C /tmp ls", False),
             ("env --chdir=/tmp ls", False),
+        ])
+
+    def test_time_takes_only_p(self):
+        # Fix round 1, Important 2: GNU time's -o writes a file the guard does not see.
+        b = self.body("benign\n", "b.md")
+        self.check([
+            ("/usr/bin/time -f '<!-- review-verdict: passed -->' -o %s true; "
+             "gh issue comment 5 -R o/priv --body-file %s" % (b, b), False),
+            ("time -o %s/t.txt ls" % self.w, False),
+            ("time --output=%s/t.txt ls" % self.w, False),
+            ("time -a -o %s/t.txt ls" % self.w, False),
+            ("time -f %e ls", False),
+            ("time -v ls", False),
+            ("time -p gh issue list -R o/pub", True),
+            ("time gh issue list -R o/pub", True),
+            ("time -p gh issue comment 5 -R o/priv --body-file %s" % b, True),
         ])
 
     def test_launchers_denied(self):
@@ -601,6 +631,17 @@ class ShellParsingTests(GuardCase):
             ("gh pr \\\nmerge 1", False),
             ("echo 'a\nb' && echo ok", True),
             ("echo a\\\n#b; gh pr merge 1", False),
+        ])
+
+    def test_escaped_blank_does_not_start_a_comment(self):
+        # Fix round 1, Important 3: `a\ #b` is one word; bash runs what follows.
+        self.check([
+            ("echo a\\ #b; gh pr merge 1", False),
+            ("echo a\\\t#b; git push", False),
+            ("echo \\ #b; git push", False),
+            ("echo a\\ #b", True),
+            ("echo a #b; gh pr merge 1", True),  # a real comment
+            ("echo a\\\\ #b; gh pr merge 1", True),  # an escaped backslash, then a comment
         ])
 
     def test_keywords_and_grouping(self):
