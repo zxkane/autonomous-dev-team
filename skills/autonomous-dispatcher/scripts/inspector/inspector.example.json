@@ -1,0 +1,50 @@
+{
+  "timezone": "UTC",
+  "state_dir": "~/.local/state/pa-inspector",
+  "osv_binary": "~/.local/bin/osv-scanner",
+  "slack": {
+    "channel": "CEXAMPLE0001",
+    "token_ssm_parameter": "/example/slack/bot-token",
+    "token_ssm_region": "us-east-1"
+  },
+  "model": {
+    "launcher": ["cc"],
+    "model": "opus[1m]",
+    "cc_project": "~/example-inspector-sessions"
+  },
+  "session_app": {
+    "app_id": "1234567",
+    "pem_path": "~/.config/adt-inspector/app.pem",
+    "login": "example-app[bot]",
+    "token_script": "~/example/scripts/gh-app-token.sh"
+  },
+  "trusted_authors": ["example-owner", "example-app[bot]", "dependabot[bot]"],
+  "deny_patterns": [],
+  "extra_write_dirs": [],
+  "limits": {},
+  "pipeline_repo": {"repo": "example-org/example-pipeline", "public": true},
+  "projects": [
+    {
+      "id": "example-project",
+      "repo": "example-org/example-repo",
+      "public": false,
+      "local_dir": "~/example/example-repo",
+      "tick_log": "~/.local/state/autonomous-example-repo/tick.log",
+      "cron_marker": "example-repo",
+      "metrics_path": "~/.local/state/autonomous-example-repo/metrics.jsonl",
+      "exclude_head_prefixes": ["incoming/"]
+    }
+  ],
+  "host": {
+    "disk_paths": ["/", "~"],
+    "state_glob": "~/.local/state/autonomous-*"
+  },
+  "watchdog": {
+    "target_instance_id": "i-EXAMPLE",
+    "target_region": "us-east-1",
+    "last_success_path": "~/.local/state/pa-inspector/last-success",
+    "target_label": "example workstation",
+    "stale_hours": 26,
+    "realert_hours": 24
+  }
+}

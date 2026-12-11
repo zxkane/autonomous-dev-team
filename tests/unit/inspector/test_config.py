@@ -1,0 +1,181 @@
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+from inspector import cli, config
+from inspector.runner import Result, SubprocessRunner
+
+sys.path.insert(0, os.path.dirname(__file__))
+from fakes import FakeRunner  # noqa: E402
+
+EXAMPLE = os.path.join(
+    os.path.dirname(os.path.abspath(cli.__file__)), "inspector.example.json")
+
+
+def _example():
+    with open(EXAMPLE, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _write(self, data, name="c.json"):
+        p = os.path.join(self.tmp.name, name)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(data if isinstance(data, str) else json.dumps(data))
+        return p
+
+    def test_example_config_loads(self):
+        cfg = config.load_config(EXAMPLE)
+        lim = cfg.limits
+        self.assertEqual(lim.new_proposals_per_day, 3)
+        self.assertEqual(lim.idle_hours, 6)
+        self.assertEqual(lim.tick_fresh_minutes, 15)
+        self.assertEqual(lim.proposal_expiry_days, 14)
+        self.assertEqual(lim.cve_reraise_days, 30)
+        self.assertEqual(lim.root_message_lines, 10)
+        self.assertEqual(lim.weekly_suggestions, 3)
+        self.assertEqual(lim.weekly_window_days, 7)
+        self.assertEqual(lim.session_timeout_seconds, 1800)
+        self.assertEqual(lim.lock_wait_seconds, 7200)
+        self.assertEqual(lim.retry_limit, 2)
+        self.assertEqual(cfg.watchdog.stale_hours, 26)
+        self.assertTrue(cfg.projects)
+        for job in ("daily", "weekly", "watchdog"):
+            cfg.require(job)
+
+    def test_limits_omitted_uses_defaults(self):
+        data = _example()
+        del data["limits"]
+        cfg = config.load_config(self._write(data))
+        self.assertEqual(cfg.limits.idle_hours, 6)
+
+    def test_missing_projects_rejected_for_daily_but_ok_for_watchdog(self):
+        data = _example()
+        data["projects"] = []
+        cfg = config.load_config(self._write(data))
+        with self.assertRaises(config.ConfigError):
+            cfg.require("daily")
+        with self.assertRaises(config.ConfigError):
+            cfg.require("weekly")
+        cfg.require("watchdog")
+
+    def test_unknown_job_rejected(self):
+        cfg = config.load_config(EXAMPLE)
+        with self.assertRaises(config.ConfigError):
+            cfg.require("hourly")
+
+    def test_tilde_paths_expand(self):
+        data = _example()
+        data["state_dir"] = "~/state-x"
+        data["osv_binary"] = "~/bin/osv-scanner"
+        data["session_app"]["pem_path"] = "~/app.pem"
+        data["projects"][0]["local_dir"] = "~/proj"
+        data["projects"][0]["tick_log"] = "~/proj/tick.log"
+        data["watchdog"]["last_success_path"] = "~/state-x/last-success"
+        data["extra_write_dirs"] = ["~/extra"]
+        data["host"]["disk_paths"] = ["~", "/"]
+        cfg = config.load_config(self._write(data))
+        home = os.path.expanduser("~")
+        self.assertEqual(cfg.state_dir, os.path.join(home, "state-x"))
+        self.assertEqual(cfg.osv_binary, os.path.join(home, "bin/osv-scanner"))
+        self.assertEqual(cfg.session_app.pem_path, os.path.join(home, "app.pem"))
+        self.assertEqual(cfg.projects[0].local_dir, os.path.join(home, "proj"))
+        self.assertEqual(cfg.projects[0].tick_log, os.path.join(home, "proj/tick.log"))
+        self.assertEqual(cfg.watchdog.last_success_path,
+                         os.path.join(home, "state-x/last-success"))
+        self.assertEqual(cfg.extra_write_dirs, [os.path.join(home, "extra")])
+        self.assertEqual(cfg.host.disk_paths, [home, "/"])
+        for p in (cfg.state_dir, cfg.osv_binary):
+            self.assertNotIn("~", p)
+
+    def test_bad_values_rejected(self):
+        data = _example()
+        data["limits"] = {"idle_hours": "six"}
+        with self.assertRaises(config.ConfigError):
+            config.load_config(self._write(data))
+        data = _example()
+        data["limits"] = {"no_such_limit": 1}
+        with self.assertRaises(config.ConfigError):
+            config.load_config(self._write(data))
+        with self.assertRaises(config.ConfigError):
+            config.load_config(os.path.join(self.tmp.name, "absent.json"))
+
+    def test_config_check_prints_state_dir(self):
+        data = _example()
+        data["state_dir"] = "~/pa-state"
+        good = self._write(data)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["config-check", "--config", good, "--job", "daily"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().strip(),
+                         os.path.expanduser("~/pa-state"))
+        bad = self._write("{not json", "bad.json")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["config-check", "--config", bad, "--job", "daily"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertTrue(err.getvalue())
+
+    def test_job_commands_are_stubs_until_implemented(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["daily", "--config", EXAMPLE, "--dry-run"])
+        self.assertEqual(rc, 1)
+        self.assertIn("not implemented", err.getvalue())
+        data = _example()
+        data["projects"] = []
+        p = self._write(data)
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["weekly", "--config", p]), 2)
+            self.assertEqual(cli.main(["watchdog", "--config", p]), 1)
+
+
+class RunnerTests(unittest.TestCase):
+    def test_subprocess_runner_captures_output(self):
+        r = SubprocessRunner().run(
+            ["python3", "-c", "import sys;print(input());sys.stderr.write('e')"],
+            input="hello\n")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "hello\n", "e"))
+
+    def test_subprocess_runner_timeout_kills_group(self):
+        r = SubprocessRunner(kill_grace=0.2).run(
+            ["sh", "-c", "sleep 30 & wait"], timeout=0.3)
+        self.assertEqual(r.returncode, 124)
+
+    def test_subprocess_runner_stdout_path_and_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "o.txt")
+            r = SubprocessRunner().run(
+                ["sh", "-c", "printf %s \"$X_INS\""], env={"X_INS": "v",
+                "PATH": os.environ["PATH"]}, cwd=d, stdout_path=out)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(r.stdout, "")
+            with open(out, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "v")
+
+    def test_subprocess_runner_missing_binary(self):
+        r = SubprocessRunner().run(["/nonexistent/binary-x"])
+        self.assertEqual(r.returncode, 127)
+
+    def test_fake_runner_prefix_match_and_records(self):
+        f = FakeRunner({("gh",): Result(0, "a", ""),
+                        ("gh", "api"): Result(0, "b", "")})
+        self.assertEqual(f.run(["gh", "api", "x"]).stdout, "b")
+        self.assertEqual(f.run(["gh", "pr"]).stdout, "a")
+        self.assertEqual(f.run(["zzz"]).returncode, 127)
+        self.assertEqual(len(f.calls), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
