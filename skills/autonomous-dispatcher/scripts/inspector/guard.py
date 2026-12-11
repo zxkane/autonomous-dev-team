@@ -1,0 +1,1283 @@
+"""PreToolUse guard for the inspector's unattended model sessions.
+
+The guard stops model mistakes; it is not a sandbox against a determined
+adversary (host credentials stay readable, Bash redirections can write
+anywhere, and scripts and interpreters are not inspected). The real boundary
+is trusted input plus a per-repository, issues-only token. Whatever the guard
+cannot judge statically it denies, with a reason the model can act on.
+
+A Bash command is judged in four steps:
+
+1. `_Scanner` reads the raw text the way bash does. Unquoted newlines become
+   `;`; comments, line continuations, fd numbers and here-document bodies are
+   dropped; punctuation inside quotes is protected from shlex; every expansion
+   whose value is only known at run time becomes the marker `_DYN`. The bodies
+   of `$(...)`, backticks, `<(...)` and `>(...)` -- unquoted, inside double
+   quotes or inside unquoted here-documents -- are judged as commands too.
+2. `shlex` splits the flattened text into words and operators.
+3. `_segments` cuts the words into simple commands at the separators and sets
+   redirections aside with their targets.
+4. `_judge_segment` skips assignments, keywords and the wrappers (command,
+   builtin, exec, env, nohup, timeout, time, nice, xargs) and judges the
+   command word: nested shells, eval, gh, git, privilege tools and the forms
+   that print the environment.
+"""
+import dataclasses
+import datetime
+import json
+import os
+import re
+import shlex
+import stat
+from typing import Dict, List, Optional, Set, Tuple
+
+# Text that the dispatcher reads as its own records. The session posts as the
+# dispatcher's bot, so these must never appear in anything it writes.
+RESERVED_MARKERS = (
+    "review-verdict:",
+    "dispatcher-token:",
+    "adt-error-envelope:",
+    "dispatcher-liveness-watchdog",
+    "Agent Session Report",
+    "Marking as stalled",
+    "Review process appears to have crashed",
+)
+
+# Private details that must not reach a public repository (always applied,
+# together with the config's deny_patterns; all case-insensitive).
+PUBLIC_PATTERNS = (
+    r"issuecomment-\d+",
+    r"\b\d{12}\b",
+    r"arn:aws[\w-]*:[^\s]*:\d{12}:",
+    r"[\w.+-]+@[\w-]+\.[\w.]+",
+    r"\b[CUW]0[A-Z0-9]{8,10}\b",
+    r"\bi-[0-9a-f]{8,17}\b",
+)
+# The e-mail pattern backtracks quadratically on a long word. This search finds
+# a match exactly when it does (one local-part character before the @ is
+# enough) in linear time; scan_public still reports the pattern above.
+_FAST_SEARCH = {PUBLIC_PATTERNS[3]: re.compile(r"[\w.+-]@[\w-]+\.[\w.]+", re.IGNORECASE)}
+
+DRY_RUN_LOG = "guard-dry-run.log"
+
+_FIELDS = ("write_dirs", "write_repos", "public_repos", "deny_patterns",
+           "allowed_labels", "dry_run")
+_MAX_DEPTH = 8
+_MAX_BODY_BYTES = 1 << 20
+# shlex is quadratic on long words; these bounds keep a decision well inside
+# the hook timeout (whose expiry would not deny the call).
+_MAX_COMMAND_CHARS = 1_000_000
+_MAX_WORD_TEXT_CHARS = 100_000
+
+# Scanner output markers, all in the Unicode private use area. _DYN stands for
+# text the shell computes at run time; the others protect quoted punctuation,
+# which shlex would otherwise return as operators.
+_DYN = "\ue000"
+_PUNCT = "();<>|&"
+_PROTECTED = _PUNCT + "{}!"
+_PROTECT = str.maketrans({c: chr(0xE001 + k) for k, c in enumerate(_PROTECTED)})
+_RESTORE = str.maketrans({chr(0xE001 + k): c for k, c in enumerate(_PROTECTED)})
+_RESERVED_CHARS = re.compile("[\ue000-\ue00f]")
+
+_SEPARATORS = {";", ";;", ";&", ";;&", "&&", "||", "|", "|&", "&", "(", ")",
+               "{", "}", "!"}
+_REDIRECTS = {"<", ">", ">>", ">|", "<>", "<&", ">&", "&>", "&>>", "<<<", "<<"}
+_OUTPUT_REDIRECTS = {">", ">>", ">|", "<>", "&>", "&>>", ">&"}
+_OPERATORS = _SEPARATORS | _REDIRECTS
+
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=")
+_PARAM = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]")
+_SIMPLE_PARAM = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+_HOME_PREFIX = re.compile("^" + _DYN + r"\$(?:HOME|\{HOME\})(?=/)")
+_BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
+_ENVIRON = re.compile(r"environb?(?![a-z])", re.IGNORECASE)
+_ISSUE_NUMBER = re.compile(r"[0-9]+")
+
+_KEYWORDS = {"if", "then", "elif", "else", "fi", "while", "until", "do", "done",
+             "esac", "in", "coproc"}
+_NO_COMMAND_KEYWORDS = {"for", "select", "case"}
+_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "ash"}
+_SHELL_FLAGS = {"--login", "--noprofile", "--norc", "--posix", "--noediting",
+                "--restricted", "--verbose", "--debugger", "--debug",
+                "--dump-strings", "--dump-po-strings", "--pretty-print"}
+_SHELL_VALUE_OPTIONS = {"--rcfile", "--init-file"}
+_PRIVILEGE = {"sudo", "su", "doas"}
+_DUMPERS = {"printenv", "set", "export", "declare", "typeset", "compgen"}
+
+_GH_READS = {
+    "issue": {"view", "list"},
+    "search": {"issues", "prs"},
+    "pr": {"view", "list", "diff", "checks"},
+    "run": {"view", "list"},
+    "repo": {"view"},
+    "label": {"list"},
+    "auth": {"status"},
+}
+_GH_ALLOWED = ("issue create/comment/edit/view/list, search issues/prs, "
+               "pr view/list/diff/checks, run view/list, repo view, label list, "
+               "auth status, api (GET only)")
+_SHORT_FLAGS = {"-t": "title", "-b": "body", "-F": "body-file", "-l": "label",
+                "-R": "repo"}
+_SHORT_OF = {name: short for short, name in _SHORT_FLAGS.items()}
+_WRITE_FLAGS = {
+    "create": ("title", "body", "body-file", "label", "repo"),
+    "comment": ("body", "body-file", "repo"),
+    "edit": ("title", "body", "body-file", "repo"),
+}
+_API_VALUE_OPTIONS = {"--method", "--header", "--jq", "--template", "--preview",
+                      "--cache", "--hostname"}
+_API_FLAGS = {"--include", "--paginate", "--slurp", "--silent", "--verbose"}
+
+_GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace",
+                      "--config-env", "--super-prefix", "--attr-source"}
+_GIT_EQUALS_OPTIONS = _GIT_VALUE_OPTIONS | {"--exec-path", "--list-cmds"}
+_GIT_FLAGS = {"--no-pager", "-P", "-p", "--paginate", "--bare",
+              "--no-replace-objects", "--no-lazy-fetch", "--no-optional-locks",
+              "--no-advice", "--literal-pathspecs", "--glob-pathspecs",
+              "--noglob-pathspecs", "--icase-pathspecs", "--html-path",
+              "--man-path", "--info-path", "--exec-path", "-v", "--version",
+              "-h", "--help"}
+
+_FILE_TOOLS = {"Write": ("file_path",), "Edit": ("file_path",),
+               "MultiEdit": ("file_path",),
+               "NotebookEdit": ("notebook_path", "file_path")}
+
+_PARSE = "cannot parse the command (%s); simplify it"
+_NO_TERMINATOR = ("a here-document has no terminator line; end it with a line "
+                  "that is exactly %s")
+_TOKEN_REASON = "the command mentions GH_TOKEN; the token must never be printed or passed on"
+_DUMP_REASON = ("printing the environment is not allowed; print only the variable "
+                "you need (for example: printenv HOME)")
+_ENVIRON_REASON = ("reading the process environment is not allowed; print only "
+                   "the variable you need")
+_WRAPPER_OPTION = "%s option %s is not supported here; run the command directly"
+_API_READ_ONLY = "gh api may only read: use GET and no -f/-F/--field/--raw-field/--input"
+_SHOW_TOKEN = ("gh auth status --show-token would print the token; run gh auth "
+               "status without it")
+_DRY_RUN_REASON = ("dry run: GitHub writes are disabled, so the command was logged "
+                   "to guard-dry-run.log instead of running")
+_DYNAMIC_TEXT = {
+    "title": "the --title text is computed at run time and cannot be checked; "
+             "write it literally",
+    "body": "the --body text is computed at run time and cannot be checked; write "
+            "it to a file in the work directory and use --body-file",
+}
+
+
+class GuardConfigError(Exception):
+    pass
+
+
+class _Deny(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclasses.dataclass(frozen=True)
+class GuardConfig:
+    write_dirs: List[str]
+    write_repos: List[str]
+    public_repos: List[str]
+    deny_patterns: List[str]
+    allowed_labels: List[str]
+    dry_run: bool
+
+
+def load(path: str) -> GuardConfig:
+    """Read the guard config: a JSON object with exactly GuardConfig's fields."""
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise GuardConfigError("the guard config must be a JSON object")
+    unknown, missing = sorted(set(data) - set(_FIELDS)), sorted(set(_FIELDS) - set(data))
+    if unknown or missing:
+        raise GuardConfigError("guard config keys: unknown %s, missing %s" % (unknown, missing))
+    for key in _FIELDS[:-1]:
+        value = data[key]
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise GuardConfigError("%s must be a list of strings" % key)
+    if not isinstance(data["dry_run"], bool):
+        raise GuardConfigError("dry_run must be true or false")
+    dirs = [os.path.expanduser(d) for d in data["write_dirs"]]
+    if not dirs or not all(os.path.isabs(d) for d in dirs):
+        raise GuardConfigError("write_dirs must list at least one absolute directory")
+    for pattern in data["deny_patterns"]:
+        try:
+            re.compile(pattern, re.IGNORECASE)
+        except re.error as exc:
+            raise GuardConfigError("deny pattern %r is not a valid regular expression (%s)"
+                                   % (pattern, exc)) from None
+    return GuardConfig(write_dirs=[os.path.realpath(d) for d in dirs],
+                       write_repos=list(data["write_repos"]),
+                       public_repos=list(data["public_repos"]),
+                       deny_patterns=list(data["deny_patterns"]),
+                       allowed_labels=list(data["allowed_labels"]),
+                       dry_run=data["dry_run"])
+
+
+def scan_public(text: str, patterns: List[str]) -> Optional[str]:
+    """Return the first private-detail pattern that matches text (never the match)."""
+    for pattern in PUBLIC_PATTERNS + tuple(patterns):
+        regex = _FAST_SEARCH.get(pattern) or re.compile(pattern, re.IGNORECASE)
+        if regex.search(text):
+            return pattern
+    return None
+
+
+def append_log(path: str, fields: Dict[str, object]) -> None:
+    """Append {"time": <UTC ISO>, **fields} as one JSON line to a mode-600 file."""
+    entry = {"time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    entry.update(fields)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+def decide(tool_name: str, tool_input: dict, cfg: GuardConfig, *,
+           cwd: Optional[str] = None) -> Tuple[bool, str]:
+    """Return (allowed, reason) for one tool call; never raises."""
+    try:
+        if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
+            raise _Deny("the tool call is malformed (no tool name or input object)")
+        if tool_name == "Bash":
+            _judge_bash(tool_input.get("command"), cfg, cwd)
+        elif tool_name in _FILE_TOOLS:
+            _judge_file_tool(tool_name, tool_input, cfg, cwd)
+        return True, "allowed"
+    except _Deny as deny:
+        return False, deny.reason
+    except Exception as exc:
+        return False, "the guard could not check this call (%s), so it is denied" % type(exc).__name__
+
+
+# ---------------------------------------------------------------- file tools
+
+def _judge_file_tool(tool_name, tool_input, cfg, cwd):
+    paths = [tool_input[key] for key in _FILE_TOOLS[tool_name] if key in tool_input]
+    if not paths:
+        raise _Deny("%s has no file path" % tool_name)
+    for path in paths:
+        if not isinstance(path, str) or not path:
+            raise _Deny("%s needs a file path" % tool_name)
+        if not _inside(os.path.realpath(_absolute(path, cwd, "file path")), cfg.write_dirs):
+            raise _Deny("%s may only write inside the work directory (%s)"
+                        % (tool_name, ", ".join(cfg.write_dirs)))
+
+
+def _absolute(path, cwd, what):
+    """Resolve a relative path against the session's cwd, which must be known."""
+    if path.startswith("~"):
+        raise _Deny("write the absolute path instead of %s" % path)
+    if os.path.isabs(path):
+        return path
+    if not (cwd and os.path.isabs(cwd)):
+        raise _Deny("the %s %s is relative and the session directory is unknown; "
+                    "use the absolute path" % (what, path))
+    return os.path.join(cwd, path)
+
+
+def _inside(path, dirs):
+    return any(path == d or path.startswith(d.rstrip(os.sep) + os.sep) for d in dirs)
+
+
+# ---------------------------------------------------------------- Bash
+
+@dataclasses.dataclass
+class _Write:
+    """One gh issue create/comment/edit seen in the command."""
+    argv: List[str]
+    bodies: Dict[str, str] = dataclasses.field(default_factory=dict)
+    body_names: Set[str] = dataclasses.field(default_factory=set)
+    relative: bool = False
+
+
+@dataclasses.dataclass
+class _Ctx:
+    cfg: GuardConfig
+    cwd: Optional[str]
+    command: str
+    writes: List[_Write] = dataclasses.field(default_factory=list)
+    written: Set[str] = dataclasses.field(default_factory=set)  # basenames
+    changes_dir: bool = False
+
+
+def _judge_bash(command, cfg, cwd):
+    if not isinstance(command, str) or not command.strip():
+        raise _Deny("the Bash call has no command")
+    if len(command) > _MAX_COMMAND_CHARS:
+        raise _Deny("the command is too long to check; write large files with the Write tool")
+    ctx = _Ctx(cfg, cwd, command)
+    verdict = None
+    try:
+        _judge_shell(command, ctx, 0)
+        _check_body_files_unchanged(ctx)
+    except _Deny as deny:
+        verdict = deny.reason
+    if cfg.dry_run and ctx.writes:
+        note = ""
+        try:
+            _log_dry_run(ctx, verdict)
+        except Exception as exc:
+            note = "; guard-dry-run.log could not be written (%s)" % type(exc).__name__
+        verdict = (verdict or _DRY_RUN_REASON) + note
+    if verdict is not None:
+        raise _Deny(verdict)
+
+
+def _judge_shell(text, ctx, depth):
+    if depth > _MAX_DEPTH:
+        raise _Deny("the command nests shells or substitutions too deeply to check; split it up")
+    if "GH_TOKEN" in text:
+        raise _Deny(_TOKEN_REASON)
+    if _RESERVED_CHARS.search(text):
+        raise _Deny("the command contains private-use Unicode characters; remove them")
+    scanner = _Scanner(text)
+    flat = scanner.scan()
+    if len(flat) > _MAX_WORD_TEXT_CHARS:
+        raise _Deny("the command is too long to check outside here-documents; put long "
+                    "text in a file (Write tool or a quoted here-document)")
+    for body in scanner.bodies:
+        _judge_shell(body, ctx, depth + 1)
+    for segment in _segments(_words(flat)):
+        _judge_segment(segment, ctx, depth)
+
+
+def _check_body_files_unchanged(ctx):
+    """The body file was read now; the command must not rewrite it before gh runs."""
+    for write in ctx.writes:
+        if write.relative and ctx.changes_dir:
+            raise _Deny("the --body-file path is relative and this command changes "
+                        "directory; use the absolute path")
+        rewritten = sorted(write.body_names & ctx.written)
+        if rewritten:
+            raise _Deny("this command also writes %s; write the body file in an earlier "
+                        "step, then run gh by itself" % rewritten[0])
+
+
+def _log_dry_run(ctx, verdict):
+    append_log(os.path.join(ctx.cfg.write_dirs[0], DRY_RUN_LOG), {
+        "command": ctx.command,
+        "gh": [[_show(arg) for arg in write.argv] for write in ctx.writes],
+        "body_files": {path: text for write in ctx.writes
+                       for path, text in write.bodies.items()},
+        "verdict": verdict or "allowed (not run: dry run)",
+    })
+
+
+def _show(text):
+    """Text for a reason or log: without the run-time marker."""
+    return text.replace(_DYN, "")
+
+
+class _Scanner:
+    """One pass over shell text, the way bash reads it (see the module docstring).
+
+    scan() returns the text for shlex and fills `bodies` with the command and
+    process substitutions to judge. With in_subst=True the scanner reads the
+    body of a `$(` and stops after its closing `)`; skip_subst() returns that
+    position. `memo` caches substitution ends and arithmetic decisions per
+    position, so text that bash would reread is not rescanned exponentially.
+    """
+
+    def __init__(self, text, start=0, in_subst=False, memo=None):
+        self.s = text
+        self.i = start
+        self.in_subst = in_subst
+        self.memo = {} if memo is None else memo
+        self.out: List[str] = []
+        self.bodies: List[str] = []
+        self.heredocs: List[Tuple[str, bool, bool]] = []  # (word, strip tabs, quoted)
+        self.parens = 0
+
+    def scan(self):
+        self._read()
+        return "".join(self.out)
+
+    def skip_subst(self):
+        self._read()
+        return self.i
+
+    def _put(self, text, advance):
+        self.out.append(text)
+        self.i += advance
+
+    def _read(self):
+        s = self.s
+        while self.i < len(s):
+            c = s[self.i]
+            if c == "\\":
+                self._escape()
+            elif c == "'":
+                self._single_quoted()
+            elif c == '"':
+                self._double_quoted()
+            elif c == "`":
+                self._backquoted(quoted=False)
+            elif c == "$":
+                self._dollar(quoted=False)
+            elif c in "<>" and s.startswith("(", self.i + 1):
+                self.i += 2
+                self._substitution()
+            elif s.startswith("<<<", self.i):
+                self._put("<<<", 3)
+            elif s.startswith("<<", self.i):
+                self._heredoc_operator()
+            elif c == "\n":
+                self._put(" ; ", 1)
+                self._heredoc_bodies()
+            elif c == "#" and self._word_start():
+                end = s.find("\n", self.i)
+                self.i = len(s) if end < 0 else end
+            elif c in "0123456789" and self._word_start():
+                self._fd_number()
+            elif self.in_subst and c == "(":
+                self.parens += 1
+                self._put(c, 1)
+            elif self.in_subst and c == ")":
+                if not self.parens:
+                    if self.heredocs:
+                        raise _Deny(_NO_TERMINATOR % self.heredocs[0][0])
+                    self.i += 1
+                    return
+                self.parens -= 1
+                self._put(c, 1)
+            elif self.in_subst and self._at_word("case"):
+                raise _Deny("case ... esac inside $(...) cannot be checked; use if/elif instead")
+            else:
+                self._put(c, 1)
+        if self.in_subst:
+            raise _Deny(_PARSE % "a $(, <( or >( has no closing )")
+        if self.heredocs:
+            raise _Deny(_NO_TERMINATOR % self.heredocs[0][0])
+
+    def _word_start(self):
+        for piece in reversed(self.out):
+            if piece:
+                return piece[-1] in " \t\n;&|("
+        return True
+
+    def _at_word(self, word):
+        end = self.i + len(word)
+        return (self.s.startswith(word, self.i) and self._word_start()
+                and self.s[end:end + 1] in (" ", "\t", "\n"))
+
+    def _fd_number(self):
+        """Drop an fd number written in front of a redirection (2>&1, 3<x)."""
+        s, j = self.s, self.i
+        while j < len(s) and s[j] in "0123456789":
+            j += 1
+        if not s.startswith(("<", ">"), j):
+            self.out.append(s[self.i:j])
+        self.i = j
+
+    def _escape(self):
+        nxt = self.s[self.i + 1:self.i + 2]
+        if not nxt:
+            raise _Deny(_PARSE % "it ends with a lone backslash")
+        if nxt != "\n":  # backslash-newline is a line continuation
+            self.out.append("\\" + nxt.translate(_PROTECT))
+        self.i += 2
+
+    def _single_quoted(self):
+        end = self.s.find("'", self.i + 1)
+        if end < 0:
+            raise _Deny(_PARSE % "a single quote is not closed")
+        self.out.append(self.s[self.i:end + 1].translate(_PROTECT))
+        self.i = end + 1
+
+    def _double_quoted(self):
+        s = self.s
+        self._put('"', 1)
+        while True:
+            if self.i >= len(s):
+                raise _Deny(_PARSE % "a double quote is not closed")
+            c = s[self.i]
+            if c == '"':
+                self._put('"', 1)
+                return
+            if c == "\\":
+                nxt = s[self.i + 1:self.i + 2]
+                if nxt == "\n":
+                    self.i += 2
+                elif nxt in ("$", "`"):  # shlex would keep the backslash
+                    self._put(nxt, 2)
+                else:
+                    self._put("\\" + nxt.translate(_PROTECT), 2)
+            elif c == "$":
+                self._dollar(quoted=True)
+            elif c == "`":
+                self._backquoted(quoted=True)
+            else:
+                self._put(c.translate(_PROTECT), 1)
+
+    def _backquoted(self, quoted):
+        """`...` runs to the next unescaped backtick; \\$, \\` and \\\\ are unescaped."""
+        s, j, body = self.s, self.i + 1, []
+        special = "$`\\\"" if quoted else "$`\\"
+        while j < len(s) and s[j] != "`":
+            if s[j] == "\\" and j + 1 < len(s):
+                body.append(s[j + 1] if s[j + 1] in special else s[j:j + 2])
+                j += 2
+            else:
+                body.append(s[j])
+                j += 1
+        if j >= len(s):
+            raise _Deny(_PARSE % "a backtick is not closed")
+        self.bodies.append("".join(body))
+        self.out.append(_DYN)
+        self.i = j + 1
+
+    def _dollar(self, quoted):
+        s, i = self.s, self.i
+        nxt = s[i + 1:i + 2]
+        if s.startswith("$((", i) and self._arithmetic(i + 3, "(", ")"):
+            return
+        if nxt == "(":
+            self.i = i + 2
+            self._substitution()
+        elif nxt == "[":
+            self._arithmetic(i + 2, "[", "]")
+        elif nxt == "{":
+            self._parameter(quoted)
+        elif nxt == "'" and not quoted:
+            self._ansi_c()
+        elif nxt == '"' and not quoted:
+            self._put(_DYN, 1)  # $"..." is translated text; the string follows
+        else:
+            match = _PARAM.match(s, i + 1)
+            if match:
+                self.out.append(_DYN + "$" + match.group(0))
+                self.i = match.end()
+            else:
+                self._put("$", 1)
+
+    def _substitution(self):
+        """$(, <( or >(: self.i is just after the `(`; the body is judged as commands."""
+        start = self.i
+        end = self.memo.get(start)
+        if end is None:
+            end = _Scanner(self.s, start, True, self.memo).skip_subst()
+            self.memo[start] = end
+        self.bodies.append(self.s[start:end - 1])
+        self.out.append(_DYN)
+        self.i = end
+
+    def _arithmetic(self, j, open_, close):
+        """$((...)) or $[...] from j; substitutions inside run even in single quotes.
+
+        For $(( bash decides while reading: when the `)` matching the inner `(`
+        is not directly followed by `)`, the text is a command substitution that
+        starts with a subshell, and False is returned with nothing consumed.
+        """
+        key = ("arith", self.i)
+        cached = self.memo.get(key, ())
+        if cached is None:
+            return False
+        if cached:
+            self.i, bodies = cached
+            self.bodies.extend(bodies)
+            self.out.append(_DYN)
+            return True
+        s, start, marks = self.s, self.i, (len(self.out), len(self.bodies))
+        depth = 0
+        while True:
+            if j >= len(s):
+                raise _Deny(_PARSE % "an arithmetic expansion is not closed")
+            c = s[j]
+            if c == open_:
+                depth += 1
+            elif c == close and depth:
+                depth -= 1
+            elif c == close:
+                if close == "]":
+                    j += 1
+                    break
+                if s.startswith(")", j + 1):
+                    j += 2
+                    break
+                del self.out[marks[0]:]
+                del self.bodies[marks[1]:]
+                self.i = start
+                self.memo[key] = None
+                return False
+            elif c == "\\":
+                j += 1
+            elif c in "$`\"":
+                self.i = j
+                if c == "$":
+                    self._dollar(quoted=True)
+                elif c == "`":
+                    self._backquoted(quoted=True)
+                else:
+                    self._double_quoted()
+                j = self.i
+                continue
+            j += 1
+        bodies = tuple(self.bodies[marks[1]:])
+        del self.out[marks[0]:]
+        self.out.append(_DYN)
+        self.i = j
+        self.memo[key] = (j, bodies)
+        return True
+
+    def _parameter(self, quoted):
+        """${...} ends at the first plain `}`; substitutions inside it run."""
+        s, start, mark = self.s, self.i, len(self.out)
+        j = self.i + 2
+        while True:
+            if j >= len(s):
+                raise _Deny(_PARSE % "a ${ has no closing }")
+            c = s[j]
+            if c == "}":
+                j += 1
+                break
+            if c == "\\":
+                j += 2
+            elif c == "'" and not quoted:
+                end = s.find("'", j + 1)
+                if end < 0:
+                    raise _Deny(_PARSE % "a single quote is not closed")
+                j = end + 1
+            elif c in "\"$`":
+                self.i = j
+                if c == '"':
+                    self._double_quoted()
+                elif c == "$":
+                    self._dollar(quoted=True)
+                else:
+                    self._backquoted(quoted=True)
+                j = self.i
+            else:
+                j += 1
+        del self.out[mark:]
+        raw = s[start:j]
+        self.out.append(_DYN + raw if _SIMPLE_PARAM.fullmatch(raw) else _DYN)
+        self.i = j
+
+    def _ansi_c(self):
+        s, j = self.s, self.i + 2
+        while j < len(s) and s[j] != "'":
+            j += 2 if s[j] == "\\" else 1
+        if j >= len(s):
+            raise _Deny(_PARSE % "a $'...' string is not closed")
+        self.out.append(_DYN)
+        self.i = j + 1
+
+    def _heredoc_operator(self):
+        """<<WORD or <<-WORD: the body starts after the current line."""
+        s, j = self.s, self.i + 2
+        strip = s.startswith("-", j)
+        if strip:
+            j += 1
+        while j < len(s) and s[j] in " \t":
+            j += 1
+        word, quoted = [], False
+        while j < len(s) and s[j] not in " \t\n;&|()<>":
+            c = s[j]
+            if c in "'\"":
+                end = s.find(c, j + 1)
+                if end < 0:
+                    raise _Deny(_PARSE % "a quote in a here-document word is not closed")
+                word.append(s[j + 1:end])
+                quoted, j = True, end + 1
+            elif c == "\\":
+                word.append(s[j + 1:j + 2])
+                quoted, j = True, j + 2
+            else:
+                word.append(c)
+                j += 1
+        if not word and not quoted:
+            raise _Deny(_PARSE % "a << has no delimiter word")
+        self.heredocs.append(("".join(word), strip, quoted))
+        self.out.append(" ")
+        self.i = j
+
+    def _heredoc_bodies(self):
+        """Skip the bodies of the here-documents opened on the line just ended."""
+        s = self.s
+        while self.heredocs:
+            word, strip, quoted = self.heredocs.pop(0)
+            start = self.i
+            while True:
+                if self.i >= len(s):
+                    raise _Deny(_NO_TERMINATOR % word)
+                line_start = self.i
+                line = self._heredoc_line(quoted)
+                if (line.lstrip("\t") if strip else line) == word:
+                    break
+            if not quoted:
+                self._heredoc_substitutions(s[start:line_start])
+
+    def _heredoc_line(self, quoted):
+        """Read one line; with an unquoted word, backslash-newline joins lines."""
+        s, parts = self.s, []
+        while True:
+            end = s.find("\n", self.i)
+            piece = s[self.i:] if end < 0 else s[self.i:end]
+            self.i = len(s) if end < 0 else end + 1
+            backslashes = len(piece) - len(piece.rstrip("\\"))
+            if quoted or end < 0 or backslashes % 2 == 0:
+                parts.append(piece)
+                return "".join(parts)
+            parts.append(piece[:-1])
+
+    def _heredoc_substitutions(self, body):
+        """An unquoted here-document runs its $(...), `...` and ${...} parts."""
+        sub = _Scanner(body)
+        while sub.i < len(body):
+            c = body[sub.i]
+            if c == "\\":
+                sub.i += 2
+            elif c == "$":
+                sub._dollar(quoted=True)
+            elif c == "`":
+                sub._backquoted(quoted=False)
+            else:
+                sub.i += 1
+        self.bodies.extend(sub.bodies)
+
+
+def _words(flat):
+    lexer = shlex.shlex(flat, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError as exc:
+        raise _Deny(_PARSE % exc) from None
+
+
+@dataclasses.dataclass
+class _Segment:
+    """One simple command: its words and its (operator, target) redirections."""
+    words: List[str] = dataclasses.field(default_factory=list)
+    redirects: List[Tuple[str, str]] = dataclasses.field(default_factory=list)
+
+
+def _split_operators(run):
+    """Split a run of operator characters such as `)|` or `;;&`, longest first."""
+    k = 0
+    while k < len(run):
+        for n in (3, 2, 1):
+            op = run[k:k + n]
+            if len(op) == n and op in _OPERATORS:
+                yield op
+                k += n
+                break
+
+
+def _items(tokens):
+    """(is_operator, text) per token. Quoted punctuation still holds its
+    placeholders here, so only unquoted punctuation becomes an operator."""
+    for token in tokens:
+        if token and all(c in _PUNCT for c in token):
+            for op in _split_operators(token):
+                yield True, op
+        elif token in ("{", "}", "!"):
+            yield True, token
+        else:
+            word = token.translate(_RESTORE)
+            # Unquoted brace expansion makes words the guard does not see.
+            yield False, (_DYN + word if _BRACE_EXPANSION.search(token) else word)
+
+
+def _segments(tokens):
+    segments, current, pending = [], _Segment(), None
+    for is_op, text in _items(tokens):
+        if pending:
+            if is_op:
+                raise _Deny(_PARSE % ("%s has no target" % pending))
+            current.redirects.append((pending, text))
+            pending = None
+        elif is_op and text in _REDIRECTS:
+            pending = text
+        elif is_op:
+            if current.words or current.redirects:
+                segments.append(current)
+            current = _Segment()
+        else:
+            current.words.append(text)
+    if pending:
+        raise _Deny(_PARSE % ("%s has no target" % pending))
+    if current.words or current.redirects:
+        segments.append(current)
+    return segments
+
+
+def _judge_segment(segment, ctx, depth):
+    for op, target in segment.redirects:
+        if op in _OUTPUT_REDIRECTS and not (op == ">&" and (target.isdigit() or target == "-")):
+            ctx.written.add(os.path.basename(target))
+    for word in segment.words + [target for _, target in segment.redirects]:
+        if "GH_TOKEN" in word:
+            raise _Deny(_TOKEN_REASON)
+        if _ENVIRON.search(word):
+            raise _Deny(_ENVIRON_REASON)
+    found = _find_command(segment.words)
+    if found is None:
+        return
+    name, args, via_xargs = found
+    if name in _PRIVILEGE:
+        raise _Deny("%s is not allowed in this session" % name)
+    if name in _SHELLS:
+        _judge_nested_shell(name, args, ctx, depth)
+    elif name == "eval":
+        _judge_nested("eval", " ".join(args), ctx, depth)
+    elif name == "trap":
+        _judge_trap(args, ctx, depth)
+    elif name == "gh":
+        _judge_gh(args, ctx, via_xargs)
+    elif name == "git":
+        _judge_git(args, via_xargs)
+    elif name in _DUMPERS:
+        _judge_dumper(name, args, via_xargs)
+    elif name == "tee":
+        ctx.written.update(os.path.basename(a) for a in args if not a.startswith("-"))
+    elif name in ("cd", "pushd", "popd"):
+        ctx.changes_dir = True
+
+
+# ---------------------------------------------------------------- command word
+
+def _find_command(words):
+    """(name, args, via_xargs) of the command a simple command runs, or None."""
+    i, via_xargs = 0, False
+    while i < len(words):
+        word = words[i]
+        if _ASSIGNMENT.match(word) or word in _KEYWORDS:
+            i += 1
+            continue
+        if word in _NO_COMMAND_KEYWORDS:
+            return None
+        if word == "function":
+            i += 2
+            continue
+        name = _command_name(word)
+        if name == "xargs":
+            nxt, replace = _unwrap_xargs(words, i + 1)
+            if replace:
+                words = words[:nxt] + [w.replace(replace, _DYN) for w in words[nxt:]]
+            via_xargs = True
+        elif name in _WRAPPERS:
+            nxt = _WRAPPERS[name](words, i + 1)
+            if nxt is None:  # command -v: a lookup, nothing runs
+                return None
+        else:
+            return name, words[i + 1:], via_xargs
+        if nxt >= len(words):
+            if name == "env":
+                raise _Deny(_DUMP_REASON)
+            if via_xargs and name != "xargs":
+                raise _Deny("xargs would supply the command for %s; write the command out" % name)
+            return None
+        i = nxt
+    return None
+
+
+def _command_name(word):
+    rest = _HOME_PREFIX.sub("", word, count=1)
+    if _DYN in rest or "$" in rest or "`" in rest:
+        shown = _show(word)
+        raise _Deny("the command name%s is computed at run time and cannot be checked; "
+                    "write it literally" % (" " + shown if shown else ""))
+    return os.path.basename(rest).lower()
+
+
+def _skip_options(name, words, i, short_flags, short_values, long_flags=(), long_values=()):
+    """Skip a wrapper's options; return the index of its first operand."""
+    while i < len(words) and words[i].startswith("-") and words[i] != "-":
+        word = words[i]
+        i += 1
+        if word == "--":
+            break
+        if word.startswith("--"):
+            option, eq, _ = word.partition("=")
+            if option in long_values:
+                i += 0 if eq else 1
+            elif option not in long_flags or eq:
+                raise _Deny(_WRAPPER_OPTION % (name, word))
+            continue
+        for k, ch in enumerate(word[1:], 1):
+            if ch in short_values:  # its value is the rest of the word or the next word
+                i += 1 if k == len(word) - 1 else 0
+                break
+            if ch not in short_flags:
+                raise _Deny(_WRAPPER_OPTION % (name, word))
+    return i
+
+
+def _unwrap_command(words, i):
+    while i < len(words) and words[i].startswith("-") and words[i] != "-":
+        word = words[i]
+        i += 1
+        if word == "--":
+            break
+        if set(word[1:]) - set("pvV"):
+            raise _Deny(_WRAPPER_OPTION % ("command", word))
+        if "v" in word or "V" in word:
+            return None
+    return i
+
+
+def _unwrap_env(words, i):
+    i = _skip_options("env", words, i, "i0v", "uC",
+                      ("--ignore-environment", "--null", "--debug"), ("--unset", "--chdir"))
+    if i < len(words) and words[i] == "-":
+        i += 1
+    while i < len(words) and "=" in words[i] and not words[i].startswith("-"):
+        i += 1  # env takes every NAME=VALUE before the command
+    return i
+
+
+def _unwrap_timeout(words, i):
+    i = _skip_options("timeout", words, i, "v", "ks",
+                      ("--preserve-status", "--foreground", "--verbose"),
+                      ("--kill-after", "--signal"))
+    return i + 1  # the DURATION
+
+
+def _unwrap_nice(words, i):
+    if i < len(words) and re.fullmatch(r"-[+-]?[0-9]+", words[i]):
+        return i + 1
+    return _skip_options("nice", words, i, "", "n", (), ("--adjustment",))
+
+
+_WRAPPERS = {
+    "command": _unwrap_command,
+    "builtin": lambda words, i: i,
+    "exec": lambda words, i: _skip_options("exec", words, i, "cl", "a"),
+    "env": _unwrap_env,
+    "nohup": lambda words, i: _skip_options("nohup", words, i, "", ""),
+    "timeout": _unwrap_timeout,
+    "time": lambda words, i: _skip_options(
+        "time", words, i, "apqv", "fo",
+        ("--portability", "--append", "--verbose", "--quiet"), ("--format", "--output")),
+    "nice": _unwrap_nice,
+}
+
+
+def _unwrap_xargs(words, i):
+    """Skip xargs's options; return (index of the command, replace string or None)."""
+    replace = None
+    while i < len(words) and words[i].startswith("-") and words[i] != "-":
+        word = words[i]
+        i += 1
+        if word == "--":
+            break
+        if word.startswith("--"):
+            option, eq, value = word.partition("=")
+            if option in ("--arg-file", "--delimiter", "--max-args", "--max-procs",
+                          "--max-chars", "--process-slot-var"):
+                i += 0 if eq else 1
+            elif option == "--replace":
+                replace = value if eq else "{}"
+            elif option not in ("--eof", "--max-lines") and (eq or option not in (
+                    "--null", "--interactive", "--no-run-if-empty", "--verbose", "--exit",
+                    "--open-tty", "--show-limits", "--help", "--version")):
+                raise _Deny(_WRAPPER_OPTION % ("xargs", word))
+            continue
+        for k, ch in enumerate(word[1:], 1):
+            if ch in "0prtxo":
+                continue
+            if ch in "adEILnPs":  # the value is the rest of the word or the next word
+                value = word[k + 1:]
+                if not value:
+                    value = words[i] if i < len(words) else ""
+                    i += 1
+                if ch == "I":
+                    replace = value
+            elif ch == "i":  # optional value, attached only
+                replace = word[k + 1:] or "{}"
+            elif ch not in "el":
+                raise _Deny(_WRAPPER_OPTION % ("xargs", word))
+            break
+    return i, replace
+
+
+# ---------------------------------------------------------------- shells
+
+def _judge_nested_shell(name, args, ctx, depth):
+    """sh -c TEXT: TEXT is judged. A shell reading standard input cannot be."""
+    command_mode = read_stdin = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--", "-"):
+            i += 1
+            break
+        if arg in ("--help", "--version"):
+            return
+        if arg.startswith("--"):
+            if arg in _SHELL_VALUE_OPTIONS:
+                i += 2
+            elif arg in _SHELL_FLAGS:
+                i += 1
+            else:
+                raise _Deny(_WRAPPER_OPTION % (name, arg))
+            continue
+        if arg[0] in "-+" and len(arg) > 1:
+            letters = arg[1:]
+            command_mode = command_mode or "c" in letters
+            read_stdin = read_stdin or "s" in letters
+            i += 1 + letters.count("o") + letters.count("O")  # -o NAME, -O NAME
+            continue
+        break
+    operands = args[i:]
+    if command_mode:
+        if not operands:
+            raise _Deny("%s -c needs the command text" % name)
+        _judge_nested(name, operands[0], ctx, depth)
+    elif read_stdin or not operands:
+        raise _Deny("%s reading commands from standard input cannot be checked; run the "
+                    "commands directly or with %s -c '...'" % (name, name))
+
+
+def _judge_nested(name, text, ctx, depth):
+    if _DYN in text:
+        raise _Deny("the commands given to %s are computed at run time and cannot be "
+                    "checked; write them literally" % name)
+    _judge_shell(text, ctx, depth + 1)
+
+
+def _judge_trap(args, ctx, depth):
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if args and not args[0].startswith("-"):  # trap -p, trap -l, trap - SIGNAL
+        _judge_nested("trap", args[0], ctx, depth)
+
+
+def _judge_dumper(name, args, via_xargs):
+    """Refuse the forms of printenv/set/export/declare/typeset/compgen that dump."""
+    if via_xargs:
+        raise _Deny(_DUMP_REASON)
+    words = [a for a in args if not a.startswith(_DYN)]  # these may expand to nothing
+    options = [a for a in words if a.startswith("-")]
+    if name == "compgen":
+        if "export" in words or any(set(a[1:]) & set("eCFW") for a in options):
+            raise _Deny("compgen -e and -A export print the environment and -C/-F/-W run "
+                        "commands; they are not allowed here")
+        return
+    if name == "set":
+        dump = not words
+    elif name in ("printenv", "export"):
+        dump = len(options) == len(words)
+    else:  # declare, typeset
+        dump = not words or any(not a.startswith("--") and set(a[1:]) & set("px")
+                                for a in options)
+    if dump:
+        raise _Deny(_DUMP_REASON)
+
+
+def _judge_git(args, via_xargs):
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        option, eq, _ = args[i].partition("=")
+        if args[i] in _GIT_VALUE_OPTIONS:
+            i += 2
+        elif (eq and option in _GIT_EQUALS_OPTIONS) or args[i] in _GIT_FLAGS:
+            i += 1
+        else:
+            raise _Deny("git option %s is not supported here; use only -C, -c, --git-dir, "
+                        "--work-tree or --no-pager before the subcommand" % _show(args[i]))
+    if i >= len(args):
+        if via_xargs:
+            raise _Deny("xargs would supply the git subcommand; write it out")
+        return
+    sub = args[i]
+    if _DYN in sub:
+        raise _Deny("the git subcommand is computed at run time and cannot be checked; "
+                    "write it literally")
+    if sub.lower() in ("push", "commit"):
+        raise _Deny("git %s is not allowed in this session" % sub.lower())
+
+
+# ---------------------------------------------------------------- gh
+
+def _judge_gh(args, ctx, via_xargs):
+    if via_xargs:
+        raise _Deny("gh cannot run under xargs, which would add arguments from its input; "
+                    "run each gh command directly")
+    group = args[0] if args else ""
+    sub = args[1] if len(args) > 1 else ""
+    if group == "api":
+        _judge_gh_api(args[1:])
+    elif group.startswith("-") or sub.startswith("-"):
+        raise _Deny("write the gh subcommand first (for example: gh issue view 12 -R owner/repo)")
+    elif group == "issue" and sub in _WRITE_FLAGS:
+        _judge_gh_write(sub, args[2:], ctx)
+    elif sub in _GH_READS.get(group, ()):
+        if group == "auth":
+            _judge_auth_status(args[2:])
+    else:
+        raise _Deny("gh %s is not allowed here; allowed gh commands: %s"
+                    % (_show(" ".join(args[:2])) or "with no subcommand", _GH_ALLOWED))
+
+
+def _judge_auth_status(args):
+    for arg in args:
+        if _DYN in arg:
+            raise _Deny("write the gh auth status arguments literally")
+        if arg.startswith("--show-token"):
+            raise _Deny(_SHOW_TOKEN)
+        if arg.startswith("-") and not arg.startswith("--"):
+            for ch in arg[1:]:
+                if ch == "t":
+                    raise _Deny(_SHOW_TOKEN)
+                if ch in "hqT":  # the rest of the word is this option's value
+                    break
+
+
+def _judge_gh_api(args):
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if _DYN in arg:
+            raise _Deny("write the gh api arguments literally so the method can be checked")
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            option, eq, value = arg.partition("=")
+            if option in ("--field", "--raw-field", "--input"):
+                raise _Deny(_API_READ_ONLY)
+            if option in _API_VALUE_OPTIONS:
+                if not eq:
+                    value = args[i] if i < len(args) else ""
+                    i += 1
+                if option == "--method" and value.upper() != "GET":
+                    raise _Deny(_API_READ_ONLY)
+            elif option not in _API_FLAGS or eq:
+                raise _Deny("gh api option %s is not supported here" % option)
+        elif arg.startswith("-") and len(arg) > 1:
+            for k, ch in enumerate(arg[1:], 1):
+                if ch in "fF":
+                    raise _Deny(_API_READ_ONLY)
+                if ch in "XHqtp":  # the value is the rest of the word or the next word
+                    value = arg[k + 1:]
+                    if not value:
+                        value = args[i] if i < len(args) else ""
+                        i += 1
+                    if ch == "X" and value.upper() != "GET":
+                        raise _Deny(_API_READ_ONLY)
+                    break
+                if ch != "i":
+                    raise _Deny("gh api option -%s is not supported here" % ch)
+
+
+def _judge_gh_write(op, args, ctx):
+    """gh issue create|comment|edit: flags, repository, number, labels and text."""
+    write = _Write(["gh", "issue", op] + args)
+    ctx.writes.append(write)
+    values, positionals = _parse_write_flags(op, args)
+    repos = values.get("repo", [])
+    if len(repos) != 1:
+        raise _Deny("gh issue %s needs exactly one -R/--repo naming the repository" % op)
+    repo = repos[0]
+    if _DYN in repo or repo.lower() not in {r.lower() for r in ctx.cfg.write_repos}:
+        raise _Deny("this session may not write to %s; allowed: %s"
+                    % (_show(repo), ", ".join(ctx.cfg.write_repos) or "none"))
+    if op == "create":
+        if positionals:
+            raise _Deny("gh issue create takes no positional argument; pass everything as flags")
+    elif len(positionals) != 1 or not _ISSUE_NUMBER.fullmatch(positionals[0]):
+        raise _Deny("gh issue %s needs exactly one issue number (for example: gh issue %s 12 "
+                    "-R %s --body-file FILE)" % (op, op, repo))
+    for value in values.get("label", []):
+        if _DYN in value:
+            raise _Deny("the --label value is computed at run time and cannot be checked; "
+                        "write it literally")
+        for label in (part.strip() for part in value.split(",")):
+            if label not in ctx.cfg.allowed_labels:
+                raise _Deny("label %r is not allowed; this session may add only: %s"
+                            % (label, ", ".join(ctx.cfg.allowed_labels) or "none"))
+    public = repo.lower() in {r.lower() for r in ctx.cfg.public_repos}
+    for option in ("title", "body"):
+        for text in values.get(option, []):
+            if _DYN in text:
+                raise _Deny(_DYNAMIC_TEXT[option])
+            _check_text("the --%s text" % option, text, repo, public, ctx.cfg)
+    for path in values.get("body-file", []):
+        text = _read_body_file(path, ctx, write)
+        _check_text("the body file %s" % path, text, repo, public, ctx.cfg)
+
+
+def _parse_write_flags(op, args):
+    """Accept --long value, --long=value and -s value for op's flags only."""
+    accepted = _WRITE_FLAGS[op]
+    values: Dict[str, List[str]] = {}
+    positionals = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg.startswith("--") and len(arg) > 2:
+            option, eq, value = arg[2:].partition("=")
+            shown = "--" + option
+        elif arg in _SHORT_FLAGS:
+            option, eq, value, shown = _SHORT_FLAGS[arg], "", "", arg
+        elif arg.startswith("-") and len(arg) > 1 and arg != "--":
+            short = arg[:2]
+            if _SHORT_FLAGS.get(short) in accepted:
+                raise _Deny("%s is not accepted; write %s %s as two words"
+                            % (_show(arg), short, _show(arg[2:].lstrip("="))))
+            raise _Deny(_flag_reason(op, _show(arg)))
+        else:
+            positionals.append(arg)
+            continue
+        if option not in accepted:
+            raise _Deny(_flag_reason(op, _show(shown)))
+        if not eq:
+            if i >= len(args):
+                raise _Deny("%s needs a value" % shown)
+            value = args[i]
+            i += 1
+        values.setdefault(option, []).append(value)
+    return values, positionals
+
+
+def _flag_reason(op, flag):
+    accepted = ", ".join("--%s/%s" % (name, _SHORT_OF[name]) for name in _WRITE_FLAGS[op])
+    note = " (labels are changed by the inspector)" if op == "edit" else ""
+    return "gh issue %s accepts only %s%s; %s is not allowed" % (op, accepted, note, flag)
+
+
+def _read_body_file(path, ctx, write):
+    """Read a --body-file that lies inside a write_dir; anything else is refused."""
+    if _DYN in path:
+        raise _Deny("the --body-file path is computed at run time; write the absolute path")
+    if path == "-":
+        raise _Deny("--body-file - (standard input) cannot be checked; write the body to a "
+                    "file in the work directory")
+    full = _absolute(path, ctx.cwd, "body file")
+    write.relative = write.relative or full != path
+    real = os.path.realpath(full)
+    if not _inside(real, ctx.cfg.write_dirs):
+        raise _Deny("the body file must be inside the work directory (%s)"
+                    % ", ".join(ctx.cfg.write_dirs))
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_NONBLOCK)  # a FIFO must not block
+    except OSError:
+        raise _Deny("cannot read the body file %s; write it first" % path) from None
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise _Deny("the body file %s is not a regular file" % path)
+        data = fh.read(_MAX_BODY_BYTES + 1)
+    if len(data) > _MAX_BODY_BYTES:
+        raise _Deny("the body file %s is larger than 1 MiB" % path)
+    text = data.decode("utf-8", errors="replace")
+    write.bodies[real] = text
+    write.body_names.update({os.path.basename(path), os.path.basename(real)})
+    return text
+
+
+def _check_text(what, text, repo, public, cfg):
+    for marker in RESERVED_MARKERS:
+        if marker in text:
+            raise _Deny("%s contains %r, which the dispatcher would read as its own record; "
+                        "leave it out" % (what, marker))
+    if public:
+        pattern = scan_public(text, cfg.deny_patterns)
+        if pattern:
+            raise _Deny("%s matches the private-detail pattern %s and %s is public; remove "
+                        "that detail" % (what, pattern, repo))

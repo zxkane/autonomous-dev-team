@@ -1,0 +1,827 @@
+"""Tests for inspector.guard and guard_hook.py, the model sessions' PreToolUse guard."""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from inspector import guard
+
+HOOK = os.path.join(os.path.dirname(os.path.abspath(guard.__file__)), "guard_hook.py")
+
+# R9: text that the public-content grep would flag is assembled at run time.
+TWELVE_DIGITS = str(10 ** 11 + 7)
+EMAIL = "someone" + "@" + "example.com"
+COMMENT_LINK = "https://github.com/o/pub/issues/5#issue" + "comment-123"
+ARN = "arn:aws:iam::" + TWELVE_DIGITS + ":role/x"
+SLACK_ID = "C" + "0" + "ABCD1234"
+INSTANCE_ID = "i-" + "0abcd1234ef"
+CODEX_COMMAND = ("bash -c 'source ~/.bash_aliases && codex exec --skip-git-repo-check "
+                 "-s read-only \"$(cat {w}/codex-prompt.md)\" < /dev/null'")
+
+
+class GuardCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.w = os.path.realpath(tmp.name)
+        self.cfg = self.make_cfg()
+
+    def make_cfg(self, **changes):
+        values = dict(write_dirs=[self.w], write_repos=["o/pub", "o/priv"],
+                      public_repos=["o/pub"], deny_patterns=["secretproj"],
+                      allowed_labels=["proposal"], dry_run=False)
+        values.update(changes)
+        return guard.GuardConfig(**values)
+
+    def body(self, text, name="body.md"):
+        path = os.path.join(self.w, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return path
+
+    def bash(self, command, cfg=None, cwd="default"):
+        return guard.decide("Bash", {"command": command}, cfg or self.cfg,
+                            cwd=self.w if cwd == "default" else cwd)
+
+    def check(self, cases, **kw):
+        for command, expected in cases:
+            with self.subTest(command=command):
+                allowed, reason = self.bash(command, **kw)
+                self.assertEqual(allowed, expected, "%r -> %s" % (command, reason))
+                self.assertTrue(reason)
+
+    def denied(self, command, **kw):
+        allowed, reason = self.bash(command, **kw)
+        self.assertFalse(allowed, "%r was allowed" % command)
+        return reason
+
+
+class GhWriteTests(GuardCase):
+    def test_create_with_proposal_label_allowed(self):
+        b = self.body("Problem\n\nFix it.\n<!-- inspector-key: ci:o/pub:test -->\n")
+        self.check([
+            ("gh issue create -R o/pub --title 'CI: test job fails' --body-file %s"
+             " --label proposal" % b, True),
+            ("gh issue create --repo=o/priv --title='x' --body 'y' --label=proposal", True),
+            ("/usr/bin/gh issue create -R o/pub --title t --body-file %s -l proposal" % b, True),
+            ("gh issue comment 12 -R o/pub --body-file %s" % b, True),
+            ("gh issue edit 12 -R o/pub --title 'New title' --body-file %s" % b, True),
+            ("gh issue create -R o/pub --title t --body-file %s --label proposal "
+             "--assignee me" % b, False),
+            ("gh issue create -R o/pub --title t --body-file %s --label proposal --web" % b,
+             False),
+        ])
+
+    def test_short_aliases_accepted(self):
+        b = self.body("text\n")
+        self.check([
+            ("gh issue create -R o/pub -t 'Title' -F %s -l proposal" % b, True),
+            ("gh issue comment 5 -R o/priv -b 'a comment'", True),
+            ("gh issue edit 5 -R o/pub -t x -F %s" % b, True),
+            ("gh issue comment 5 -R o/pub -t x -b y", False),
+        ])
+
+    def test_attached_short_value_denied(self):
+        reason = self.denied("gh issue comment 5 -Ro/pub --body x")
+        self.assertIn("-R o/pub", reason)
+        self.denied("gh issue create -R o/pub -tTitle --body x")
+        self.denied("gh issue comment 5 -R o/pub -bx")
+
+    def test_public_body_with_deny_pattern_denied(self):
+        cases = ["see SecretProj notes", TWELVE_DIGITS, EMAIL, COMMENT_LINK, ARN,
+                 "posted in " + SLACK_ID, "host " + INSTANCE_ID]
+        for text in cases:
+            with self.subTest(text=text):
+                b = self.body("Body\n%s\n" % text)
+                for command in ("gh issue create -R o/pub --title t --body-file %s "
+                                "--label proposal" % b,
+                                "gh issue comment 3 -R o/pub --body '%s'" % text,
+                                "gh issue edit 3 -R O/Pub --title '%s'" % text):
+                    reason = self.denied(command)
+                    self.assertIn("public", reason)
+                    self.assertNotIn(text, reason)
+
+    def test_private_repo_body_not_scanned(self):
+        b = self.body("see secretproj and %s and %s\n" % (EMAIL, TWELVE_DIGITS))
+        self.check([
+            ("gh issue create -R o/priv --title 'secretproj' --body-file %s "
+             "--label proposal" % b, True),
+            ("gh issue comment 3 -R o/priv --body '%s'" % COMMENT_LINK, True),
+        ])
+
+    def test_autonomous_label_denied(self):
+        b = self.body("x\n")
+        self.check([
+            ("gh issue create -R o/pub --title t --body-file %s --label autonomous" % b, False),
+            ("gh issue create -R o/pub --title t --body-file %s --label proposal,autonomous"
+             % b, False),
+            ("gh issue create -R o/pub --title t --body-file %s -l proposal -l no-auto-close"
+             % b, False),
+            ("gh issue create -R o/pub --title t --body-file %s --label 'proposal, x'" % b,
+             False),
+            ("gh issue create -R o/pub --title t --body-file %s --label proposal,proposal"
+             % b, True),
+        ])
+        reason = self.denied("gh issue create -R o/pub --title t --body x "
+                             "--label proposal,autonomous")
+        self.assertIn("autonomous", reason)
+
+    def test_edit_cannot_change_labels(self):
+        self.check([
+            ("gh issue edit 5 -R o/pub --add-label autonomous", False),
+            ("gh issue edit 5 -R o/pub --remove-label proposal", False),
+            ("gh issue edit 5 -R o/pub --label proposal", False),
+            ("gh issue edit 5 -R o/pub -l proposal", False),
+            ("gh issue comment 5 -R o/pub --label proposal --body x", False),
+            ("gh issue edit 5 -R o/pub --title 'better title'", True),
+        ])
+
+    def test_positional_arguments(self):
+        self.check([
+            ("gh issue create -R o/pub 5 --title t --body x", False),
+            ("gh issue comment -R o/pub --body x", False),
+            ("gh issue comment 5 6 -R o/pub --body x", False),
+            ("gh issue comment https://github.com/o/pub/issues/5 -R o/pub --body x", False),
+            ("gh issue comment '#5' -R o/pub --body x", False),
+            ("gh issue edit 5 -R o/pub -- --title x", False),
+            ("gh issue comment -R o/pub --body x 5", True),
+        ])
+
+    def test_repo_outside_write_list_denied(self):
+        self.check([
+            ("gh issue create -R o/other --title t --body x --label proposal", False),
+            ("gh issue comment 5 --repo other/pub --body x", False),
+            ("gh issue comment 5 -R github.com/o/pub --body x", False),
+            ("gh issue comment 5 -R O/PRIV --body x", True),
+        ])
+        self.assertIn("o/other", self.denied("gh issue comment 5 -R o/other --body x"))
+
+    def test_missing_repo_flag_denied(self):
+        self.check([
+            ("gh issue create --title t --body x --label proposal", False),
+            ("gh issue comment 5 --body x", False),
+            ("gh issue edit 5 --title x", False),
+            ("gh issue comment 5 -R o/pub -R o/priv --body x", False),
+            ("gh issue comment 5 -R o/pub --repo=o/pub --body x", False),
+            ("gh issue comment 5 -R", False),
+        ])
+
+    def test_dynamic_values_denied(self):
+        b = self.body("x\n")
+        self.check([
+            ('gh issue create -R o/priv --title "$(cat t.txt)" --body-file %s' % b, False),
+            ('gh issue comment 5 -R o/priv --body "$BODY"', False),
+            ('gh issue comment 5 -R o/priv --body "Run `npm test` first"', False),
+            ('gh issue comment 5 -R o/priv --body-file "$F"', False),
+            ('gh issue comment $N -R o/priv --body x', False),
+            ('gh issue comment 5 -R "$REPO" --body x', False),
+            ('gh issue create -R o/priv --title t --body x --label "$L"', False),
+            ("gh issue comment 5 -R o/priv --body 'costs $5, literally'", True),
+        ])
+        self.assertIn("--body-file", self.denied('gh issue comment 5 -R o/priv --body "$X"'))
+
+    def test_body_file_stdin_denied(self):
+        self.check([
+            ("gh issue create -R o/priv --title t --body-file - --label proposal", False),
+            ("gh issue comment 5 -R o/priv -F -", False),
+        ])
+
+    def test_body_file_outside_write_dirs_denied(self):
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        outside = os.path.join(other.name, "b.md")
+        with open(outside, "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        link = os.path.join(self.w, "link.md")
+        os.symlink(outside, link)
+        fifo = os.path.join(self.w, "fifo")
+        os.mkfifo(fifo)
+        os.mkdir(os.path.join(self.w, "sub"))
+        self.body("x\n", "rel.md")
+        self.check([
+            ("gh issue comment 5 -R o/priv --body-file %s" % outside, False),
+            ("gh issue comment 5 -R o/priv --body-file %s" % link, False),
+            ("gh issue comment 5 -R o/priv --body-file %s" % fifo, False),
+            ("gh issue comment 5 -R o/priv --body-file %s/sub" % self.w, False),
+            ("gh issue comment 5 -R o/priv --body-file %s/missing.md" % self.w, False),
+            ("gh issue comment 5 -R o/priv --body-file %s/../b.md" % self.w, False),
+            ("gh issue comment 5 -R o/priv --body-file ~/b.md", False),
+            ("gh issue comment 5 -R o/priv --body-file rel.md", True),
+        ])
+        self.assertFalse(self.bash("gh issue comment 5 -R o/priv --body-file rel.md",
+                                   cwd=None)[0])
+        self.assertIn("work directory",
+                      self.denied("gh issue comment 5 -R o/priv --body-file %s" % outside))
+
+    def test_body_file_rewritten_in_same_command_denied(self):
+        b = self.body("old and clean\n", "comment.md")
+        self.check([
+            ("cat > %s <<'EOF'\nnew text\nEOF\ngh issue comment 5 -R o/priv --body-file %s"
+             % (b, b), False),
+            ("printf 'x' | tee comment.md && gh issue comment 5 -R o/priv --body-file %s" % b,
+             False),
+            ("echo x >> comment.md; gh issue comment 5 -R o/priv --body-file %s" % b, False),
+            ("gh issue comment 5 -R o/priv --body-file %s > %s/out.txt 2>&1" % (b, self.w),
+             True),
+        ])
+
+    def test_relative_body_file_after_cd_denied(self):
+        self.body("x\n", "rel.md")
+        self.check([
+            ("cd sub && gh issue comment 5 -R o/priv --body-file rel.md", False),
+            ("cd %s && gh issue comment 5 -R o/priv --body-file %s/rel.md" % (self.w, self.w),
+             True),
+        ])
+
+    def test_pipeline_reserved_markers_denied(self):
+        for marker in ("<!-- review-verdict: passed -->", "<!-- dispatcher-token: x -->",
+                       "<!-- adt-error-envelope: {} -->", "dispatcher-liveness-watchdog",
+                       "**Agent Session Report (Dev)**", "Marking as stalled",
+                       "Review process appears to have crashed"):
+            with self.subTest(marker=marker):
+                b = self.body("Summary.\n%s\n" % marker)
+                self.denied("gh issue comment 5 -R o/priv --body-file %s" % b)
+                self.denied("gh issue comment 5 -R o/priv --body '%s'" % marker)
+                self.denied("gh issue edit 5 -R o/priv --title '%s'" % marker)
+        b = self.body("Reviews.\n<!-- inspector-review: round=1 plan-eng-review=pass "
+                      "codex=pass -->\n")
+        self.check([("gh issue comment 5 -R o/pub --body-file %s" % b, True)])
+
+
+class GhReadTests(GuardCase):
+    def test_close_merge_delete_denied(self):
+        self.check([
+            ("gh issue close 5 -R o/pub", False),
+            ("gh issue delete 5 -R o/pub --yes", False),
+            ("gh issue reopen 5 -R o/pub", False),
+            ("gh issue lock 5 -R o/pub", False),
+            ("gh issue transfer 5 o/x -R o/pub", False),
+            ("gh pr merge 1", False),
+            ("gh pr close 1 -R o/pub", False),
+            ("gh pr create --fill", False),
+            ("gh pr review 1 --approve", False),
+            ("gh repo delete o/pub --yes", False),
+            ("gh repo clone o/pub", False),
+            ("gh label delete proposal -R o/pub", False),
+            ("gh release delete v1 -R o/pub", False),
+            ("gh run rerun 9 -R o/pub", False),
+            ("gh workflow run ci.yml -R o/pub", False),
+            ("gh auth token", False),
+            ("gh secret list", False),
+            ("gh", False),
+            ("gh issue", False),
+            ("gh issue -R o/pub view 5", False),
+            ("gh issue view 5 -R o/pub --json body --jq .body", True),
+            ("gh issue list -R o/pub --label proposal --state open", True),
+            ("gh search issues 'is:open label:proposal' --repo o/pub", True),
+            ("gh search prs --repo o/pub --state open", True),
+            ("gh pr view 3 -R o/pub --json title", True),
+            ("gh pr list -R o/pub", True),
+            ("gh pr diff 3 -R o/pub", True),
+            ("gh pr checks 3 -R o/pub", True),
+            ("gh run view 99 -R o/pub --log-failed", True),
+            ("gh run list -R o/pub --workflow test.yml --limit 5", True),
+            ("gh repo view o/pub --json visibility", True),
+            ("gh label list -R o/pub", True),
+            ("gh auth status", True),
+        ])
+
+    def test_api_write_denied_get_allowed(self):
+        self.check([
+            ("gh api -X POST repos/o/pub/issues", False),
+            ("gh api --method DELETE repos/o/pub", False),
+            ("gh api --method=PATCH repos/o/pub/issues/1", False),
+            ("gh api -XPUT repos/o/pub/topics", False),
+            ("gh api -iX POST repos/o/pub/issues", False),
+            ("gh api repos/o/pub/issues -f title=x", False),
+            ("gh api repos/o/pub/issues -F title=x", False),
+            ("gh api repos/o/pub/issues --field title=x", False),
+            ("gh api repos/o/pub/issues --raw-field=title=x", False),
+            ("gh api repos/o/pub/issues --input body.json", False),
+            ("gh api graphql -f query='mutation { x }'", False),
+            ('gh api -X "$M" repos/o/pub', False),
+            ("gh api repos/o/pub/issues", True),
+            ("gh api -X GET repos/o/pub", True),
+            ("gh api --method get repos/o/pub", True),
+            ("gh api -H 'Accept: application/vnd.github+json' repos/o/pub", True),
+            ("gh api repos/o/pub/actions/runs --paginate --jq '.workflow_runs[].id'", True),
+            ("gh api -q '-X POST' repos/o/pub", True),
+        ])
+
+    def test_auth_status_show_token_denied(self):
+        self.check([
+            ("gh auth status --show-token", False),
+            ("gh auth status --show-token=true", False),
+            ("gh auth status -t", False),
+            ("gh auth status -at", False),
+            ("gh auth status -h github.com", True),
+            ("gh auth status --hostname github.com -a", True),
+        ])
+
+    def test_gh_under_xargs_denied(self):
+        self.check([
+            ("printf '5\\n' | xargs gh issue view -R o/pub", False),
+            ("echo 5 | xargs -n1 gh issue comment -R o/priv --body x", False),
+        ])
+
+
+class ShellParsingTests(GuardCase):
+    def test_nested_shell_is_checked(self):
+        self.check([
+            ("bash -lc 'gh pr merge 1'", False),
+            ("bash -lc 'source ~/.bash_aliases && codex exec -s read-only \"x\"'", True),
+            ("sh -c 'git push'", False),
+            ("zsh -ic 'gh pr merge 1'", False),
+            ("dash -c 'echo ok; gh pr merge 1'", False),
+            ("bash -ec 'gh pr merge 1'", False),
+            ("bash -o pipefail -c 'gh pr merge 1'", False),
+            ("bash --norc -c 'gh pr merge 1'", False),
+            ("bash --rcfile x -c 'gh pr merge 1'", False),
+            ("/bin/bash -c \"bash -c 'gh pr merge 1'\"", False),
+            ("bash -c 'echo ok'", True),
+            ("eval 'gh pr merge 1'", False),
+            ("eval echo ok", True),
+            ('eval "$CMD"', False),
+            ('bash -c "$X"', False),
+            ('bash -c "echo $HOME"', False),
+            ("echo 'gh pr merge 1' | bash", False),
+            ("bash -s < commands.txt", False),
+            ("bash <<'EOF'\necho ok\nEOF", False),
+            ("bash ./run-tests.sh", True),
+            ("trap 'gh pr merge 1' EXIT", False),
+            ("trap 'rm -f x' EXIT; echo ok", True),
+            ("trap - EXIT", True),
+        ])
+
+    def test_command_substitution_is_checked(self):
+        self.check([
+            ("echo $(gh pr merge 1)", False),
+            ("echo `gh pr merge 1`", False),
+            ('echo "$(gh pr merge 1)"', False),
+            ("cat <(gh pr merge 1)", False),
+            ("tee >(gh pr merge 1) < x", False),
+            ("echo '$(gh pr merge 1)'", True),
+            ("echo '`gh pr merge 1`'", True),
+            ("x=$(echo $(gh pr merge 1))", False),
+            ('echo "`gh pr merge 1`"', False),
+            ("echo `echo \\`gh pr merge 1\\``", False),
+            ("echo ${x:-$(gh pr merge 1)}", False),
+            ('echo "${x:-\'$(gh pr merge 1)\'}"', False),
+            ("echo ${x:-'$(gh pr merge 1)'}", True),
+            ("echo $(( 1 + $(gh pr merge 1) ))", False),
+            ("echo $(( '$(gh pr merge 1)' ))", False),
+            ("echo $((echo a) | (gh pr merge 1))", False),
+            ("echo $[ $(gh pr merge 1) ]", False),
+            ('x=$(cat <<EOF\n)\nEOF\n); echo "$x"', True),
+            ("D=$(dirname \"$(readlink -f ~/x/SKILL.md)\"); ls \"$D\"", True),
+        ])
+
+    def test_wrappers_and_paths_are_unwrapped(self):
+        self.check([
+            ("/usr/bin/gh pr merge 1", False),
+            ("env A=1 gh pr merge 1", False),
+            ("timeout 5 gh pr merge 1", False),
+            ("nohup git push", False),
+            ("command gh pr merge 1", False),
+            ("builtin eval 'gh pr merge 1'", False),
+            ("exec gh pr merge 1", False),
+            ("nice -n 5 gh pr merge 1", False),
+            ("time -p gh pr merge 1", False),
+            ("xargs gh pr merge", False),
+            ("env -u X -i timeout -s KILL 5 nohup gh pr merge 1", False),
+            ("~/bin/gh pr merge 1", False),
+            ('"$HOME/bin/gh" pr merge 1', False),
+            ("GH pr merge 1", False),
+            ("env -S 'gh pr merge 1'", False),
+            ("timeout --frobnicate 5 ls", False),
+            ('$GH pr merge 1', False),
+            ('"$(which gh)" pr merge 1', False),
+            ("command -v gh", True),
+            ("command -v codex >/dev/null 2>&1 && echo ready", True),
+            ("timeout 30 gh run list -R o/pub", True),
+            ("env LC_ALL=C sort x", True),
+            ('"$HOME/.claude/skills/x/bin/x-config" get reviews', True),
+            ("ls | xargs -0 cat", True),
+            ("echo push | xargs git", False),
+            ("xargs -I{} sh -c 'echo {}'", False),
+            ("echo x | xargs timeout 5", False),
+        ])
+
+    def test_quoted_heredoc_body_is_data(self):
+        self.check([
+            ("cat > %s/x.md <<'EOF'\nIt's done: gh pr merge 1\nEOF" % self.w, True),
+            ('cat <<"EOF"\nIt\'s $(gh pr merge 1)\nEOF', True),
+            ("cat <<-'EOF'\n\tgh pr merge 1\n\tEOF\necho done", True),
+            ("cat <<'A' <<'B'\ngh pr merge 1\nA\ngit push\nB\necho done", True),
+            ("cat <<'EOF'\nx\nEOF\ngh pr merge 1", False),
+            ("cat <<'EOF'; gh pr merge 1\nx\nEOF", False),
+            ("cat <<<'gh pr merge 1'", True),
+        ])
+
+    def test_unquoted_heredoc_substitution_is_checked(self):
+        self.check([
+            ("cat <<EOF\n$(gh pr merge 1)\nEOF", False),
+            ("cat <<EOF\n`gh pr merge 1`\nEOF", False),
+            ("cat <<EOF\nplain text with gh pr merge 1 and it's fine\nEOF", True),
+            ("cat <<EOF\n\\$(gh pr merge 1) is escaped\nEOF", True),
+        ])
+
+    def test_unterminated_heredoc_denied(self):
+        self.check([
+            ("cat <<EOF\nno end", False),
+            ("cat <<'EOF'", False),
+            ("cat <<EOF\nEOFX\n", False),
+            ("cat <<", False),
+        ])
+
+    def test_unparseable_command_denied(self):
+        self.check([
+            ("echo 'unterminated", False),
+            ('echo "unterminated', False),
+            ("echo $(gh issue list", False),
+            ("echo `date", False),
+            ("echo ${x", False),
+            ("echo $'abc", False),
+            ("echo trailing\\", False),
+            ("cat >", False),
+            ("cat > | head", False),
+            ("x=$(case a in a) echo;; esac)", False),
+        ])
+
+    def test_overlong_commands_denied(self):
+        long_body = "line of text\n" * 12000  # 156,000 characters
+        self.check([
+            ("cat > %s/x.md <<'EOF'\n%sEOF" % (self.w, long_body), True),
+            ("echo '%s'" % long_body, False),
+            ("echo " + "a" * 1000001, False),
+        ])
+
+    def test_comments_newlines_and_continuations(self):
+        self.check([
+            ("echo hi # gh pr merge 1", True),
+            ("# gh pr merge 1\necho hi", True),
+            ("echo a#b; gh pr merge 1", False),
+            ("echo $(true)#x; gh pr merge 1", False),
+            ("echo ${u:- #}; gh pr merge 1", False),
+            ('echo "${u:- #}"; gh pr merge 1', False),
+            ("echo ok\ngh pr merge 1", False),
+            ("gh pr \\\nmerge 1", False),
+            ("echo 'a\nb' && echo ok", True),
+            ("echo a\\\n#b; gh pr merge 1", False),
+        ])
+
+    def test_keywords_and_grouping(self):
+        self.check([
+            ("if [ -f x ]; then gh pr merge 1; fi", False),
+            ("for f in *.md; do cat \"$f\"; done", True),
+            ("while read -r l; do echo \"$l\"; done < x", True),
+            ("case \"$x\" in a|b) echo y;; *) echo z;; esac", True),
+            ("{ echo a; gh pr merge 1; } > out.txt", False),
+            ("(cd sub && git push)", False),
+            ("! git push", False),
+            ("f() { git push; }", False),
+            ("function f { echo ok; }", True),
+            ("coproc gh pr merge 1", False),
+            ("sleep 1 & gh pr merge 1", False),
+            ("echo $((1+2)); export D=$(($(date +%s)+300))", True),
+        ])
+
+    def test_sudo_denied(self):
+        self.check([
+            ("sudo ls", False),
+            ("su -c ls", False),
+            ("doas ls", False),
+            ("env sudo ls", False),
+            ("/usr/bin/sudo -u x ls", False),
+            ("echo sudo", True),
+        ])
+
+
+class EnvironmentAndGitTests(GuardCase):
+    def test_token_and_env_dump_denied(self):
+        self.check([
+            ("echo $GH_TOKEN", False),
+            ("printenv GH''_TOKEN", False),
+            ("bash -c 'echo $GH'\"_TOKEN\"", False),
+            ("env", False),
+            ("env | grep TOK", False),
+            ("env -i", False),
+            ("printenv", False),
+            ("printenv -0", False),
+            ("set", False),
+            ("export", False),
+            ("export -p", False),
+            ("declare", False),
+            ("declare -p", False),
+            ("declare -x", False),
+            ("typeset -p HOME", False),
+            ("compgen -e", False),
+            ("compgen -A export", False),
+            ("cat /proc/self/environ", False),
+            ("cat < /proc/1/environ", False),
+            ("python3 -c 'import os; print(os.environ)'", False),
+            ("awk 'BEGIN { for (k in ENVIRON) print k }'", False),
+            ("x=$(env)", False),
+            ("echo GH_TOK | xargs printenv", False),
+            ("printenv HOME", True),
+            ("env A=1 ls", True),
+            ("set -euo pipefail", True),
+            ("export X=1", True),
+            ("declare -a arr", True),
+            ("compgen -c gi", True),
+            ("grep -rn 'test environment' .github/", True),
+        ])
+
+    def test_git_push_denied(self):
+        self.check([
+            ("git push", False),
+            ("git push origin main", False),
+            ("git commit -m x", False),
+            ("git -C x push", False),
+            ("git --no-pager commit --amend", False),
+            ("git -c user.name=x commit -m y", False),
+            ("git --git-dir=.git push", False),
+            ("git --work-tree /x push", False),
+            ("git --frobnicate push", False),
+            ("git $SUB", False),
+            ("cd repo && git log --oneline -3 && git push", False),
+            ("git status", True),
+            ("git log --oneline -3 2>&1 | head", True),
+            ("git clone -q --depth 50 https://github.com/o/pub.git repo", True),
+            ("git -C repo log -1", True),
+            ("git --no-optional-locks status", True),
+            ("git rev-parse --show-toplevel", True),
+            ("git fetch -q origin main", True),
+            ("git", True),
+        ])
+
+
+class ReviewSessionTests(GuardCase):
+    def test_typical_review_command_allowed(self):
+        self.check([
+            ("cd /w; git rev-parse --show-toplevel 2>&1 | head; gh run list -R o/pub --limit 5",
+             True),
+        ])
+
+    def test_codex_review_command_allowed(self):
+        self.check([(CODEX_COMMAND.format(w=self.w), True)])
+
+    def test_spike_review_commands_allowed(self):
+        w = self.w
+        self.check([
+            ('~/.claude/skills/x/bin/x-skill-start --skill "plan-eng-review" --model "claude";'
+             ' echo; cat %s/issue-body.md; ls -la %s' % (w, w), True),
+            ("cd %s; git rev-parse --show-toplevel; git log --oneline -3 2>&1 | head; "
+             "git remote -v; echo ---; SLUG=$(~/.claude/skills/x/bin/x-slug --get SLUG "
+             "2>/dev/null); echo \"$SLUG\"" % w, True),
+            ("gh repo view o/pub --json defaultBranchRef,visibility -q "
+             "'.defaultBranchRef.name+\" \"+.visibility' && gh run list -R o/pub "
+             "--workflow test.yml --limit 5", True),
+            ("git clone -q --depth 50 https://github.com/o/pub.git repo && cd repo && "
+             "git log --oneline -3 && cat -n .github/workflows/test.yml && "
+             "ls .github/workflows && grep -n 'run:' .github/workflows/test.yml", True),
+            ("cat -n test/run.sh | head -40; ls; ls test; ls TODOS.md CLAUDE.md AGENTS.md 2>&1;"
+             " grep -n -i -A6 '^## Test' CLAUDE.md AGENTS.md 2>/dev/null | head -40", True),
+            ("grep -n -i -E 'no pr|without a pr|close the issue|stall|label' docs/guide.md "
+             "| head -40; ls workstation/test | head", True),
+            ("R=~/.agents/skills/review; ls $R $R/references 2>/dev/null; "
+             "grep -rn -i -E 'no (linked |open )?pr|PR_NUM.{0,20}' $R | head", True),
+            ("cd scripts; sed -n 1150,1180p dispatcher-tick.sh; "
+             "grep -n -A25 '^_review_abort()' review.sh | grep -n -i -E 'label|stall' | head",
+             True),
+            ("sed -n 1,80p ~/.claude/notes.md; echo ----; "
+             "~/.claude/skills/x/bin/x-plan-reality rows --phase eng 2>&1 | head -60", True),
+            ("cd %s/repo; git fetch -q origin main && git log origin/main --since=2026-12-08 "
+             "--oneline -- .github/workflows/test.yml test/" % w, True),
+            ("cp -p issue-body.md issue-body.orig.md && ls -l", True),
+            ("diff issue-body.orig.md issue-body.md | head -40; tail -3 eng-review.md", True),
+            ("rm -rf -- repo && ls -l && tail -1 eng-review.md && "
+             "grep -c '^## REVIEW REPORT' eng-review.md", True),
+            ("REPO=$(gh repo view --json nameWithOwner -q '.nameWithOwner'); echo \"$REPO\"",
+             True),
+            ("STAGED=$(git diff --cached | wc -l); UNTRACKED=$(git ls-files --others "
+             "--exclude-standard -z | xargs -0 cat 2>/dev/null | wc -l); "
+             "echo $((STAGED + UNTRACKED))", True),
+            ('_CFG=$("$HOME/.claude/skills/x/bin/x-config" get --stored reviews) || '
+             'echo none', True),
+            ("if command -v codex >/dev/null 2>&1; then echo 'CODEX_MODE: ready'; "
+             "else echo 'CODEX_MODE: not_installed'; fi", True),
+            ("[ -f package.json ] && grep -q '\"test\"[[:space:]]*:' package.json && "
+             "echo ok", True),
+        ])
+
+
+class FileToolTests(GuardCase):
+    def test_write_outside_write_dirs_denied(self):
+        inside = os.path.join(self.w, "issue-body.md")
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        link = os.path.join(self.w, "out")
+        os.symlink(other.name, link)
+        cases = [
+            ("Write", {"file_path": inside, "content": "x"}, self.w, True),
+            ("Edit", {"file_path": inside, "old_string": "a", "new_string": "b"}, self.w, True),
+            ("Edit", {"file_path": "issue-body.md"}, self.w, True),
+            ("MultiEdit", {"file_path": inside, "edits": []}, self.w, True),
+            ("NotebookEdit", {"notebook_path": os.path.join(self.w, "n.ipynb")}, self.w, True),
+            ("Write", {"file_path": "/etc/x", "content": "x"}, self.w, False),
+            ("Write", {"file_path": os.path.join(self.w, "..", "x")}, self.w, False),
+            ("Write", {"file_path": os.path.join(link, "x")}, self.w, False),
+            ("Write", {"file_path": "issue-body.md"}, None, False),
+            ("Write", {"file_path": "~/x"}, self.w, False),
+            ("Write", {"content": "x"}, self.w, False),
+            ("Edit", {"file_path": 5}, self.w, False),
+            ("NotebookEdit", {"notebook_path": "/etc/n.ipynb"}, self.w, False),
+            ("Read", {"file_path": "/etc/hostname"}, self.w, True),
+            ("Glob", {"pattern": "**"}, None, True),
+        ]
+        for tool, tool_input, cwd, expected in cases:
+            with self.subTest(tool=tool, tool_input=tool_input):
+                allowed, reason = guard.decide(tool, tool_input, self.cfg, cwd=cwd)
+                self.assertEqual(allowed, expected, reason)
+        reason = guard.decide("Write", {"file_path": "/etc/x"}, self.cfg, cwd=self.w)[1]
+        self.assertIn("work directory", reason)
+
+    def test_decide_fails_closed(self):
+        self.assertFalse(guard.decide("Bash", {"command": 5}, self.cfg)[0])
+        self.assertFalse(guard.decide("Bash", "not a dict", self.cfg)[0])
+        with mock.patch.object(guard, "_judge_bash", side_effect=RuntimeError("boom")):
+            allowed, reason = guard.decide("Bash", {"command": "ls"}, self.cfg)
+        self.assertFalse(allowed)
+        self.assertIn("RuntimeError", reason)
+        self.assertNotIn("boom", reason)
+
+
+class ConfigAndScanTests(GuardCase):
+    def write_cfg(self, data):
+        path = os.path.join(self.w, "guard.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        return path
+
+    def cfg_data(self, **changes):
+        data = dict(write_dirs=[self.w + "/./"], write_repos=["o/pub"], public_repos=[],
+                    deny_patterns=[r"secret\.proj"], allowed_labels=["proposal"],
+                    dry_run=False)
+        data.update(changes)
+        return data
+
+    def test_load_reads_and_validates_config(self):
+        cfg = guard.load(self.write_cfg(self.cfg_data()))
+        self.assertEqual(cfg.write_dirs, [self.w])
+        self.assertEqual(cfg.write_repos, ["o/pub"])
+        self.assertIs(cfg.dry_run, False)
+        bad = [
+            dict(self.cfg_data(), extra=1),
+            {k: v for k, v in self.cfg_data().items() if k != "dry_run"},
+            self.cfg_data(dry_run="no"),
+            self.cfg_data(write_repos="o/pub"),
+            self.cfg_data(allowed_labels=[1]),
+            self.cfg_data(write_dirs=["relative/dir"]),
+            self.cfg_data(deny_patterns=["("]),
+        ]
+        for data in bad:
+            with self.subTest(data=data):
+                with self.assertRaises(Exception):
+                    guard.load(self.write_cfg(data))
+        with self.assertRaises(Exception):
+            guard.load(self.write_cfg([1, 2]))
+
+    def test_scan_public_returns_pattern_not_text(self):
+        self.assertIsNone(guard.scan_public("plain text about version 1.2", []))
+        self.assertEqual(guard.scan_public("see SecretProj", ["secretproj"]), "secretproj")
+        hit = guard.scan_public("contact " + EMAIL, [])
+        self.assertIsNotNone(hit)
+        self.assertNotIn(EMAIL, hit)
+        for text in (TWELVE_DIGITS, COMMENT_LINK, ARN, SLACK_ID, INSTANCE_ID,
+                     INSTANCE_ID.upper()):
+            with self.subTest(text=text):
+                self.assertIsNotNone(guard.scan_public("x %s y" % text, []))
+
+    def test_email_search_agrees_with_pattern_and_is_linear(self):
+        email = guard.PUBLIC_PATTERNS[3]
+        for text in (EMAIL, "a@b.c", "x a@b y", "@b.c", "a@b", "a@.c", "a.@b.c", "pkg@1.2",
+                     "a" * 50 + "@" + "b" * 50, "no at sign here", "+@-.x", "a@b-c.d"):
+            with self.subTest(text=text):
+                expected = re.search(email, text, re.IGNORECASE) is not None
+                self.assertEqual(guard.scan_public(text, []) == email, expected)
+        started = time.monotonic()
+        self.assertIsNone(guard.scan_public("a" * 300000, []))
+        self.assertLess(time.monotonic() - started, 10)  # the plain pattern needs minutes
+
+
+class DryRunTests(GuardCase):
+    def test_dry_run_logs_and_denies(self):
+        cfg = self.make_cfg(dry_run=True)
+        b = self.body("Dry run body\n<!-- inspector-key: k -->\n")
+        command = "gh issue create -R o/pub --title t --body-file %s --label proposal" % b
+        allowed, reason = self.bash(command, cfg=cfg)
+        self.assertFalse(allowed)
+        self.assertIn("dry run", reason)
+        self.assertTrue(self.bash("gh issue view 5 -R o/pub", cfg=cfg)[0])
+        allowed, reason = self.bash("gh issue create -R o/pub --title t --body x "
+                                    "--label autonomous", cfg=cfg)
+        self.assertFalse(allowed)
+        self.assertNotIn("dry run", reason)
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        secret = os.path.join(other.name, "secret.md")
+        with open(secret, "w", encoding="utf-8") as fh:
+            fh.write("do not copy me\n")
+        self.assertFalse(self.bash("gh issue comment 5 -R o/pub --body-file %s" % secret,
+                                   cfg=cfg)[0])
+        with open(os.path.join(self.w, "guard-dry-run.log"), encoding="utf-8") as fh:
+            entries = [json.loads(line) for line in fh]
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[0]["command"], command)
+        self.assertEqual(entries[0]["body_files"], {b: "Dry run body\n<!-- inspector-key: k -->\n"})
+        self.assertIn("allowed", entries[0]["verdict"])
+        self.assertIn("autonomous", entries[1]["verdict"])
+        self.assertEqual(entries[2]["body_files"], {})
+        self.assertNotIn("do not copy me", json.dumps(entries))
+
+
+class HookTests(GuardCase):
+    def write_cfg(self, **changes):
+        data = dict(write_dirs=[self.w], write_repos=["o/pub"], public_repos=["o/pub"],
+                    deny_patterns=[], allowed_labels=["proposal"], dry_run=False)
+        data.update(changes)
+        path = os.path.join(self.w, "guard.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        return path
+
+    def run_hook(self, stdin, cfg_path=None, args=None):
+        argv = [sys.executable, "-I", "-B", HOOK]
+        argv += args if args is not None else [cfg_path or self.write_cfg()]
+        return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
+
+    def payload(self, tool, tool_input):
+        return json.dumps({"session_id": "s", "hook_event_name": "PreToolUse",
+                           "tool_name": tool, "tool_input": tool_input, "cwd": self.w})
+
+    def assertDenyJson(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(set(out), {"hookSpecificOutput"})
+        spec = out["hookSpecificOutput"]
+        self.assertEqual(set(spec), {"hookEventName", "permissionDecision",
+                                     "permissionDecisionReason"})
+        self.assertEqual(spec["hookEventName"], "PreToolUse")
+        self.assertEqual(spec["permissionDecision"], "deny")
+        self.assertTrue(spec["permissionDecisionReason"])
+        return spec["permissionDecisionReason"]
+
+    def read_log(self):
+        with open(os.path.join(self.w, "guard.log"), encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh]
+
+    def test_hook_entry_fails_closed_on_bad_json(self):
+        self.assertDenyJson(self.run_hook("not json"))
+        self.assertDenyJson(self.run_hook(json.dumps(["Bash"])))
+        missing = os.path.join(self.w, "missing.json")
+        self.assertDenyJson(self.run_hook(self.payload("Bash", {"command": "ls"}), missing))
+        self.assertDenyJson(self.run_hook(self.payload("Bash", {"command": "ls"}), args=[]))
+
+    def test_hook_prints_deny_json_or_nothing(self):
+        allow = self.run_hook(self.payload("Bash", {"command": "ls -la"}))
+        self.assertEqual((allow.returncode, allow.stdout), (0, ""))
+        reason = self.assertDenyJson(self.run_hook(self.payload("Bash",
+                                                                {"command": "git push"})))
+        self.assertIn("git push", reason)
+        self.assertDenyJson(self.run_hook(self.payload("Write", {"file_path": "/etc/x",
+                                                                 "content": "x"})))
+
+    def test_hook_logs_each_decision(self):
+        long_command = "echo " + "a" * 600
+        self.run_hook(self.payload("Bash", {"command": long_command}))
+        self.run_hook(self.payload("Bash", {"command": "gh pr merge 1"}))
+        self.run_hook(self.payload("Write", {"file_path": os.path.join(self.w, "x.md"),
+                                             "content": "SECRET CONTENT"}))
+        entries = self.read_log()
+        self.assertEqual(len(entries), 3)
+        for entry in entries:
+            self.assertEqual(set(entry), {"time", "tool", "allow", "reason", "subject"})
+            self.assertTrue(entry["time"].endswith("Z"))
+        self.assertEqual((entries[0]["tool"], entries[0]["allow"]), ("Bash", True))
+        self.assertEqual(entries[0]["subject"], long_command[:500])
+        self.assertFalse(entries[1]["allow"])
+        self.assertIn("gh pr merge", entries[1]["reason"])
+        self.assertEqual(entries[2]["subject"], os.path.join(self.w, "x.md"))
+        with open(os.path.join(self.w, "guard.log"), encoding="utf-8") as fh:
+            self.assertNotIn("SECRET CONTENT", fh.read())
+
+    def test_hook_log_failure_keeps_decision(self):
+        os.mkdir(os.path.join(self.w, "guard.log"))
+        allow = self.run_hook(self.payload("Bash", {"command": "ls"}))
+        self.assertEqual((allow.returncode, allow.stdout), (0, ""))
+        self.assertDenyJson(self.run_hook(self.payload("Bash", {"command": "git push"})))
+
+
+if __name__ == "__main__":
+    unittest.main()
