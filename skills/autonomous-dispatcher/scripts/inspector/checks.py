@@ -142,22 +142,23 @@ def dispatcher_findings(project, crontab_text, tick_tail, tick_mtime, now,
 
     tail_lines = tick_tail.splitlines()
     completes = [i for i, l in enumerate(tail_lines) if _TICK_COMPLETE.match(l)]
+    if not completes:
+        finding("tick_stale", "Dispatcher tick never completes", "no-complete")
+        return out
     ages = []
     if tick_mtime < cutoff:
         ages.append(now_utc - tick_mtime)
-    if completes:
-        m = _TICK_COMPLETE.match(tail_lines[completes[-1]])
-        done = _tick_time(now_utc, tuple(int(g) for g in m.groups()))
-        if done < cutoff:
-            ages.append(now_utc - done)
+    m = _TICK_COMPLETE.match(tail_lines[completes[-1]])
+    done = _tick_time(now_utc, tuple(int(g) for g in m.groups()))
+    if done < cutoff:
+        ages.append(now_utc - done)
     if ages:
         minutes = int(max(ages).total_seconds() // 60)
         finding("tick_stale", "Dispatcher tick is stale", str(minutes))
 
-    if completes:
-        start = completes[-2] + 1 if len(completes) > 1 else 0
-        for l in tail_lines[start:completes[-1]]:
-            if _TICK_ERROR.search(l):
-                finding("tick_error", "Dispatcher tick logged an error", _cut(l.strip()))
-                break
+    start = completes[-2] + 1 if len(completes) > 1 else 0
+    for l in tail_lines[start:completes[-1]]:
+        if _TICK_ERROR.search(l):
+            finding("tick_error", "Dispatcher tick logged an error", _cut(l.strip()))
+            break
     return out

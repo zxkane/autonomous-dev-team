@@ -1,0 +1,12 @@
+[dispatcher-tick] 08:00:01 Starting tick
+[dispatcher-tick] 08:00:02 ERROR: old failure from an earlier tick
+[dispatcher-tick] 08:00:09 Tick complete. Dispatched: <none>
+[dispatcher-tick] 08:15:01 Starting tick
+[dispatcher-tick] 08:15:05 Scanning issues
+[dispatcher-tick] 08:15:09 Tick complete. Dispatched: 7
+[dispatcher-tick] 08:30:01 Starting tick
+[dispatcher-tick] 08:30:03 ERROR: gh api rate limited
+[dispatcher-tick] 08:30:04 FATAL: second problem
+[dispatcher-tick] 08:30:09 Tick complete. Dispatched: <none>
+[dispatcher-tick] 08:45:01 Starting tick
+[dispatcher-tick] 08:45:02 ERROR: tick still running, not complete yet

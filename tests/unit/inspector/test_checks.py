@@ -97,7 +97,7 @@ class DispatcherTests(unittest.TestCase):
     def run_checks(self, now, mtime, tail=None, cron=None):
         return {f.key: f for f in checks.dispatcher_findings(
             PROJECT, self.CRON if cron is None else cron,
-            fixture("tick.log") if tail is None else tail, mtime, now, 15)}
+            fixture("tick-log.txt") if tail is None else tail, mtime, now, 15)}
 
     def test_cron_line_commented_out_counts_as_missing(self):
         got = self.run_checks(at(8, 50), at(8, 46), cron="# DISABLED " + self.CRON)
@@ -125,6 +125,12 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual([f.key for f in found], ["dispatcher:demo:tick_stale"])
         self.assertEqual(found[0].detail, "missing")
 
+    def test_tail_without_tick_complete_is_reported_despite_fresh_mtime(self):
+        now = at(8, 50)
+        for tail in ("[dispatcher-tick] 08:49:01 Starting tick\n", ""):
+            got = self.run_checks(now, at(8, 49), tail)
+            self.assertEqual(got["dispatcher:demo:tick_stale"].detail, "no-complete")
+
     def test_tick_error_only_from_last_complete_tick(self):
         got = self.run_checks(at(8, 44), at(8, 43))
         err = got["dispatcher:demo:tick_error"]
@@ -132,7 +138,7 @@ class DispatcherTests(unittest.TestCase):
         self.assertNotIn("dispatcher:demo:tick_stale", got)
         # errors before the previous complete tick (08:00) or after the last one
         # (08:45) are not reported once the last tick's own errors are gone
-        tail = "\n".join(l for l in fixture("tick.log").splitlines()
+        tail = "\n".join(l for l in fixture("tick-log.txt").splitlines()
                          if " 08:30:03 " not in l and " 08:30:04 " not in l)
         self.assertNotIn("dispatcher:demo:tick_error", self.run_checks(at(8, 44), at(8, 43), tail))
 
