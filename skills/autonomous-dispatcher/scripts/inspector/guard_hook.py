@@ -47,7 +47,7 @@ def _subject(tool_input):
 
 def main(argv):
     cfg, tool, subject = None, "", ""
-    token = os.environ.get("GH_TOKEN", "")
+    token = os.environ.get("GH_TOKEN", "").strip()
     secrets = (token,) if token else ()
     try:
         if guard is None:
