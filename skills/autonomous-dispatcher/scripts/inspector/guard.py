@@ -103,6 +103,13 @@ _SHELL_FLAGS = {"--login", "--noprofile", "--norc", "--posix", "--noediting",
 _SHELL_VALUE_OPTIONS = {"--rcfile", "--init-file"}
 _PRIVILEGE = {"sudo", "su", "doas"}
 _DUMPERS = {"printenv", "set", "export", "declare", "typeset", "compgen"}
+_XARGS_SHORT_FLAGS = "0prtxo"
+_XARGS_SHORT_VALUES = "adEILnPs"  # -e, -i, -l take an optional attached value
+_XARGS_LONG_VALUES = {"--arg-file", "--delimiter", "--max-args", "--max-procs",
+                      "--max-chars", "--process-slot-var"}
+_XARGS_LONG_OPTIONAL = {"--eof", "--max-lines"}  # --replace is handled on its own
+_XARGS_LONG_FLAGS = {"--null", "--interactive", "--no-run-if-empty", "--verbose",
+                     "--exit", "--open-tty", "--show-limits", "--help", "--version"}
 
 _GH_READS = {
     "issue": {"view", "list"},
@@ -848,8 +855,11 @@ def _find_command(words):
         if _ASSIGNMENT.match(word) or word in _KEYWORDS:
             i += 1
             continue
+        if word in ("for", "select") and words[i + 2:i + 3] == ["do"]:
+            i += 3  # `for NAME do COMMAND`: bash needs no `;` before do
+            continue
         if word in _NO_COMMAND_KEYWORDS:
-            return None
+            return None  # `for NAME in WORDS`, `case WORD in PATTERN`: data only
         if word == "function":
             i += 2
             continue
@@ -967,20 +977,17 @@ def _unwrap_xargs(words, i):
             break
         if word.startswith("--"):
             option, eq, value = word.partition("=")
-            if option in ("--arg-file", "--delimiter", "--max-args", "--max-procs",
-                          "--max-chars", "--process-slot-var"):
+            if option in _XARGS_LONG_VALUES:
                 i += 0 if eq else 1
             elif option == "--replace":
                 replace = value if eq else "{}"
-            elif option not in ("--eof", "--max-lines") and (eq or option not in (
-                    "--null", "--interactive", "--no-run-if-empty", "--verbose", "--exit",
-                    "--open-tty", "--show-limits", "--help", "--version")):
+            elif option not in _XARGS_LONG_OPTIONAL and (eq or option not in _XARGS_LONG_FLAGS):
                 raise _Deny(_WRAPPER_OPTION % ("xargs", word))
             continue
         for k, ch in enumerate(word[1:], 1):
-            if ch in "0prtxo":
+            if ch in _XARGS_SHORT_FLAGS:
                 continue
-            if ch in "adEILnPs":  # the value is the rest of the word or the next word
+            if ch in _XARGS_SHORT_VALUES:  # the value is the rest of the word or the next word
                 value = word[k + 1:]
                 if not value:
                     value = words[i] if i < len(words) else ""
@@ -1016,7 +1023,7 @@ def _judge_nested_shell(name, args, ctx, depth):
             else:
                 raise _Deny(_WRAPPER_OPTION % (name, arg))
             continue
-        if arg[0] in "-+" and len(arg) > 1:
+        if arg[:1] in ("-", "+") and len(arg) > 1:
             letters = arg[1:]
             command_mode = command_mode or "c" in letters
             read_stdin = read_stdin or "s" in letters

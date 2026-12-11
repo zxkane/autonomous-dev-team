@@ -353,6 +353,7 @@ class ShellParsingTests(GuardCase):
             ("bash -s < commands.txt", False),
             ("bash <<'EOF'\necho ok\nEOF", False),
             ("bash ./run-tests.sh", True),
+            ("bash '' x", True),
             ("trap 'gh pr merge 1' EXIT", False),
             ("trap 'rm -f x' EXIT; echo ok", True),
             ("trap - EXIT", True),
@@ -479,6 +480,10 @@ class ShellParsingTests(GuardCase):
         self.check([
             ("if [ -f x ]; then gh pr merge 1; fi", False),
             ("for f in *.md; do cat \"$f\"; done", True),
+            ("for x do git push; done", False),
+            ("select x do git push; done", False),
+            ("for x; do echo \"$x\"; done", True),
+            ("for x in a do b; do echo \"$x\"; done", True),
             ("while read -r l; do echo \"$l\"; done < x", True),
             ("case \"$x\" in a|b) echo y;; *) echo z;; esac", True),
             ("{ echo a; gh pr merge 1; } > out.txt", False),
