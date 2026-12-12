@@ -483,13 +483,18 @@ class PromptTests(unittest.TestCase):
                 "A guard checks every command. If it denies one, do not try to reach the same "
                 "effect another way. When the reason names a form to use instead, you may run "
                 "the command once more in that form. When a denied command only reads and "
-                "the action can be done without it, skip that step and carry on; otherwise, "
-                "or when a `gh issue create`, `gh issue edit` or `gh issue comment` is "
-                "denied, say so in your final message and stop."):
+                "the action can be done without it, skip that step and carry on; otherwise "
+                "— including a `gh issue create`, `gh issue edit` or `gh issue comment` that "
+                "is denied with no form named, or still denied after its one retry — say so "
+                "in your final message and stop."):
             self.assertIn(rule.replace("$workdir", "/work/d"), text)
         self.assertNotIn("do not retry it in another form", text)
         # A denied read no longer ends the session by itself (F6).
         self.assertNotIn("in that form; otherwise say so", text)
+        # A denied write may take its one retry in the form the reason names (a
+        # create without a label is told to add --label proposal).
+        self.assertNotIn("or when a `gh issue create`, `gh issue edit` or `gh issue comment` "
+                         "is denied, say so", text)
 
     def test_prompt_covers_the_unattended_conventions(self):
         text = self.render()
