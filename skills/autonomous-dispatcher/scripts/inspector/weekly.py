@@ -39,8 +39,9 @@ LOG_FILE = os.path.join("logs", "weekly.log")
 PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "weekly.md")
 SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # {days} is limits.proposal_expiry_days. Reopening alone would not help: expiry
-# counts from the latest review marker, so only leaving the proposal labels
-# (for autonomous) keeps the issue out of the next weekly run's expiry.
+# counts from the latest review marker or body edit, so only leaving the
+# proposal labels (for autonomous) keeps the issue out of the next weekly run's
+# expiry.
 EXPIRY_COMMENT = ("No owner response in {days} days; closed by the inspector. "
                   "To go ahead, reopen it and replace its proposal or proposal-reviewed "
                   "label with autonomous.")
@@ -103,14 +104,25 @@ def _repos(cfg) -> List[str]:
 # -- expiry ------------------------------------------------------------------
 
 
+def _expiry_start(reviewed: Optional[datetime.datetime], st) -> Optional[datetime.datetime]:
+    """When an issue's expiry period starts: the later of its latest review
+    marker (`reviewed`; its creation when it has none) and its latest body
+    edit. None when it has neither time."""
+    times = [t for t in (reviewed or st.created_at, st.last_edited_at) if t is not None]
+    return max(times) if times else None
+
+
 def expire(cfg, deps: Deps, state: State, now: datetime.datetime, *,
            dry_run: bool = False) -> List[str]:
     """Close the open proposals nobody answered for the whole expiry period.
 
     Returns the refs it closed (in a dry run: would close, with no write). It
     acts only on an issue that is open, carries a proposal label and none of
-    the pipeline labels; the age counts from the latest review marker of the
-    app, or from the issue's creation when there is none."""
+    the pipeline labels. The age counts from the later of the app's latest
+    review marker (or the issue's creation when there is none) and the latest
+    body edit: any edit restarts the period, so an edited body waiting for its
+    re-review is not closed, and one whose re-review never succeeds expires
+    once the period after the edit has passed."""
     gh, login = GitHub(deps.runner), cfg.session_app.login
     limit = datetime.timedelta(days=cfg.limits.proposal_expiry_days)
     closed: List[str] = []
@@ -129,8 +141,8 @@ def expire(cfg, deps: Deps, state: State, now: datetime.datetime, *,
                 if (st.state != "OPEN" or not labels & set(proposals.OPEN_PROPOSAL_LABELS)
                         or labels & set(proposals.PIPELINE_LABELS)):
                     continue
-                reviewed = proposals.last_review_at(gh, repo, number, login) or st.created_at
-                if reviewed is None or now - reviewed < limit:
+                start = _expiry_start(proposals.last_review_at(gh, repo, number, login), st)
+                if start is None or now - start < limit:
                     continue
                 if not dry_run:
                     gh.close_not_planned(repo, number, EXPIRY_COMMENT.format(

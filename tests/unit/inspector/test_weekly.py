@@ -448,12 +448,13 @@ class OtherMetricsTests(WeeklyCase):
 
 class ExpireTests(WeeklyCase):
     def proposal(self, number, labels=("proposal",), marker_days=None, created_days=20,
-                 repo=ALPHA, state_="OPEN", marker_hours=0):
+                 repo=ALPHA, state_="OPEN", marker_hours=0, edited_days=None):
         self.world.marked.setdefault(repo, []).append({
             "number": number, "author": {"login": "app/example-app"},
             "body": "b\n<!-- inspector-key: ci:%s:K%d -->" % (repo, number)})
         self.world.status[(repo, number)] = status(
-            labels, state=state_, created=at(created_days))
+            labels, state=state_, created=at(created_days),
+            edited=None if edited_days is None else at(edited_days))
         if marker_days is not None:
             self.world.comments[(repo, number)] = [bot_comment(
                 PASS2, at(marker_days, marker_hours))]
@@ -489,6 +490,19 @@ class ExpireTests(WeeklyCase):
         self.assertEqual(state.findings["ci:%s:K20" % ALPHA].status_changed, NOW)
         self.assertEqual(state.findings["cveissue:%s" % ALPHA].status, "expired")
         self.assertEqual(state.findings["ci:%s:K21" % ALPHA].status, "active")
+
+    def test_a_body_edit_restarts_the_expiry_window(self):
+        # P11: an edited body waits for its re-review. The window counts from
+        # the later of the latest review marker (the creation without one) and
+        # the latest body edit.
+        self.proposal(20, marker_days=15, edited_days=3)  # a change request: kept
+        self.proposal(21, marker_days=15, edited_days=15)  # closed
+        self.proposal(22, marker_days=None, created_days=20, edited_days=3)  # kept
+        self.proposal(23, marker_days=20, edited_days=15)  # its re-review never came: closed
+        self.proposal(24, marker_days=3, edited_days=15)  # reviewed after the edit: kept
+        closed = weekly.expire(self.cfg, self.deps(), State(), NOW)
+        self.assertEqual(sorted(closed), ["%s#21" % ALPHA, "%s#23" % ALPHA])
+        self.assertEqual(sorted(n for _, n, _ in self.world.closes), [21, 23])
 
     def test_a_marker_whose_time_cannot_be_read_is_skipped(self):
         # P23: the timed marker decides, and nothing raises.
