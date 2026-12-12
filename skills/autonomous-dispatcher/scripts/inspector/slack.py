@@ -2,13 +2,13 @@
 import json
 import logging
 import urllib.request
-from typing import Callable, Set
+from typing import Callable
 
 POST_URL = "https://slack.com/api/chat.postMessage"
 POST_TIMEOUT = 30
 TOKEN_TIMEOUT = 60
 
-_SECRETS = set()  # type: Set[str]
+_SECRETS: "set[str]" = set()
 
 
 class SlackError(Exception):
