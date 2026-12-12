@@ -19,6 +19,10 @@ EMAIL = "someone" + "@" + "example.com"
 COMMENT_LINK = "https://github.com/o/pub/issues/5#issue" + "comment-123"
 ARN = "arn:aws:iam::" + TWELVE_DIGITS + ":role/x"
 SLACK_ID = "C" + "0" + "ABCD1234"
+# A private channel's and a direct message's ID, and every Slack ID shape together.
+SLACK_PRIVATE_ID = "G" + "0" + "1A2B3C4D5"
+SLACK_DM_ID = "D" + "0" + "ABCD123456"
+SLACK_IDS = (SLACK_ID, SLACK_PRIVATE_ID, SLACK_DM_ID)
 INSTANCE_ID = "i-" + "0abcd1234ef"
 CODEX_COMMAND = ("bash -c 'source ~/.bash_aliases && codex exec --skip-git-repo-check "
                  "-s read-only \"$(cat {w}/codex-prompt.md)\" < /dev/null'")
@@ -151,7 +155,7 @@ class GhWriteTests(GuardCase):
 
     def test_public_body_with_deny_pattern_denied(self):
         cases = ["see SecretProj notes", TWELVE_DIGITS, EMAIL, COMMENT_LINK, ARN,
-                 "posted in " + SLACK_ID, "host " + INSTANCE_ID]
+                 "host " + INSTANCE_ID] + ["posted in " + slack_id for slack_id in SLACK_IDS]
         for text in cases:
             with self.subTest(text=text):
                 b = self.body("Body\n%s\n" % text)
@@ -173,9 +177,10 @@ class GhWriteTests(GuardCase):
             ("gh issue comment 5 -R o/pub --body 'see %s'" % JOB_URL, True),
             ("gh issue comment 5 -R o/pub --body 'see %s'" % JOB_URL_12, True),
         ])
-        for text in (USER_EMAIL, DIGIT_EMAIL, TWELVE_DIGITS, SLACK_ID,
+        for text in (USER_EMAIL, DIGIT_EMAIL, TWELVE_DIGITS,
                      "s3://bucket/runs/" + TWELVE_DIGITS, "see /job/" + TWELVE_DIGITS,
-                     "https://github.com/o/secretproj/actions/runs/123") + ACTIONS_URLS_WITH_ID:
+                     "https://github.com/o/secretproj/actions/runs/123") + SLACK_IDS + \
+                ACTIONS_URLS_WITH_ID:
             with self.subTest(text=text):
                 reason = self.denied("gh issue comment 5 -R o/pub --body 'x %s'" % text)
                 self.assertIn("public", reason)
@@ -2551,18 +2556,19 @@ class ConfigAndScanTests(GuardCase):
         hit = guard.scan_public("contact " + EMAIL, [])
         self.assertIsNotNone(hit)
         self.assertNotIn(EMAIL, hit)
-        for text in (TWELVE_DIGITS, COMMENT_LINK, ARN, SLACK_ID, INSTANCE_ID,
+        for text in (TWELVE_DIGITS, COMMENT_LINK, ARN, INSTANCE_ID,
                      INSTANCE_ID.upper(), USER_EMAIL, DIGIT_EMAIL, "AWSLogs/%s/" % TWELVE_DIGITS,
                      "/run/" + TWELVE_DIGITS, "/runs/" + TWELVE_DIGITS, "/jobs/" + TWELVE_DIGITS,
                      "s3://bucket/runs/" + TWELVE_DIGITS, "see /job/" + TWELVE_DIGITS,
                      JOB_URL_12 + " for " + TWELVE_DIGITS,
-                     "https://github.com/o/%s/actions/runs/1" % INSTANCE_ID) + ACTIONS_URLS_WITH_ID:
+                     "https://github.com/o/%s/actions/runs/1" % INSTANCE_ID) + SLACK_IDS + \
+                ACTIONS_URLS_WITH_ID:
             with self.subTest(text=text):
                 self.assertIsNotNone(guard.scan_public("x %s y" % text, []))
         for text in ("pkg@1.2.3", "actions/checkout@v4.1.0", "@types/node@20.1.0", JOB_URL,
                      JOB_URL_12, JOB_URL_12.upper(), JOB_URL_12.split("/job/")[0],
-                     JOB_URL_12.replace("/job/", "/attempts/2/jobs/"), LOWER_HEX,
-                     SLACK_ID.lower()):
+                     JOB_URL_12.replace("/job/", "/attempts/2/jobs/"), LOWER_HEX) + \
+                tuple(slack_id.lower() for slack_id in SLACK_IDS):
             with self.subTest(text=text):
                 self.assertIsNone(guard.scan_public("x %s y" % text, []))
         # Only the account-ID search rewrites Actions URLs; deny_patterns see the original.
@@ -2608,11 +2614,15 @@ class NextToCjkTests(GuardCase):
             for text in next_to_cjk(sample):
                 with self.subTest(pattern=pattern, text=text):
                     self.assertIsNotNone(re.search(pattern, text, flags))
+        for sample in SLACK_IDS:  # private-channel and direct-message IDs too
+            for text in next_to_cjk(sample):
+                with self.subTest(text=text):
+                    self.assertIsNotNone(re.search(guard.PUBLIC_PATTERNS[4], text))
 
     def test_scan_public_finds_details_next_to_cjk(self):
         for sample in (COMMENT_ID, COMMENT_LINK, TWELVE_DIGITS, ARN, EMAIL, USER_EMAIL,
-                       DIGIT_EMAIL, SLACK_ID, INSTANCE_ID, INSTANCE_ID.upper(),
-                       "AWSLogs/%s/" % TWELVE_DIGITS) + ACTIONS_URLS_WITH_ID:
+                       DIGIT_EMAIL, INSTANCE_ID, INSTANCE_ID.upper(),
+                       "AWSLogs/%s/" % TWELVE_DIGITS) + SLACK_IDS + ACTIONS_URLS_WITH_ID:
             spaced = guard.scan_public("x %s y" % sample, [])
             self.assertIsNotNone(spaced, sample)
             for text in next_to_cjk(sample):
@@ -2623,7 +2633,8 @@ class NextToCjkTests(GuardCase):
         # R24: Slack IDs are upper case only; R24b: Actions run and job IDs are
         # not account IDs; an e-mail needs an alphabetic top-level domain.
         for sample in (JOB_URL, JOB_URL_12, JOB_URL_12.upper(), JOB_URL_12.split("/job/")[0],
-                       LOWER_HEX, SLACK_ID.lower(), "pkg@1.2.3", "actions/checkout@v4.1.0"):
+                       LOWER_HEX, "pkg@1.2.3", "actions/checkout@v4.1.0") + \
+                tuple(slack_id.lower() for slack_id in SLACK_IDS):
             for text in next_to_cjk(sample):
                 with self.subTest(text=text):
                     self.assertIsNone(guard.scan_public(text, []))
@@ -2665,7 +2676,7 @@ class NextToCjkTests(GuardCase):
                         self.assertNotIn(text, reason)
 
     def test_gh_write_to_public_repo_denies_details_next_to_cjk(self):
-        for sample in (TWELVE_DIGITS, EMAIL, SLACK_ID, INSTANCE_ID):
+        for sample in (TWELVE_DIGITS, EMAIL, INSTANCE_ID) + SLACK_IDS:
             for wrapped in next_to_cjk(sample):
                 with self.subTest(text=wrapped):
                     reason = self.denied("gh issue comment 5 -R o/pub --body 'see %s'"

@@ -173,8 +173,9 @@ PUBLIC_PATTERNS = (
     r"arn:aws[\w-]*:[^\s]*:\d{12}:",
     # not pkg@1.2.3 or action@v4.1.0
     r"[\w.+-]+@[a-z0-9][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}" + _AFTER,
-    # upper case only: c0ffee1234 is a short commit SHA
-    _BEFORE + r"[CUW]0[A-Z0-9]{8,10}" + _AFTER,
+    # Slack channel (C, and G for a private one), direct-message (D) and user
+    # (U, W) IDs; upper case only: c0ffee1234 is a short commit SHA
+    _BEFORE + r"[CDGUW]0[A-Z0-9]{8,10}" + _AFTER,
     _BEFORE + r"i-[0-9a-f]{8,17}" + _AFTER,
 )
 _ACCOUNT_ID = PUBLIC_PATTERNS[1]
