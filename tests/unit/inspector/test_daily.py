@@ -551,6 +551,42 @@ class ProposalTests(DailyCase):
         self.run_daily()
         self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
 
+    def _update_goes_hands_off(self, during_session):
+        """An update of #30 for an advisory posted earlier; `during_session` is
+        #30's status from the update session on. The session folds nothing."""
+        with open(os.path.join(HERE, "fixtures", "osv.json"), encoding="utf-8") as fh:
+            self.world.osv_reports["alpha"] = json.load(fh)
+        ts = NOW - datetime.timedelta(days=2)
+
+        def rec(kind, issue=None):
+            return Record(kind=kind, project="alpha", repo=ALPHA, status="active",
+                          first_seen=ts, last_seen=ts, status_changed=ts, posted=True,
+                          issue=issue)
+
+        StateStore(self.state_dir).save(State({
+            "cveissue:" + ALPHA: rec("cveissue", "%s#30" % ALPHA),
+            "cve:%s:CVE-2099-0001" % ALPHA: rec("cve")}))
+        self.world.status[(ALPHA, 30)] = status(("proposal-reviewed",))
+        self.world.on_session = lambda world, sess: world.status.__setitem__(
+            (ALPHA, 30), during_session)
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
+        # No 提案未更新，明天重试 (no later run retries this update), no other
+        # line, no failed attempt, and no label change after the session.
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.state().attempts, {})
+        self.assertEqual([e[1:] for e in self.world.edits],
+                         [(ALPHA, 30, ["proposal"], ["proposal-reviewed"])])  # begin_update's
+        self.assertIsNone(self.state().findings["cve:%s:CVE-2099-0001" % ALPHA].issue)
+        self.assertTrue(self.runs()[-1]["ok"])
+
+    def test_update_whose_issue_enters_the_pipeline_during_the_session_is_left_alone(self):
+        # P21: as F1's hands-off for a review.
+        self._update_goes_hands_off(status(("proposal", "autonomous")))
+
+    def test_update_whose_issue_is_closed_during_the_session_is_left_alone(self):
+        self._update_goes_hands_off(status(("proposal",), state="CLOSED", reason="NOT_PLANNED"))
+
     def test_mint_failure_before_an_update_changes_no_label(self):
         self._seed_cve_issue(status(("proposal-reviewed",)))
         self.world.mint_ok = False

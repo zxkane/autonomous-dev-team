@@ -294,20 +294,26 @@ class ProposalRunner:
             proposals.record_created(state, action, ref, self.now, cfg.timezone, body=body)
             out.created_refs.append(ref)
         elif action.kind == "update":
-            out.acted.extend(action.findings)
             if self._update_verified(action):
+                out.acted.extend(action.findings)
                 proposals.record_updated(state, action, "%s#%d" % (action.repo, number))
                 out.updated += 1
             else:
                 # Nothing was folded. Still let apply_review restore the label,
-                # but its outcome does not count.
-                stuck = proposals.record_failure(state, action.key, limit)
-                out.states[action.key] = "update-stuck" if stuck else "update-retry"
+                # but its outcome does not count. A hands-off issue (closed, or
+                # in the pipeline) gets nothing, as below: no line and no failed
+                # attempt, since no later run retries this update.
                 try:
-                    proposals.apply_review(self.gh, action.repo, number, login)
+                    review = proposals.apply_review(self.gh, action.repo, number, login)
                 except GhError as exc:
                     logger.warning("cannot restore the label of %s#%d: %s", action.repo,
                                    number, error_text(exc))
+                    review = None
+                if review == "hands-off":
+                    return
+                out.acted.extend(action.findings)
+                stuck = proposals.record_failure(state, action.key, limit)
+                out.states[action.key] = "update-stuck" if stuck else "update-retry"
                 return
         try:
             review = proposals.apply_review(self.gh, action.repo, number, login)
