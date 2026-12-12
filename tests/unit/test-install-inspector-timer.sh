@@ -33,14 +33,16 @@ export HOME="$TMPDIR_T/home"
 mkdir -p "$HOME" "$TMPDIR_T/bin"
 export FAKE_CRONTAB_FILE="$TMPDIR_T/crontab.table"
 export FAKE_CRONTAB_WRITES="$TMPDIR_T/crontab.writes"
-unset FAKE_CRONTAB_FAIL FAKE_CRONTAB_FAIL_AFTER_WRITE
+unset FAKE_CRONTAB_FAIL FAKE_CRONTAB_FAIL_AFTER_WRITE FAKE_CRONTAB_CHANGE_AFTER_READ
 
 # Fake crontab: `-l` prints the table (exit 1 and "no crontab for" when there
 # is none, or a different error when FAKE_CRONTAB_FAIL is set, or once a table
 # was written while FAKE_CRONTAB_FAIL_AFTER_WRITE is set); `crontab FILE`
 # installs FILE as the table and adds a line to FAKE_CRONTAB_WRITES. It first
 # lifts the file-size limit that TC-IIT-17 puts on the installer, so the table
-# is always read whole and only the installer's own writes are limited.
+# is always read whole and only the installer's own writes are limited. With
+# FAKE_CRONTAB_CHANGE_AFTER_READ set, the first `-l` that prints a table then
+# appends that line to it, as another writer would between two reads.
 cat > "$TMPDIR_T/bin/crontab" <<'FAKE'
 #!/bin/bash
 ulimit -S -f unlimited 2>/dev/null
@@ -55,6 +57,10 @@ if [[ "${1:-}" == "-l" ]]; then
     exit 1
   fi
   cat "$FAKE_CRONTAB_FILE"
+  if [[ -n "${FAKE_CRONTAB_CHANGE_AFTER_READ:-}" && ! -e "$FAKE_CRONTAB_FILE.changed" ]]; then
+    printf '%s\n' "$FAKE_CRONTAB_CHANGE_AFTER_READ" >> "$FAKE_CRONTAB_FILE"
+    : > "$FAKE_CRONTAB_FILE.changed"
+  fi
   exit 0
 fi
 printf '%s\n' "$1" >> "$FAKE_CRONTAB_WRITES"
@@ -300,6 +306,24 @@ cp "$TMPDIR_T/want.table" "$FAKE_CRONTAB_FILE"
 rm -f "$FAKE_CRONTAB_WRITES"
 limited_installer --job daily --schedule "0 1 * * *" --config "$CFG"
 refused "install, the final append fails" "$?" "$STAGE_ERR"
+
+echo "=== TC-IIT-18: a table that changes between the two reads is kept, not overwritten ==="
+CHANGED_ERR="crontab changed while installing; run again"
+CHANGE='15 4 * * * /usr/bin/true # added by another writer'
+reset_table
+printf '%s\n' '# mine' '0 3 * * * /usr/bin/true # adt-inspector:daily' > "$TMPDIR_T/start.table"
+{ cat "$TMPDIR_T/start.table"; printf '%s\n' "$CHANGE"; } > "$TMPDIR_T/want.table"
+export FAKE_CRONTAB_CHANGE_AFTER_READ="$CHANGE"
+cp "$TMPDIR_T/start.table" "$FAKE_CRONTAB_FILE"
+rm -f "$FAKE_CRONTAB_WRITES" "$FAKE_CRONTAB_FILE.changed"
+run_installer --job daily --schedule "0 1 * * *" --config "$CFG"
+refused "install" "$?" "$CHANGED_ERR"
+cp "$TMPDIR_T/start.table" "$FAKE_CRONTAB_FILE"
+rm -f "$FAKE_CRONTAB_WRITES" "$FAKE_CRONTAB_FILE.changed"
+run_installer --job daily --uninstall
+refused "uninstall" "$?" "$CHANGED_ERR"
+unset FAKE_CRONTAB_CHANGE_AFTER_READ
+rm -f "$FAKE_CRONTAB_FILE.changed"
 
 echo
 echo "Results: ${PASS} passed, ${FAIL} failed"

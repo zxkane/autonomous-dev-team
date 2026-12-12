@@ -13,10 +13,13 @@
 # the host's local time zone.
 #
 # Exit codes: 0 success (incl. nothing to do); 1 error. A failure before the
-# new table is written leaves the crontab unchanged. A failure of the
-# read-back after it exits 1 with the new table already installed, so the
-# job's line may already be in place: check `crontab -l`, or run the
-# installer again, which replaces that line.
+# new table is written leaves the crontab unchanged. Right before the write the
+# table is read again; if it changed since the first read, the run exits 1 and
+# writes nothing. A change between that check and the write is still lost, so
+# run one installer at a time. A failure of the read-back after the write exits
+# 1 with the new table already installed, so the job's line may already be in
+# place: check `crontab -l`, or run the installer again, which replaces that
+# line.
 
 set -uo pipefail
 
@@ -107,6 +110,16 @@ stage_failed() {
   die "cannot stage the new crontab in ${TMP}; the crontab is unchanged"
 }
 
+# write_crontab NEW — install NEW as the table, unless the table changed since
+# it was read into $TMP/current (another installer, a `crontab -e`): then exit 1
+# and write nothing. crontab has no compare-and-swap, so a change between this
+# check and the write is still lost; run one installer at a time.
+write_crontab() {
+  read_crontab "$TMP/again"
+  cmp -s "$TMP/current" "$TMP/again" || die "crontab changed while installing; run again"
+  crontab "$1" || die "cannot write the crontab"
+}
+
 if [[ "$UNINSTALL" == true ]]; then
   read_crontab "$TMP/current"
   drop_marker "$TMP/current" "$TMP/new" || stage_failed
@@ -114,7 +127,7 @@ if [[ "$UNINSTALL" == true ]]; then
     echo "install-inspector-timer.sh: no ${JOB} line in the crontab; nothing to remove"
     exit 0
   fi
-  crontab "$TMP/new" || die "cannot write the crontab"
+  write_crontab "$TMP/new"
   echo "install-inspector-timer.sh: removed the ${JOB} line"
   exit 0
 fi
@@ -161,7 +174,7 @@ LINE="${SCHEDULE} PATH=\$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin '${PYTHON3
 read_crontab "$TMP/current"
 drop_marker "$TMP/current" "$TMP/new" || stage_failed
 printf '%s\n' "$LINE" >>"$TMP/new" || stage_failed
-crontab "$TMP/new" || die "cannot write the crontab"
+write_crontab "$TMP/new"
 
 # Read it back: exactly one line carries the marker, and it is the one above.
 read_crontab "$TMP/after"
