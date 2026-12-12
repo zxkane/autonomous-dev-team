@@ -23,7 +23,7 @@ acts on the reply.
 
 In scope:
 
-- Daily checks: failing workflows on the default branch, `stalled` issues,
+- Daily checks: failing workflows on `main`, `stalled` issues,
   pipeline-state issues with no activity for a while, whether the dispatcher
   is ticking, high/critical vulnerabilities.
 - Weekly analysis over a 7-day window, plus at most three suggestions.
@@ -68,7 +68,7 @@ model only when something needs an issue. With no new finding it posts nothing.
 
 Checks per project:
 
-1. CI: the latest run of each workflow on the default branch that is still
+1. CI: the latest run of each workflow on `main` that is still
    failing. Workflow runs are retained for only a few days, so the finding key
    uses the workflow name, never a run id; otherwise the first failing run of a
    streak changes as old runs expire and the finding is re-sent.
@@ -81,9 +81,12 @@ Checks per project:
    lines carry a time of day but no date, so freshness uses the file's
    modification time and treats a `Tick complete` time later than "now" as
    belonging to the previous day.
-4. Vulnerabilities: the default branch is downloaded as a tarball into a
+4. Vulnerabilities: `main` is downloaded as a tarball into a
    scratch directory and scanned with a version-pinned, checksum-verified
    OSV-Scanner. The local checkout is never scanned or modified.
+
+Checks 1 and 4 read `main`, whatever a repository's default branch is; the
+default branch is not looked up.
 
 A failure to collect data for one repository (rate limit, server error,
 download failure) produces one "data read failed" line for that repository.
@@ -95,8 +98,8 @@ this run could not observe them.
 
 For each project over the last 7 days: merged PRs, completed pipeline issues,
 median time from `autonomous` label to merge, review rounds, retries and
-`stalled` counts with a failure-reason breakdown, default-branch CI failure
-rate, dependency-bot PR backlog, lower-severity vulnerabilities. For the host:
+`stalled` counts with a failure-reason breakdown, CI failure rate on `main`,
+dependency-bot PR backlog, lower-severity vulnerabilities. For the host:
 disk use, number of dispatcher state directories, leftover worktrees. Also how
 many daily runs succeeded last week, and counts and links for findings that
 were declined or expired but still apply.

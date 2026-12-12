@@ -96,7 +96,7 @@ Each entry of `projects`:
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `id` | string | required | Short name; unique. |
-| `repo` | string | required | `owner/name`; unique. |
+| `repo` | string | required | `owner/name`; unique. The inspector reads its `main` branch, whatever the repository's default branch is: CI runs, and the source it scans for vulnerabilities and gives to proposal sessions. |
 | `public` | bool | required | A public repo's issues and comments never name private projects. |
 | `local_dir` | path | required | Local checkout of the project; the weekly job lists its git worktrees. |
 | `tick_log` | path | required | The project's dispatcher tick log, read by the daily dispatcher check. |
