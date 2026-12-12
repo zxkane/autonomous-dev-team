@@ -37,6 +37,10 @@ LOWER_HEX = "c0" + "ffee1234"  # an abbreviated SHA, not a Slack ID (R24)
 JOB_URL = "https://github.com/o/pub/actions/runs/123/job/" + TWELVE_DIGITS
 JOB_URL_12 = "https://github.com/o/pub/actions/runs/%s/job/%s" % (TWELVE_DIGITS, TWELVE_DIGITS)
 DIGIT_EMAIL = "x" + "@" + "163.com"  # the first domain label starts with a digit (R24a)
+COMMENT_ID = "issue" + "comment-123"
+# Chinese, Japanese and Korean letters are word characters to \w and \b, so a
+# detail written right next to one must still be found (F2).
+CJK = ("中", "の", "한")
 # A 12-digit owner, repository name or attempt number in an Actions URL (R24b).
 ACTIONS_URLS_WITH_ID = (
     "https://github.com/%s/pub/actions/runs/1" % TWELVE_DIGITS,
@@ -62,6 +66,14 @@ READING = "changes how bash reads commands, which the guard cannot follow"
 SESSION_SHELL = "this session's shell is not bash; the guard can only judge bash commands"
 # A command the stubs of the differential grids record (R26, R27).
 MERGE = "gh pr merge 1"
+
+
+def next_to_cjk(text):
+    """text with each CJK letter directly before it, directly after it, and both."""
+    for c in CJK:
+        yield c + text
+        yield text + c
+        yield c + text + c
 
 
 class GuardCase(unittest.TestCase):
@@ -2553,6 +2565,88 @@ class ConfigAndScanTests(GuardCase):
         self.assertEqual(masked, "a *** b *** c *** d")
         self.assertEqual(guard.mask_tokens(text), "a *** b *** c %s d" % SESSION_SECRET)
         self.assertEqual(guard.mask_tokens("plain text"), "plain text")
+
+
+class NextToCjkTests(GuardCase):
+    """Private details and credentials written right next to CJK text (F2)."""
+    TOKENS = {**CREDENTIALS, "GitHub token": TOKEN, "fine-grained GitHub token":
+              FINE_GRAINED_TOKEN}
+
+    def test_each_builtin_pattern_matches_next_to_cjk(self):
+        samples = (COMMENT_ID, TWELVE_DIGITS, ARN, EMAIL, SLACK_ID, INSTANCE_ID)
+        self.assertEqual(len(samples), len(guard.PUBLIC_PATTERNS))
+        for pattern, sample in zip(guard.PUBLIC_PATTERNS, samples):
+            flags = 0 if pattern == guard.PUBLIC_PATTERNS[4] else re.IGNORECASE  # Slack IDs
+            for text in next_to_cjk(sample):
+                with self.subTest(pattern=pattern, text=text):
+                    self.assertIsNotNone(re.search(pattern, text, flags))
+
+    def test_scan_public_finds_details_next_to_cjk(self):
+        for sample in (COMMENT_ID, COMMENT_LINK, TWELVE_DIGITS, ARN, EMAIL, USER_EMAIL,
+                       DIGIT_EMAIL, SLACK_ID, INSTANCE_ID, INSTANCE_ID.upper(),
+                       "AWSLogs/%s/" % TWELVE_DIGITS) + ACTIONS_URLS_WITH_ID:
+            spaced = guard.scan_public("x %s y" % sample, [])
+            self.assertIsNotNone(spaced, sample)
+            for text in next_to_cjk(sample):
+                with self.subTest(text=text):
+                    self.assertEqual(guard.scan_public(text, []), spaced)
+
+    def test_scan_public_keeps_its_exceptions_next_to_cjk(self):
+        # R24: Slack IDs are upper case only; R24b: Actions run and job IDs are
+        # not account IDs; an e-mail needs an alphabetic top-level domain.
+        for sample in (JOB_URL, JOB_URL_12, JOB_URL_12.upper(), JOB_URL_12.split("/job/")[0],
+                       LOWER_HEX, SLACK_ID.lower(), "pkg@1.2.3", "actions/checkout@v4.1.0"):
+            for text in next_to_cjk(sample):
+                with self.subTest(text=text):
+                    self.assertIsNone(guard.scan_public(text, []))
+
+    def test_email_search_agrees_with_pattern_next_to_cjk(self):
+        email = guard.PUBLIC_PATTERNS[3]
+        for sample in (EMAIL, USER_EMAIL, DIGIT_EMAIL, "a@b.cd1", "a@b.c1", "pkg@1.2.3",
+                       "a" + "@" + "b.cd.e", "a" + "@" + "1.2.cd"):
+            for text in next_to_cjk(sample):
+                with self.subTest(text=text):
+                    expected = re.search(email, text, re.IGNORECASE) is not None
+                    self.assertEqual(guard.scan_public(text, []) == email, expected)
+
+    def test_mask_tokens_masks_tokens_and_credential_shapes_next_to_cjk(self):
+        for kind, text in self.TOKENS.items():
+            for c in CJK:
+                with self.subTest(kind=kind, cjk=c):
+                    self.assertEqual(guard.mask_tokens(c + text), c + "***")
+                    # A private key without its END line is masked to the end.
+                    self.assertTrue(guard.mask_tokens(text + c).startswith("***"))
+                    masked = guard.mask_tokens(c + text + c)
+                    self.assertTrue(masked.startswith(c + "***"), masked)
+                    self.assertNotIn(text, masked)
+        block = "-----BEGIN " + "RSA PRIVATE KEY-----\nSECRETBODY\n-----END " + \
+                "RSA PRIVATE KEY-----"
+        for c in CJK:
+            self.assertEqual(guard.mask_tokens(c + block + c), c + "***" + c)
+
+    def test_gh_write_denies_tokens_and_credential_shapes_next_to_cjk(self):
+        for kind, text in self.TOKENS.items():
+            expected = ("a GitHub token" if "GitHub" in kind
+                        else "what looks like a credential (%s)" % kind)
+            for wrapped in next_to_cjk(text):
+                for repo in ("o/priv", "o/pub"):
+                    with self.subTest(kind=kind, text=wrapped, repo=repo):
+                        reason = self.denied("gh issue comment 5 -R %s --body 'see %s'"
+                                             % (repo, wrapped))
+                        self.assertIn(expected, reason)
+                        self.assertNotIn(text, reason)
+
+    def test_gh_write_to_public_repo_denies_details_next_to_cjk(self):
+        for sample in (TWELVE_DIGITS, EMAIL, SLACK_ID, INSTANCE_ID):
+            for wrapped in next_to_cjk(sample):
+                with self.subTest(text=wrapped):
+                    reason = self.denied("gh issue comment 5 -R o/pub --body 'see %s'"
+                                         % wrapped)
+                    self.assertIn("private-detail pattern", reason)
+                    self.assertNotIn(sample, reason)
+            # Only public repositories are scanned for private details.
+            self.check([("gh issue comment 5 -R o/priv --body 'see %s'" % (CJK[0] + sample),
+                         True)])
 
 
 class DryRunTests(GuardCase):

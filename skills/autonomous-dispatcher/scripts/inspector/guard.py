@@ -136,6 +136,13 @@ RESERVED_MARKERS = (
     "Review process appears to have crashed",
 )
 
+# Where these patterns need a word boundary they use _BEFORE and _AFTER, not
+# \b: \w and \b count Chinese, Japanese and Korean letters as word characters,
+# so \b never holds between such a letter and an ID or a token written right
+# next to it. Only an ASCII letter or digit next to one blocks a match (as in
+# proposal_flow._bounded), so an underscore next to one no longer does.
+_BEFORE, _AFTER = r"(?<![A-Za-z0-9])", r"(?![A-Za-z0-9])"
+
 # Private details that must not reach a public repository, always applied
 # together with the config's deny_patterns (R24, R24a, R24b). The built-ins are
 # searched through _BUILTIN_SEARCH, case-insensitively except the Slack ID;
@@ -143,11 +150,13 @@ RESERVED_MARKERS = (
 # of the text whose GitHub Actions run and job IDs read N.
 PUBLIC_PATTERNS = (
     r"issuecomment-\d+",
-    r"\b\d{12}\b",
+    _BEFORE + r"\d{12}" + _AFTER,
     r"arn:aws[\w-]*:[^\s]*:\d{12}:",
-    r"[\w.+-]+@[a-z0-9][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}\b",  # not pkg@1.2.3 or action@v4.1.0
-    r"\b[CUW]0[A-Z0-9]{8,10}\b",  # upper case only: c0ffee1234 is a short commit SHA
-    r"\bi-[0-9a-f]{8,17}\b",
+    # not pkg@1.2.3 or action@v4.1.0
+    r"[\w.+-]+@[a-z0-9][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}" + _AFTER,
+    # upper case only: c0ffee1234 is a short commit SHA
+    _BEFORE + r"[CUW]0[A-Z0-9]{8,10}" + _AFTER,
+    _BEFORE + r"i-[0-9a-f]{8,17}" + _AFTER,
 )
 _ACCOUNT_ID = PUBLIC_PATTERNS[1]
 _BUILTIN_SEARCH = {pattern: re.compile(pattern, re.IGNORECASE) for pattern in PUBLIC_PATTERNS}
@@ -155,7 +164,7 @@ _BUILTIN_SEARCH = {pattern: re.compile(pattern, re.IGNORECASE) for pattern in PU
 # a match exactly when it does (one local-part character before the @ is
 # enough) in linear time; scan_public still reports the pattern itself.
 _BUILTIN_SEARCH[PUBLIC_PATTERNS[3]] = re.compile(
-    r"[\w.+-]@[a-z0-9][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}\b", re.IGNORECASE)
+    r"[\w.+-]@[a-z0-9][\w-]*(?:\.[\w-]+)*\.[a-z]{2,}" + _AFTER, re.IGNORECASE)
 _BUILTIN_SEARCH[PUBLIC_PATTERNS[4]] = re.compile(PUBLIC_PATTERNS[4])
 # A GitHub Actions run or job URL. Its run and job IDs are not account IDs; the
 # owner, the repository and the attempt number may be (R24b).
@@ -164,17 +173,18 @@ _ACTIONS_URL = re.compile(r"(https://github\.com/[\w.-]+/[\w.-]+/actions/runs/)\
 
 # A GitHub token in any form; a gh write must not post one, and mask_tokens
 # keeps it out of reasons and logs.
-_GITHUB_TOKEN = re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")
+_GITHUB_TOKEN = re.compile(
+    _BEFORE + r"(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")
 
 # Other credential shapes a gh write must not post (R34a): (kind, detect, mask).
 _CREDENTIAL_SHAPES = (
     ("private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
      re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
                 r"(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)", re.S)),
-    ("Slack token", re.compile(r"\b(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]+"),
-     re.compile(r"\b(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]+")),
-    ("AWS access key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("Slack token", re.compile(_BEFORE + r"(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]+"),
+     re.compile(_BEFORE + r"(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]+")),
+    ("AWS access key ID", re.compile(_BEFORE + r"(?:AKIA|ASIA)[0-9A-Z]{16}" + _AFTER),
+     re.compile(_BEFORE + r"(?:AKIA|ASIA)[0-9A-Z]{16}" + _AFTER)),
 )
 
 DRY_RUN_LOG = "guard-dry-run.log"
