@@ -1,5 +1,6 @@
+import datetime
 import json
-import os
+import re
 import unittest
 
 from inspector import github
@@ -150,13 +151,99 @@ class GitHubTests(unittest.TestCase):
 
     def test_dependabot_prs_command_and_fields(self):
         prs = [{"number": 4, "title": "Bump x", "url": "https://example.test/pr/4",
-                "author": {"login": "app/dependabot"}}]
+                "createdAt": "2026-12-01T00:00:00Z", "author": {"login": "app/dependabot"}}]
         r = FakeRunner({("gh", "pr", "list"): ok(prs)})
         self.assertEqual(GitHub(r).dependabot_prs(REPO),
-                         [{"number": 4, "title": "Bump x", "url": "https://example.test/pr/4"}])
+                         [{"number": 4, "title": "Bump x", "url": "https://example.test/pr/4",
+                           "created_at": "2026-12-01T00:00:00Z"}])
         self.assertEqual(r.calls[0]["argv"], [
             "gh", "pr", "list", "-R", REPO, "--state", "open", "--author", "app/dependabot",
-            "--json", "number,title,url", "--limit", "100"])
+            "--json", "number,title,url,createdAt", "--limit", "100"])
+
+    def test_merged_prs_command_uses_the_utc_date_of_since(self):
+        prs = [{"number": 4, "mergedAt": "2026-12-06T00:00:00Z"}]
+        r = FakeRunner({("gh", "pr", "list"): ok(prs)})
+        since = datetime.datetime(2026, 12, 5, 23, 30, tzinfo=datetime.timezone(
+            datetime.timedelta(hours=-2)))  # 01:30 UTC on the 6th
+        self.assertEqual(GitHub(r).merged_prs(REPO, since), prs)
+        self.assertEqual(r.calls[0]["argv"], [
+            "gh", "pr", "list", "-R", REPO, "--state", "merged", "--search",
+            "merged:>=2026-12-06", "--limit", "1000", "--json",
+            "number,author,headRefName,mergedAt,closingIssuesReferences,url"])
+
+    def test_runs_since_command(self):
+        r = FakeRunner({("gh", "run", "list"): ok([])})
+        GitHub(r).runs_since(REPO, datetime.datetime(2026, 12, 5, tzinfo=datetime.timezone.utc))
+        self.assertEqual(r.calls[0]["argv"], [
+            "gh", "run", "list", "-R", REPO, "--branch", "main", "--created", ">=2026-12-05",
+            "--limit", "1000", "--json",
+            "databaseId,workflowName,status,conclusion,createdAt,url,event"])
+
+    def test_issues_since_command(self):
+        r = FakeRunner({("gh", "issue", "list"): ok([])})
+        GitHub(r).issues_since(REPO, datetime.datetime(2026, 12, 5, tzinfo=datetime.timezone.utc))
+        self.assertEqual(r.calls[0]["argv"], [
+            "gh", "issue", "list", "-R", REPO, "--state", "all", "--search",
+            "updated:>=2026-12-05", "--limit", "1000", "--json", "number,labels,updatedAt"])
+
+    def test_since_lists_must_be_lists(self):
+        since = datetime.datetime(2026, 12, 5, tzinfo=datetime.timezone.utc)
+        r = FakeRunner({("gh",): ok({"oops": 1})})
+        for call in (GitHub(r).merged_prs, GitHub(r).runs_since, GitHub(r).issues_since):
+            with self.assertRaises(GhError):
+                call(REPO, since)
+
+    def test_label_history_one_aliased_query_per_fifty_numbers(self):
+        def reply(numbers):
+            out = {}
+            for n in numbers:
+                out["i%d" % n] = None if n == 99 else {"timelineItems": {"nodes": [
+                    {"createdAt": "2026-12-01T00:00:0%dZ" % (n % 10), "label": {"name": "autonomous"}},
+                    {"createdAt": "2026-12-02T00:00:00Z", "label": {"name": "stalled"}}]}}
+            return ok({"data": {"repository": out}})
+
+        numbers = list(range(1, 52)) + [99]
+        calls = []
+
+        class Seq(FakeRunner):
+            def run(self, argv, **kw):
+                super().run(argv, **kw)
+                calls.append(argv)
+                query = next(a for a in argv if a.startswith("query="))
+                return reply([int(x) for x in re.findall(r"i(\d+): issue", query)])
+
+        history = GitHub(Seq()).label_history(REPO, numbers)
+        self.assertEqual(len(calls), 2)  # 53 numbers: 50 + 3
+        query = next(a for a in calls[0] if a.startswith("query="))
+        self.assertIn("i1: issue(number: 1)", query)
+        self.assertIn("timelineItems(itemTypes: [LABELED_EVENT], first: 100)", query)
+        self.assertIn("... on LabeledEvent { createdAt label { name } }", query)
+        self.assertIn("owner=example-org", calls[0])
+        self.assertIn("name=example-repo", calls[0])
+        self.assertEqual(history[3], [("autonomous", "2026-12-01T00:00:03Z"),
+                                      ("stalled", "2026-12-02T00:00:00Z")])
+        self.assertEqual(history[99], [])  # a null issue
+        self.assertEqual(sorted(history), sorted(numbers))
+
+    def test_label_history_refuses_a_non_integer_number(self):
+        with self.assertRaises(ValueError):
+            GitHub(FakeRunner()).label_history(REPO, [1, "2) { x }"])
+        with self.assertRaises(ValueError):
+            GitHub(FakeRunner()).label_history(REPO, [True])
+
+    def test_label_history_without_numbers_makes_no_call(self):
+        r = FakeRunner()
+        self.assertEqual(GitHub(r).label_history(REPO, []), {})
+        self.assertEqual(r.calls, [])
+
+    def test_label_history_unexpected_shape_is_gh_error(self):
+        for body in ({"data": {"repository": {}}}, {"data": None}, {"errors": []},
+                     {"data": {"repository": {"i4": {"timelineItems": {"nodes": [{"x": 1}]}}}}},
+                     {"data": {"repository": {"i4": {"timelineItems": {}}}}}):
+            r = FakeRunner({("gh", "api", "graphql"): ok(body)})
+            with self.assertRaises(GhError) as cm:
+                GitHub(r).label_history(REPO, [4])
+            self.assertEqual(cm.exception.stage, "label_history")
 
     def test_issue_body_command_and_result(self):
         r = FakeRunner({("gh", "issue", "view"): ok({"body": "text"})})

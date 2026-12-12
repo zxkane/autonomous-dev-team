@@ -14,7 +14,7 @@ import shutil
 import tempfile
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import checks, messages, osv, proposals, reconcile, slack
+from . import checks, jobs, messages, osv, proposals, reconcile, slack
 from .cli import EXIT_FAILURE, EXIT_LOCK_TIMEOUT, EXIT_OK
 from .github import GhError, GitHub
 from .messages import Item
@@ -27,31 +27,16 @@ from .state import LockTimeout, Record, State, StateStore
 logger = logging.getLogger("inspector.daily")
 
 TICK_TAIL_BYTES = 64 * 1024
-WORK_KEEP = datetime.timedelta(days=7)
-WORK_STAMP = "%Y%m%dT%H%M%SZ"
 LOG_FILE = os.path.join("logs", "daily.log")
 CRONTAB_TIMEOUT = 30
 
 
 def log_path(cfg) -> str:
-    return os.path.join(cfg.state_dir, LOG_FILE)
+    return jobs.log_path(cfg, LOG_FILE)
 
 
 def configure_logging(cfg, dry_run: bool) -> None:
-    """Log to stderr and, outside a dry run, to the run log; every handler
-    masks registered secrets."""
-    root = logging.getLogger("inspector")
-    root.setLevel(logging.INFO)
-    handlers = [logging.StreamHandler()]
-    if not dry_run:
-        path = log_path(cfg)
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        handlers.append(logging.FileHandler(path, encoding="utf-8"))
-    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-    for handler in handlers:
-        handler.setFormatter(fmt)
-        handler.addFilter(slack.Redactor())
-        root.addHandler(handler)
+    jobs.configure_logging(cfg, dry_run, LOG_FILE)
 
 
 def _action_key(finding: Finding) -> str:
@@ -89,16 +74,15 @@ class _Run:
         self.outcome = Outcome()
         self.posted_items = 0
         self.crontab_text: Optional[str] = None
-        stamp = now.astimezone(datetime.timezone.utc).strftime(WORK_STAMP)
         self.work = (tempfile.mkdtemp(prefix="inspector-dry-") if dry_run
-                     else os.path.join(cfg.state_dir, "work", stamp))
+                     else jobs.work_path(cfg, now))
 
     # -- top level ---------------------------------------------------------
 
     def execute(self) -> int:
         try:
             if not self.dry_run:
-                self._prune_work()
+                jobs.prune_work(self.cfg, self.now)
             os.makedirs(self.work, mode=0o700, exist_ok=True)
             self._run()
         except Exception as exc:  # noqa: BLE001 - reported below, never swallowed
@@ -171,21 +155,6 @@ class _Run:
         return record
 
     # -- housekeeping ------------------------------------------------------
-
-    def _prune_work(self) -> None:
-        root = os.path.join(self.cfg.state_dir, "work")
-        try:
-            names = os.listdir(root)
-        except FileNotFoundError:
-            return
-        for name in names:
-            try:
-                stamp = datetime.datetime.strptime(name, WORK_STAMP).replace(
-                    tzinfo=datetime.timezone.utc)
-            except ValueError:
-                continue
-            if self.now - stamp > WORK_KEEP:
-                shutil.rmtree(os.path.join(root, name), ignore_errors=True)
 
     def _sync_status(self) -> None:
         statuses = {}
@@ -298,8 +267,23 @@ class _Run:
             except GhError as exc:
                 logger.warning("%s: cannot look for re-reviews: %s", project.id, error_text(exc))
                 out.failed.append(Item("fetch_failed", project.id, stage="rereview"))
-        ProposalRunner(cfg, self.deps, self.gh, state, self.now, self.work, out,
-                       self.code_dirs, self.trees).run(todo)
+        # The pipeline repo takes proposals too (the weekly suggestions); an edit
+        # to one is reviewed again like any other.
+        pipeline = cfg.pipeline_repo.repo
+        if pipeline and pipeline not in {p.repo for p in cfg.projects}:
+            try:
+                todo.extend(a for a in proposals.find_rereviews(
+                    self.gh, pipeline, login, state, self.now,
+                    retry_limit=cfg.limits.retry_limit))
+            except GhError as exc:
+                logger.warning("%s: cannot look for re-reviews: %s", pipeline, error_text(exc))
+                out.failed.append(Item("fetch_failed", pipeline, stage="rereview"))
+        runner = ProposalRunner(cfg, self.deps, self.gh, state, self.now, self.work, out,
+                                self.code_dirs, self.trees)
+        # A project repo's source comes from its OSV stage; any other repo needs a download.
+        project_repos = {p.repo for p in cfg.projects}
+        runner.fetch_sources(a.repo for a in todo if a.repo not in project_repos)
+        runner.run(todo)
 
     def _cve_labels(self, propose: List[Finding],
                     marked: Dict[str, Dict[str, int]]) -> Dict[str, List[str]]:

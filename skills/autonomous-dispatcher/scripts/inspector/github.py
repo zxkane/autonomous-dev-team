@@ -2,7 +2,7 @@
 import datetime
 import json
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from inspector.model import IssueStatus
 
@@ -31,12 +31,19 @@ def parse_time(text: Optional[str]) -> Optional[datetime.datetime]:
     return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
+def _utc_date(when: datetime.datetime) -> str:
+    return when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
 _STATUS_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name)"
     "{issue(number:$number){state stateReason createdAt lastEditedAt "
     "labels(first:100){nodes{name}}}}}")
 
 _JSON_RUNS = "databaseId,workflowName,status,conclusion,createdAt,url,event"
+_JSON_MERGED = "number,author,headRefName,mergedAt,closingIssuesReferences,url"
+_JSON_ISSUES_SINCE = "number,labels,updatedAt"
+_HISTORY_CHUNK = 50
 _JSON_ISSUES = "number,title,labels,updatedAt,author,url"
 _JSON_PRS = ("number,title,author,updatedAt,createdAt,headRefName,"
              "closingIssuesReferences,url")
@@ -77,15 +84,71 @@ class GitHub:
             "--json", _JSON_PRS])
 
     def dependabot_prs(self, repo) -> List[dict]:
-        """Open Dependabot PRs: dicts with number, title and url."""
+        """Open Dependabot PRs: dicts with number, title, url and created_at."""
         prs = self._json("dependabot_prs", [
             "pr", "list", "-R", repo, "--state", "open", "--author", "app/dependabot",
-            "--json", "number,title,url", "--limit", "100"])
+            "--json", "number,title,url,createdAt", "--limit", "100"])
         try:
-            return [{"number": p["number"], "title": p["title"], "url": p["url"]}
-                    for p in prs]
-        except (KeyError, TypeError):
+            return [{"number": p["number"], "title": p["title"], "url": p["url"],
+                     "created_at": p.get("createdAt")} for p in prs]
+        except (KeyError, TypeError, AttributeError):
             raise GhError("dependabot_prs", "unexpected gh output")
+
+    def _json_list(self, stage, args) -> List[dict]:
+        data = self._json(stage, args)
+        if not isinstance(data, list):
+            raise GhError(stage, "unexpected gh output")
+        return data
+
+    def merged_prs(self, repo, since) -> List[dict]:
+        """PRs merged on or after the UTC date of `since`; the caller filters
+        by the exact time."""
+        return self._json_list("merged_prs", [
+            "pr", "list", "-R", repo, "--state", "merged", "--search",
+            "merged:>=%s" % _utc_date(since), "--limit", "1000", "--json", _JSON_MERGED])
+
+    def runs_since(self, repo, since) -> List[dict]:
+        """Runs on main created on or after the UTC date of `since`."""
+        return self._json_list("runs_since", [
+            "run", "list", "-R", repo, "--branch", "main", "--created",
+            ">=%s" % _utc_date(since), "--limit", "1000", "--json", _JSON_RUNS])
+
+    def issues_since(self, repo, since) -> List[dict]:
+        """Issues (any state) updated on or after the UTC date of `since`."""
+        return self._json_list("issues_since", [
+            "issue", "list", "-R", repo, "--state", "all", "--search",
+            "updated:>=%s" % _utc_date(since), "--limit", "1000", "--json", _JSON_ISSUES_SINCE])
+
+    def label_history(self, repo, numbers) -> Dict[int, List[Tuple[str, str]]]:
+        """(label name, createdAt) of every LABELED_EVENT, in timeline order,
+        per issue number. A number that is not an issue gives []."""
+        numbers = list(dict.fromkeys(numbers))
+        for n in numbers:
+            if not isinstance(n, int) or isinstance(n, bool):
+                raise ValueError("issue numbers must be integers")
+        owner, _, name = repo.partition("/")
+        out = {}  # type: Dict[int, List[Tuple[str, str]]]
+        for start in range(0, len(numbers), _HISTORY_CHUNK):
+            chunk = numbers[start:start + _HISTORY_CHUNK]
+            aliases = " ".join(
+                "i%d: issue(number: %d) { timelineItems(itemTypes: [LABELED_EVENT], first: 100) "
+                "{ nodes { ... on LabeledEvent { createdAt label { name } } } } }" % (n, n)
+                for n in chunk)
+            query = ("query($owner:String!,$name:String!){repository(owner:$owner,name:$name)"
+                     "{ %s }}" % aliases)
+            data = self._json("label_history", [
+                "api", "graphql", "-f", "query=" + query, "-f", "owner=" + owner,
+                "-f", "name=" + name])
+            try:
+                repository = data["data"]["repository"]
+                for n in chunk:
+                    issue = repository["i%d" % n]
+                    out[n] = [] if issue is None else [
+                        (node["label"]["name"], node["createdAt"])
+                        for node in issue["timelineItems"]["nodes"]]
+            except (KeyError, TypeError):
+                raise GhError("label_history", "unexpected GraphQL response")
+        return out
 
     def issue_body(self, repo, n) -> str:
         data = self._json("issue_body", [

@@ -24,10 +24,24 @@ def _daily(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     return daily.run_daily(cfg, deps, clock(), args.dry_run)
 
 
-# job name -> handler(cfg, args) -> exit code. Tasks 10-11 register weekly and
-# watchdog here; until then the stub below answers.
+def _weekly(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    from . import slack, weekly
+    from .runner import Deps, SubprocessRunner
+
+    weekly.configure_logging(cfg, args.dry_run)
+
+    def clock() -> datetime.datetime:
+        return datetime.datetime.now(datetime.timezone.utc)
+
+    deps = Deps(SubprocessRunner(), slack.urllib_post, clock)
+    return weekly.run_weekly(cfg, deps, clock(), args.dry_run)
+
+
+# job name -> handler(cfg, args) -> exit code. Task 11 registers watchdog here;
+# until then the stub below answers.
 HANDLERS: Dict[str, Callable[[config_mod.Config, argparse.Namespace], int]] = {
     "daily": _daily,
+    "weekly": _weekly,
 }
 
 

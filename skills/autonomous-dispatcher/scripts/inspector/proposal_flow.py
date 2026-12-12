@@ -16,7 +16,7 @@ import shutil
 import tempfile
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import proposals, session, slack
+from . import osv, proposals, session, slack
 from .github import GhError, GitHub
 from .messages import Item
 from .model import Finding
@@ -27,6 +27,8 @@ logger = logging.getLogger("inspector.proposal_flow")
 
 ERROR_MAX = 200
 SESSION_LABELS = ["proposal"]
+# R5 states that have no proposal to link
+NO_LINK_CODES = ("create-retry", "create-stuck", "update-retry", "update-stuck", "deferred")
 
 
 def error_text(exc: BaseException) -> str:
@@ -66,10 +68,10 @@ def make_item(finding: Finding, ref: Optional[str], code: Optional[str]) -> Opti
     kind = finding.kind
     if kind == "idle" and finding.hours is None:
         return None
-    if kind not in ("ci", "cve"):
+    if kind not in ("ci", "cve", "suggestion"):
         return Item(kind, finding.project, finding)
     number = issue_number(ref)
-    if number is None or code in ("create-retry", "create-stuck", "update-retry", "update-stuck"):
+    if number is None or code in NO_LINK_CODES:
         return Item(kind, finding.project, finding, state=code)
     return Item(kind, finding.project, finding,
                 issue_url="https://github.com/%s/issues/%d" % (finding.repo, number),
@@ -107,6 +109,7 @@ class ProposalRunner:
         self.cfg, self.deps, self.gh, self.state, self.now = cfg, deps, gh, state, now
         self.work, self.outcome = work, outcome
         self.code_dirs, self.trees = code_dirs, trees
+        self._fetched = 0
 
     def public_repos(self) -> List[str]:
         cfg = self.cfg
@@ -115,10 +118,29 @@ class ProposalRunner:
             public.append(cfg.pipeline_repo.repo)
         return public
 
-    def run(self, todo: List[proposals.Action]) -> None:
+    def fetch_sources(self, repos) -> None:
+        """Download and unpack the source of every repo that has none yet. A
+        repo whose source cannot be had is left out: its actions are skipped
+        and no failure is counted."""
+        for repo in dict.fromkeys(repos):
+            if repo in self.code_dirs:
+                continue
+            self._fetched += 1
+            base = os.path.join(self.work, "fetched", str(self._fetched))
+            self.trees[repo] = base  # registered first, so a purge also removes a partial one
+            try:
+                os.makedirs(base, mode=0o700, exist_ok=True)
+                archive = os.path.join(base, "source.tar")
+                self.gh.tarball(repo, archive)
+                self.code_dirs[repo] = osv.extract_tarball(archive, os.path.join(base, "src"))
+            except (GhError, osv.OsvError, OSError) as exc:
+                logger.warning("cannot fetch the source of %s: %s", repo, error_text(exc))
+
+    def run(self, todo: List[proposals.Action], extra_private=()) -> None:
+        """Run the actions, private repos first. Before the first public session
+        starts, the private source trees, the earlier sessions' files and every
+        path in `extra_private` are deleted, so a public session cannot read them."""
         out = self.outcome
-        # Private repos first; before the first public session starts, the
-        # private source trees are deleted, so a public session cannot read them.
         public = set(self.public_repos())
         todo = sorted(todo, key=lambda a: a.repo in public)  # stable within each group
         purged = False
@@ -126,17 +148,19 @@ class ProposalRunner:
             try:
                 if action.repo in public and not purged:
                     purged = True
-                    self._purge_private(public, range(index))
+                    self._purge_private(public, range(index), extra_private)
                 self._act(action, index)
             except RunWide as exc:
                 out.session_error = str(exc)
                 logger.error("proposal sessions stopped: %s", exc)
                 break
 
-    def _purge_private(self, public: Set[str], private_indexes) -> None:
+    def _purge_private(self, public: Set[str], private_indexes, extra_private=()) -> None:
         """Delete everything this run made for non-public repos: unpacked
-        source, session workdirs and guard configs. Fails closed."""
+        source, session workdirs and guard configs, plus `extra_private`.
+        Fails closed."""
         paths = [tree for repo, tree in self.trees.items() if repo not in public]
+        paths += list(extra_private)
         for i in private_indexes:
             paths += [os.path.join(self.work, "session-%d" % i),
                       os.path.join(self.work, "guard-%d.json" % i)]

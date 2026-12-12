@@ -145,5 +145,25 @@ class DispatcherTests(unittest.TestCase):
         self.assertNotIn("dispatcher:demo:tick_error", self.run_checks(at(8, 44), at(8, 43), tail))
 
 
+class EnvelopeCodeTests(unittest.TestCase):
+    def test_envelope_code_reads_the_code_field(self):
+        body = 'text <!-- adt-error-envelope: {"code": "agent_timeout", "stage": "dev"} -->'
+        self.assertEqual(checks.envelope_code(body), "agent_timeout")
+
+    def test_envelope_code_is_none_without_a_usable_envelope(self):
+        for body in ("", None, "plain", "<!-- adt-error-envelope: {not json} -->",
+                     '<!-- adt-error-envelope: {"stage": "dev"} -->',
+                     "<!-- adt-error-envelope: [1] -->"):
+            self.assertIsNone(checks.envelope_code(body), body)
+
+    def test_pipeline_reason_still_leads_with_the_latest_code(self):
+        comments = [
+            {"user": {"login": "example-bot[bot]"}, "body":
+             'old <!-- adt-error-envelope: {"code": "old_code"} -->'},
+            {"user": {"login": "example-bot[bot]"}, "body":
+             'Dev failed\n<!-- adt-error-envelope: {"code": "new_code"} -->'}]
+        self.assertEqual(checks.pipeline_reason(comments, TRUSTED), "new_code: Dev failed")
+
+
 if __name__ == "__main__":
     unittest.main()

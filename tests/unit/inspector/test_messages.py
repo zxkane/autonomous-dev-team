@@ -246,5 +246,119 @@ class OtherMessageTests(unittest.TestCase):
         self.assertEqual(text.split("\n"), ["周报 12-04 ~ 12-11", "x", "• 建议（只改本机配置）：Raise idle limit"])
 
 
+class WeeklyLayoutTests(unittest.TestCase):
+    def sugg(self, n=1, linked=False):
+        return [m.Item("suggestion", "demo", fnd("k%d" % i, "suggestion", title="S%d" % i),
+                       **({"issue_url": URL, "issue_no": 12, "state": "reviewed"} if linked else {}))
+                for i in range(n)]
+
+    def test_range_label_uses_the_configured_timezone(self):
+        start = datetime.datetime(2026, 12, 4, 20, 0, tzinfo=datetime.timezone.utc)
+        end = datetime.datetime(2026, 12, 11, 20, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(m.range_label(start, end, "UTC"), "12-04 ~ 12-11")
+        self.assertEqual(m.range_label(start, end, "Asia/Shanghai"), "12-05 ~ 12-12")
+        with self.assertRaises(ValueError):
+            m.range_label(start.replace(tzinfo=None), end, "UTC")
+
+    def test_root_that_fits_moves_nothing(self):
+        root, moved = m.weekly_root("12-04 ~ 12-11", ["a", "b"], self.sugg(1), [], 10)
+        self.assertEqual(root.split("\n"), ["周报 12-04 ~ 12-11", "a", "b", "• 建议：S0"])
+        self.assertEqual(moved, [])
+
+    def test_last_summary_lines_move_when_the_root_is_full(self):
+        summary = ["s%d" % i for i in range(8)]
+        root, moved = m.weekly_root("12-04 ~ 12-11", summary, self.sugg(3, linked=True),
+                                    ["提案会话没有运行：x"], 10)
+        lines = root.split("\n")
+        self.assertEqual(len(lines), 10)
+        self.assertEqual(lines[0], "周报 12-04 ~ 12-11")
+        self.assertEqual(lines[-2], FOOT)  # footer closes the suggestions
+        self.assertEqual(lines[-1], "提案会话没有运行：x")
+        self.assertEqual(lines[1:5], ["s0", "s1", "s2", "s3"])  # 1 + 4 + 3 + footer + extra
+        self.assertEqual(moved, ["s%d" % i for i in range(4, 8)])
+
+    def test_suggestions_stay_even_with_no_room_for_summary(self):
+        root, moved = m.weekly_root("w", ["a"], self.sugg(3), [], 4)
+        self.assertEqual(root.split("\n"), ["周报 w", "• 建议：S0", "• 建议：S1", "• 建议：S2"])
+        self.assertEqual(moved, ["a"])
+
+    def test_root_agrees_with_weekly_when_nothing_moves(self):
+        items = self.sugg(1, linked=True)
+        root, _ = m.weekly_root("w", ["a"], items, [], 10)
+        self.assertEqual(root, m.weekly("w", ["a"], items))
+
+    def test_details_reply_cleans_lines_and_drops_empty_ones(self):
+        text = m.weekly_details(["moved <!-- x --> & y"], ["", "细节 <@U1>", "  "])
+        self.assertEqual(text, "moved &amp; y\n细节 &lt;@U1&gt;")
+        self.assertIsNone(m.weekly_details([], ["", " "]))
+
+    def test_details_reply_is_cut_at_a_line_boundary(self):
+        lines = ["x" * 99] * 200
+        text = m.weekly_details([], lines)
+        self.assertLessEqual(len(text), 8000)
+        self.assertTrue(text.endswith("\n（细节过长，已截断）"))
+        body = text.split("\n")[:-1]
+        self.assertTrue(all(line == "x" * 99 for line in body))
+        self.assertLess(len(body), 200)
+        short = m.weekly_details([], ["x" * 99] * 10)
+        self.assertNotIn("截断", short)
+
+    def test_details_reply_cuts_a_single_huge_line(self):
+        text = m.weekly_details([], ["y" * 20000])
+        self.assertLessEqual(len(text), 8000)
+        self.assertTrue(text.endswith("（细节过长，已截断）"))
+
+    def test_deferred_suggestion_has_no_link_and_a_reason(self):
+        item = m.Item("suggestion", "demo", fnd("k", "suggestion", title="T"),
+                      issue_url=URL, issue_no=12, state="deferred")
+        text = m.weekly("w", [], [item])
+        self.assertEqual(text.split("\n"), ["周报 w", "• 建议：T → 今天已达新建上限，没有建提案"])
+
+    def test_fallback_summary_is_deterministic_and_left_for_weekly_to_clean(self):
+        metrics = {
+            "projects": [
+                {"id": "al<pha>", "merged_prs": 3, "dependabot_merged": 1, "excluded_merged": 2,
+                 "completed_issues": [4, 5], "median_hours_to_merge": 5.5,
+                 "ci": {"runs": 8, "failed": 2, "first_run_at": "2026-12-09T00:00:00Z"},
+                 "errors": ["ci", "weird"]},
+                {"id": "beta", "merged_prs": None, "dependabot_merged": None,
+                 "excluded_merged": None, "completed_issues": None,
+                 "median_hours_to_merge": None, "ci": None, "errors": ["merged_prs"]}],
+            "host": {"disks": [{"path": "/data", "used_pct": 41.0}, {"path": "/", "used_pct": None}],
+                     "state_dirs": 5,
+                     "worktrees": [{"project": "alpha", "linked": 3, "prunable": 1},
+                                   {"project": "beta", "linked": None, "prunable": None}],
+                     "errors": ["disk:/", "worktrees:beta"]},
+            "daily_runs": {"ok": 6, "failed": 1}}
+        self.assertEqual(m.weekly_fallback_lines(metrics), [
+            "• al<pha>：合并 3 个 PR（另有 Dependabot 1 个），完成 2 个流水线 issue，"
+            "加 autonomous 到合并中位 5.5 小时，main CI 失败 2/8；数据读取失败：CI 运行记录、weird",
+            "• beta：数据读取失败：合并的 PR",
+            "• 主机：磁盘 /data 41%；状态目录 5 个；worktree alpha 3 个（可清理 1）；"
+            "读取失败：disk:/、worktrees:beta",
+            "• 本周 daily：成功 6 次，失败 1 次"])
+
+    def test_fallback_summary_goes_through_the_root_cleaning(self):
+        root, _ = m.weekly_root("w", m.weekly_fallback_lines({
+            "projects": [{"id": "al<pha>", "merged_prs": 1, "dependabot_merged": 0,
+                          "excluded_merged": 0, "completed_issues": [], "median_hours_to_merge": None,
+                          "ci": None, "errors": []}],
+            "host": None, "daily_runs": None}), [], [m.WEEKLY_MODEL_FAILED], 10)
+        self.assertIn("• al&lt;pha&gt;：合并 1 个 PR", root)
+        self.assertEqual(root.split("\n")[-1], "周报生成失败（模型）")
+
+    def test_fallback_summary_with_everything_missing(self):
+        lines = m.weekly_fallback_lines({"projects": [], "host": None, "daily_runs": None})
+        self.assertEqual(lines, ["• 主机：数据读取失败", "• 本周 daily：数据读取失败"])
+
+    def test_weekly_stages_have_chinese_labels(self):
+        self.assertEqual(m.failure("expire", "e", "/l"), "巡检失败（关闭过期提案）：e。日志：/l")
+        self.assertEqual(m.stage_label("report"), "周报会话")
+        self.assertEqual(m.stage_label("suggestions"), "周报建议")
+
+    def test_model_failure_line(self):
+        self.assertEqual(m.WEEKLY_MODEL_FAILED, "周报生成失败（模型）")
+
+
 if __name__ == "__main__":
     unittest.main()

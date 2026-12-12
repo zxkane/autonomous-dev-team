@@ -303,6 +303,19 @@ class RereviewTests(unittest.TestCase):
         self.assertEqual(proposals.apply_review(gh, REPO, 8, BOT), "reviewed")
 
 
+class LastReviewAtTests(unittest.TestCase):
+    def test_latest_marker_time_of_the_app(self):
+        gh = FakeGh(comments={5: [comment(BOT, marker(1, "fail", "pass"), 10),
+                                  comment("someone", marker(2, "pass", "pass"), 500),
+                                  comment(BOT, marker(2, "pass", "pass"), 60)]})
+        self.assertEqual(proposals.last_review_at(gh, REPO, 5, BOT),
+                         datetime.datetime(2026, 12, 10, 13, 0, tzinfo=UTC))
+
+    def test_none_without_a_marker(self):
+        gh = FakeGh(comments={5: [comment(BOT, "no marker here", 10)]})
+        self.assertIsNone(proposals.last_review_at(gh, REPO, 5, BOT))
+
+
 class ApplyReviewTests(unittest.TestCase):
     def test_apply_review_both_pass_swaps_labels(self):
         gh = FakeGh(comments={3: [comment(BOT, marker(1, "pass", "pass"), 5)]})

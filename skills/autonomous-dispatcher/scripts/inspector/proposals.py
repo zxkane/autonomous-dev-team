@@ -184,6 +184,12 @@ def _bot_markers(gh, repo: str, n: int, app_login: str):
     return found
 
 
+def last_review_at(gh, repo: str, n: int, app_login: str) -> Optional[datetime.datetime]:
+    """When the app posted its latest review marker on issue n, or None."""
+    markers = _bot_markers(gh, repo, n, app_login)
+    return markers[-1][0] if markers else None
+
+
 def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.datetime,
                    *, retry_limit: int = 2) -> List[Action]:
     actions = []

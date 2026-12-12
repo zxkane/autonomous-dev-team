@@ -20,7 +20,14 @@ STAGE_LABELS = {
     "proposals": "提案", "rereview": "复评",
     "start": "启动", "token": "读取 Slack token", "state": "读取状态", "collect": "采集",
     "reconcile": "比对", "post": "发消息", "save": "保存",
+    # the weekly report's collection stages
+    "merged_prs": "合并的 PR", "issues_since": "issue 活动", "labels": "标签历史",
+    "comments": "评论", "metrics": "指标文件", "dependabot": "Dependabot",
+    "expire": "关闭过期提案", "report": "周报会话", "suggestions": "周报建议",
 }
+WEEKLY_MODEL_FAILED = "周报生成失败（模型）"
+DETAILS_MAX = 8000
+DETAILS_CUT = "（细节过长，已截断）"
 DAILY_ORDER =("stalled", "idle", "dispatcher", "ci", "cve", "cve_held", "fetch_failed")
 _COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 
@@ -61,6 +68,8 @@ def _proposal(item: Item) -> Tuple[str, bool]:
         return " → 提案未更新，明天重试", False
     if state == "update-stuck":
         return " → 提案两次没更新成，需要你看日志", False
+    if state == "deferred":
+        return " → 今天已达新建上限，没有建提案", False
     if state is not None and state not in REVIEW_TEXT:
         raise ValueError("unknown proposal state: %r" % state)
     if not item.issue_url:
@@ -240,11 +249,99 @@ def watchdog_unreachable(error: str, label: str) -> str:
     return "读不到巡检状态（%s），请检查%s" % (clean(error), clean(label))
 
 
-def weekly(range_label: str, summary_lines: List[str], suggestions: List[Item]) -> str:
-    out = ["周报 %s" % clean(range_label)]
-    out.extend(clean(s) for s in summary_lines)
+def range_label(start: datetime.datetime, end: datetime.datetime, tz: str) -> str:
+    return "%s ~ %s" % (date_label(start, tz), date_label(end, tz))
+
+
+def _weekly_frame(range_label: str, suggestions: List[Item]) -> Tuple[str, List[str]]:
+    """The header and the lines that close the root: suggestions, then the footer."""
     rendered = [_line(i) for i in suggestions]
-    out.extend(t for t, _ in rendered)
+    tail = [t for t, _ in rendered]
     if any(link for _, link in rendered):
-        out.append(FOOTER)
-    return "\n".join(out)
+        tail.append(FOOTER)
+    return "周报 %s" % clean(range_label), tail
+
+
+def weekly(range_label: str, summary_lines: List[str], suggestions: List[Item]) -> str:
+    header, tail = _weekly_frame(range_label, suggestions)
+    return "\n".join([header] + [clean(s) for s in summary_lines] + tail)
+
+
+def weekly_root(range_label: str, summary_lines: List[str], suggestions: List[Item],
+                extra: List[str], limit_lines: int) -> Tuple[str, List[str]]:
+    """The root message within `limit_lines`: header, summary, suggestions,
+    footer, then the finished `extra` lines. Summary lines that do not fit are
+    returned (as given) for the head of the details reply."""
+    header, tail = _weekly_frame(range_label, suggestions)
+    room = max(0, limit_lines - 1 - len(tail) - len(extra))
+    kept = [clean(s) for s in summary_lines[:room]]
+    return "\n".join([header] + kept + tail + list(extra)), list(summary_lines[room:])
+
+
+def weekly_details(moved: List[str], details: List[str]) -> Optional[str]:
+    """The details reply: moved summary lines, then the details; every line
+    cleaned, empty ones dropped, at most DETAILS_MAX characters in all."""
+    lines = [c for c in (clean(x) for x in list(moved) + list(details)) if c]
+    if not lines:
+        return None
+    text = "\n".join(lines)
+    if len(text) <= DETAILS_MAX:
+        return text
+    budget = DETAILS_MAX - len(DETAILS_CUT) - 1
+    kept, used = [], 0
+    for line in lines:
+        add = len(line) + (1 if kept else 0)
+        if used + add > budget:
+            break
+        kept.append(line)
+        used += add
+    if not kept:
+        kept = [lines[0][:budget]]
+    return "\n".join(kept + [DETAILS_CUT])
+
+
+def weekly_fallback_lines(metrics: dict) -> List[str]:
+    """The summary when the model produced no report: plain numbers from
+    metrics.json. The lines are raw text; weekly_root cleans them."""
+    lines = []
+    for p in metrics.get("projects") or []:
+        parts = []
+        if p.get("merged_prs") is not None:
+            text = "合并 %d 个 PR" % p["merged_prs"]
+            if p.get("dependabot_merged"):
+                text += "（另有 Dependabot %d 个）" % p["dependabot_merged"]
+            parts.append(text)
+        if p.get("completed_issues") is not None:
+            parts.append("完成 %d 个流水线 issue" % len(p["completed_issues"]))
+        if p.get("median_hours_to_merge") is not None:
+            parts.append("加 autonomous 到合并中位 %s 小时" % p["median_hours_to_merge"])
+        if p.get("ci") is not None:
+            parts.append("main CI 失败 %d/%d" % (p["ci"]["failed"], p["ci"]["runs"]))
+        line = "• %s：%s" % (p["id"], "，".join(parts))
+        errors = p.get("errors") or []
+        if errors:
+            line += ("；" if parts else "") + "数据读取失败：" + "、".join(
+                stage_label(e) for e in errors)
+        elif not parts:
+            line += "没有数据"
+        lines.append(line)
+    host, parts = metrics.get("host"), []
+    if host:
+        disks = [d for d in host.get("disks") or [] if d.get("used_pct") is not None]
+        if disks:
+            parts.append("磁盘 " + "、".join("%s %g%%" % (d["path"], d["used_pct"]) for d in disks))
+        if host.get("state_dirs") is not None:
+            parts.append("状态目录 %d 个" % host["state_dirs"])
+        trees = [w for w in host.get("worktrees") or [] if w.get("linked") is not None]
+        if trees:
+            parts.append("worktree " + "、".join(
+                "%s %d 个%s" % (w["project"], w["linked"],
+                               "（可清理 %d）" % w["prunable"] if w.get("prunable") else "")
+                for w in trees))
+        if host.get("errors"):
+            parts.append("读取失败：" + "、".join(host["errors"]))
+    lines.append("• 主机：" + ("；".join(parts) if parts else "数据读取失败"))
+    runs = metrics.get("daily_runs")
+    lines.append("• 本周 daily：" + ("成功 %d 次，失败 %d 次" % (runs["ok"], runs["failed"])
+                                 if runs else "数据读取失败"))
+    return lines

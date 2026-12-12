@@ -49,6 +49,19 @@ def ci_findings(project, runs) -> List[Finding]:
     return out
 
 
+def envelope_code(body) -> Optional[str]:
+    """The `code` of the first error envelope in a comment body, or None when
+    there is no envelope, it is not JSON or it has no code."""
+    m = _ENVELOPE.search(body or "")
+    if not m:
+        return None
+    try:
+        code = json.loads(m.group(1)).get("code")
+    except (ValueError, AttributeError):
+        return None
+    return str(code) if code else None
+
+
 def pipeline_reason(comments, trusted) -> str:
     """First visible line of the last trusted comment, led by the latest envelope code."""
     mine = [c for c in comments if (c.get("user") or {}).get("login") in trusted]
@@ -62,12 +75,8 @@ def pipeline_reason(comments, trusted) -> str:
             break
     code = None
     for c in reversed(mine):
-        m = _ENVELOPE.search(c.get("body") or "")
-        if m:
-            try:
-                code = json.loads(m.group(1)).get("code")
-            except (ValueError, AttributeError):
-                code = None
+        if _ENVELOPE.search(c.get("body") or ""):
+            code = envelope_code(c.get("body"))
             break
     if code:
         text = "%s: %s" % (code, text) if text else str(code)
