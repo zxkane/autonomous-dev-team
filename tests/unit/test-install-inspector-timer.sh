@@ -114,6 +114,13 @@ filler() {
   for ((i = 1; i <= $1; i++)); do printf '# filler line %017d\n' "$i"; done
 }
 
+# start_from FILE — FILE as the table, no `crontab FILE` call recorded yet (see
+# refused), and FAKE_CRONTAB_CHANGE_AFTER_READ's change not yet made.
+start_from() {
+  cp "$1" "$FAKE_CRONTAB_FILE"
+  rm -f "$FAKE_CRONTAB_WRITES" "$FAKE_CRONTAB_FILE.changed"
+}
+
 # refused LABEL RC MESSAGE — the run exited 1 with MESSAGE on stderr, made no
 # `crontab FILE` call and left the table equal to $TMPDIR_T/want.table.
 refused() {
@@ -292,18 +299,15 @@ STAGE_ERR="cannot stage the new crontab"
 # 3,250 bytes: the copy without the daily line runs past the 2 KiB limit.
 reset_table
 { filler 10; printf '%s\n' '0 3 * * * /usr/bin/true # adt-inspector:daily'; filler 90; } > "$TMPDIR_T/want.table"
-cp "$TMPDIR_T/want.table" "$FAKE_CRONTAB_FILE"
-rm -f "$FAKE_CRONTAB_WRITES"
+start_from "$TMPDIR_T/want.table"
 limited_installer --job daily --uninstall
 refused "uninstall, the copy fails" "$?" "$STAGE_ERR"
-cp "$TMPDIR_T/want.table" "$FAKE_CRONTAB_FILE"
-rm -f "$FAKE_CRONTAB_WRITES"
+start_from "$TMPDIR_T/want.table"
 limited_installer --job daily --schedule "0 1 * * *" --config "$CFG"
 refused "install, the copy fails" "$?" "$STAGE_ERR"
 # 2,016 bytes: the copy fits under the limit, the appended job line does not.
 filler 63 > "$TMPDIR_T/want.table"
-cp "$TMPDIR_T/want.table" "$FAKE_CRONTAB_FILE"
-rm -f "$FAKE_CRONTAB_WRITES"
+start_from "$TMPDIR_T/want.table"
 limited_installer --job daily --schedule "0 1 * * *" --config "$CFG"
 refused "install, the final append fails" "$?" "$STAGE_ERR"
 
@@ -314,12 +318,10 @@ reset_table
 printf '%s\n' '# mine' '0 3 * * * /usr/bin/true # adt-inspector:daily' > "$TMPDIR_T/start.table"
 { cat "$TMPDIR_T/start.table"; printf '%s\n' "$CHANGE"; } > "$TMPDIR_T/want.table"
 export FAKE_CRONTAB_CHANGE_AFTER_READ="$CHANGE"
-cp "$TMPDIR_T/start.table" "$FAKE_CRONTAB_FILE"
-rm -f "$FAKE_CRONTAB_WRITES" "$FAKE_CRONTAB_FILE.changed"
+start_from "$TMPDIR_T/start.table"
 run_installer --job daily --schedule "0 1 * * *" --config "$CFG"
 refused "install" "$?" "$CHANGED_ERR"
-cp "$TMPDIR_T/start.table" "$FAKE_CRONTAB_FILE"
-rm -f "$FAKE_CRONTAB_WRITES" "$FAKE_CRONTAB_FILE.changed"
+start_from "$TMPDIR_T/start.table"
 run_installer --job daily --uninstall
 refused "uninstall" "$?" "$CHANGED_ERR"
 unset FAKE_CRONTAB_CHANGE_AFTER_READ
