@@ -132,15 +132,21 @@ class GitHub:
         self._gh("tarball", ["api", "repos/%s/tarball/main" % repo],
                  stdout_path=dest_file)
 
-    def marked_issues(self, repo, author) -> Dict[str, int]:
+    def marked_issue_numbers(self, repo, author) -> Dict[str, List[int]]:
+        """Every open issue number per inspector-key marker, ascending."""
         issues = self._json("marked_issues", [
             "issue", "list", "-R", repo, "--state", "open", "--limit", "200",
             "--json", "number,author,body"])
         want = normalize_login(author)
-        found = {}  # type: Dict[str, int]
+        found = {}  # type: Dict[str, List[int]]
         for issue in issues:
             if normalize_login((issue.get("author") or {}).get("login", "")) != want:
                 continue
             for key in MARKER_RE.findall(issue.get("body") or ""):
-                found.setdefault(key, issue["number"])
-        return found
+                found.setdefault(key, []).append(issue["number"])
+        return {key: sorted(set(nums)) for key, nums in found.items()}
+
+    def marked_issues(self, repo, author) -> Dict[str, int]:
+        """The smallest open issue number per marker."""
+        return {key: nums[0]
+                for key, nums in self.marked_issue_numbers(repo, author).items()}

@@ -1786,6 +1786,14 @@ def _configures(name):
             or name in _PAGER_NAMES or name in _SHELL_CODE_NAMES)
 
 
+def configuring_names():
+    """(names, prefixes) of the variables whose assignment this guard refuses
+    because they run code or configure a program; a caller that starts a
+    session removes them from its environment."""
+    return (frozenset(_GIT_ENV_NAMES | _PAGER_NAMES | _SHELL_CODE_NAMES | _READING_NAMES),
+            ("GIT_CONFIG", "BASH_FUNC_"))
+
+
 def _check_arithmetic_names(text):
     """In arithmetic bash assigns to a name (`((NAME=1))`, `NAME++`), if only
     numbers: no name there may be one that _check_name refuses as a target

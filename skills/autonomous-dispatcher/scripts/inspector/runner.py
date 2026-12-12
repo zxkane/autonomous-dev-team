@@ -67,7 +67,22 @@ class SubprocessRunner(Runner):
             return proc.communicate(timeout=self.kill_grace)
         except subprocess.TimeoutExpired:
             _signal_group(proc, signal.SIGKILL)
-            return proc.communicate()
+        try:
+            return proc.communicate(timeout=self.kill_grace)
+        except subprocess.TimeoutExpired:
+            # A grandchild that left the group still holds a pipe: stop waiting
+            # for end-of-file, drop the pipes and reap the child.
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=self.kill_grace)
+            except subprocess.TimeoutExpired:
+                pass
+            return b"", b""
 
 
 def _signal_group(proc, sig):

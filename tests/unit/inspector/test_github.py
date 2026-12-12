@@ -133,6 +133,21 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(found, {"cve:abc": 1, "ci:x:CI": 4})
         self.assertIn("number,author,body", r.calls[0]["argv"])
 
+    def test_marked_issues_keep_the_smallest_number(self):
+        issues = [  # gh lists newest first
+            {"number": 9, "author": {"login": "app/example-bot"},
+             "body": "<!-- inspector-key: ci:x:CI -->"},
+            {"number": 3, "author": {"login": "app/example-bot"},
+             "body": "<!-- inspector-key: ci:x:CI -->\n<!-- inspector-key: cve:y -->"},
+            {"number": 5, "author": {"login": "app/example-bot"},
+             "body": "<!-- inspector-key: ci:x:CI -->"},
+        ]
+        r = FakeRunner({("gh", "issue", "list"): ok(issues)})
+        gh = GitHub(r)
+        self.assertEqual(gh.marked_issues(REPO, "example-bot[bot]"), {"ci:x:CI": 3, "cve:y": 3})
+        self.assertEqual(gh.marked_issue_numbers(REPO, "example-bot[bot]"),
+                         {"ci:x:CI": [3, 5, 9], "cve:y": [3]})
+
     def test_normalize_login(self):
         self.assertEqual(github.normalize_login("app/example-bot"), "example-bot[bot]")
         self.assertEqual(github.normalize_login("example-bot[bot]"), "example-bot[bot]")
