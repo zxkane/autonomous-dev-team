@@ -132,6 +132,24 @@ class AdvisoryTests(unittest.TestCase):
     def test_empty_report(self):
         self.assertEqual(osv.advisories({"results": []}), [])
 
+    def test_fixed_versions_and_alias_ids_are_cut_to_100_characters(self):
+        # P20: these are the advisory's own text, and they reach the
+        # session's input.json; weekly._cves cuts its copy the same way.
+        fixed, alias = "1." + "9" * 298, "ALIAS-" + "x" * 294
+        report = {"results": [{"source": {"path": "package-lock.json"}, "packages": [{
+            "package": {"name": "lib", "version": "1.0.0", "ecosystem": "npm"},
+            "vulnerabilities": [{"id": "GHSA-long", "aliases": [alias], "affected": [{
+                "package": {"name": "lib"}, "ranges": [{"events": [{"fixed": fixed}]}]}]}],
+            "groups": [{"ids": ["GHSA-long"], "aliases": [alias], "max_severity": "8.0"}]}]}]}
+        self.assertEqual((len(fixed), len(alias)), (300, 300))
+        adv, = osv.advisories(report)
+        self.assertEqual(adv.fixed, [fixed[:100]])
+        self.assertEqual(adv.ids, frozenset({"GHSA-long", alias[:100]}))
+        finding, = osv.cve_findings(_project(), [adv])[0]
+        self.assertIn("Fixed in: " + fixed[:100], finding.detail)
+        self.assertNotIn(fixed[:101], finding.detail)
+        self.assertEqual(finding.ids, frozenset({"GHSA-long", alias[:100]}))
+
 
 class SeverityTests(unittest.TestCase):
     def test_severity_from_cvss_score(self):

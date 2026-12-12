@@ -14,6 +14,10 @@ SCAN_TIMEOUT = 600  # seconds
 # tarfile's "data" filter came with Python 3.12 and was backported to these.
 _FILTER_PYTHONS = "Python 3.10.12+, 3.11.4+ or 3.12+"
 _NO_PACKAGES_RC = 128
+# Longest fixed version and advisory ID (a group's IDs and their aliases) kept,
+# as weekly._cves cuts them: they are the advisory's own text, and they reach
+# the session's input.json.
+FIELD_MAX = 100
 _DB_SEVERITY = {"CRITICAL": "critical", "HIGH": "high", "MODERATE": "medium",
                 "MEDIUM": "medium", "LOW": "low"}
 _RANK = {"unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
@@ -120,6 +124,11 @@ def severity_class(max_severity, vulns: List[dict]) -> str:
     return best
 
 
+def _cut(value):
+    """An advisory string cut to FIELD_MAX characters; any other value as it is."""
+    return value[:FIELD_MAX] if isinstance(value, str) else value
+
+
 def _fixed_versions(vulns: List[dict], package: str) -> List[str]:
     fixed: List[str] = []
     for vuln in vulns:
@@ -128,7 +137,7 @@ def _fixed_versions(vulns: List[dict], package: str) -> List[str]:
                 continue
             for rng in affected.get("ranges") or []:
                 for event in rng.get("events") or []:
-                    version = event.get("fixed")
+                    version = _cut(event.get("fixed"))
                     if version and version not in fixed:
                         fixed.append(version)
     return fixed
@@ -148,6 +157,7 @@ def advisories(report: dict) -> List[Advisory]:
                 ids = group_ids | set(group.get("aliases") or [])
                 for vuln in members:
                     ids |= set(vuln.get("aliases") or [])
+                ids = {_cut(i) for i in ids}  # cut after `members` matched the full IDs
                 if not ids:
                     continue
                 max_severity = group.get("max_severity")
