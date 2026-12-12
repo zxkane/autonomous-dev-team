@@ -3,7 +3,7 @@ import json
 import re
 import unittest
 
-from inspector import guard, proposals
+from inspector import guard, proposal_flow, proposals
 from inspector.model import Finding, IssueStatus
 from inspector.proposals import Action
 from inspector.state import Record, State
@@ -197,6 +197,18 @@ class BookkeepingTests(unittest.TestCase):
         proposals.record_reviewed(st, "k")
         self.assertNotIn("k", st.attempts)
         proposals.record_reviewed(st, "k")
+
+
+class IssueNumberTests(unittest.TestCase):
+    def test_only_ascii_digits_make_a_number(self):
+        # P2: "²".isdigit() is true but int("²") raises, and int("١٢") reads 12.
+        self.assertEqual(proposals.issue_number("o/r#12"), 12)
+        for ref in ("o/r#²", "o/r#١٢", "o/r#", "o/r#1a", None):
+            with self.subTest(ref=ref):
+                self.assertIsNone(proposals.issue_number(ref))
+
+    def test_proposal_flow_uses_the_same_function(self):
+        self.assertIs(proposal_flow.issue_number, proposals.issue_number)
 
 
 def marker(round_, eng, codex):

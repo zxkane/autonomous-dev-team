@@ -21,6 +21,7 @@ from .github import GhError, GitHub
 from .jobs import error_text, write_json
 from .messages import Item
 from .model import Finding
+from .proposals import issue_number
 from .runner import Deps
 from .state import State
 
@@ -35,11 +36,6 @@ NO_LINK_CODES = ("create-retry", "create-stuck", "create-failed", "update-retry"
 def inside(path: str, directory: str) -> bool:
     path, directory = os.path.realpath(path), os.path.realpath(directory)
     return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)
-
-
-def issue_number(ref: Optional[str]) -> Optional[int]:
-    _, _, tail = (ref or "").rpartition("#")
-    return int(tail) if tail.isdigit() else None
 
 
 def make_item(finding: Finding, ref: Optional[str], code: Optional[str]) -> Optional[Item]:

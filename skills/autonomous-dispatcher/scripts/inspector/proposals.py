@@ -45,9 +45,11 @@ def _ref(repo: str, n: int) -> str:
     return "%s#%d" % (repo, n)
 
 
-def _number(ref: Optional[str]) -> Optional[int]:
+def issue_number(ref: Optional[str]) -> Optional[int]:
+    """N of an "owner/repo#N" ref, or None. Only ASCII digits count:
+    str.isdigit() also accepts digits such as "²", which int() refuses."""
     _, _, tail = (ref or "").rpartition("#")
-    return int(tail) if tail.isdigit() else None
+    return int(tail) if tail.isascii() and tail.isdigit() else None
 
 
 def _ensure_record(state: State, key: str, kind: str, findings: List[Finding], repo: str,
@@ -142,7 +144,7 @@ def plan_actions(propose: List[Finding], state: State,
             stuck_keys.update(f.key for f in findings)
             continue
         rec = state.findings.get(key)
-        issue_no = _number(rec.issue) if rec else None
+        issue_no = issue_number(rec.issue) if rec else None
         adopted = marked.get(repo, {}).get(key)
         if issue_no is None and adopted is not None:
             _ensure_record(state, key, "cveissue", findings, repo, now)
