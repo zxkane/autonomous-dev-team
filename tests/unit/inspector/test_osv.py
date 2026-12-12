@@ -1,3 +1,4 @@
+import dataclasses
 import io
 import json
 import os
@@ -26,10 +27,16 @@ def _project():
 
 
 def _adv(ids, package="pkg", version="1.0.0", severity="high", score=8.0,
-         fixed=(), path="package-lock.json", summary="s"):
+         fixed=(), path="package-lock.json"):
     return osv.Advisory(ids=frozenset(ids), package=package, version=version,
                         ecosystem="npm", severity=severity, score=score,
-                        fixed=list(fixed), source_path=path, summary=summary)
+                        fixed=list(fixed), source_path=path)
+
+
+# The advisory texts in fixtures/osv.json. They are written by strangers (a
+# dependency's maintainer can publish one), so no finding carries them (F5).
+SUMMARIES = ("Prototype pollution in example-lib", "A different advisory on the same package",
+             "Denial of service in other-lib")
 
 
 class ScanTests(unittest.TestCase):
@@ -108,8 +115,11 @@ class AdvisoryTests(unittest.TestCase):
         self.assertEqual(self.advs[0].fixed, ["1.0.3", "1.1.0"])
         self.assertEqual(self.advs[1].fixed, ["2.4.1"])
 
-    def test_summary_is_first_non_empty(self):
-        self.assertEqual(self.advs[0].summary, "Prototype pollution in example-lib")
+    def test_advisories_carry_no_summary(self):
+        self.assertNotIn("summary", [f.name for f in dataclasses.fields(osv.Advisory)])
+        for adv in self.advs:
+            for summary in SUMMARIES:
+                self.assertNotIn(summary, repr(adv))
 
     def test_score_and_severity(self):
         self.assertEqual(self.advs[0].score, 9.8)
@@ -182,17 +192,19 @@ class CveFindingsTests(unittest.TestCase):
         self.assertTrue(f.needs_proposal)
         self.assertEqual(f.url, "https://osv.dev/vulnerability/CVE-2099-0001")
         self.assertEqual(f.title, "example-lib 1.0.0: CVE-2099-0001")
-        self.assertIn("Prototype pollution in example-lib", f.detail)
-        self.assertIn("1.0.3", f.detail)
+        self.assertEqual(f.detail, "example-lib 1.0.0 (/work/src/api/package-lock.json). "
+                                   "Fixed in: 1.0.3, 1.1.0")
+        for summary in SUMMARIES:
+            self.assertNotIn(summary, f.detail)
         self.assertEqual(weekly, [advs[1]])
 
     def test_advisories_sharing_a_key_merge_into_one_finding(self):
         a = _adv(["CVE-2099-0001", "GHSA-a"], package="lib-a", version="1.0.0",
                  severity="high", score=7.5, path="api/package-lock.json",
-                 fixed=["1.0.1"], summary="first")
+                 fixed=["1.0.1"])
         b = _adv(["CVE-2099-0001", "GHSA-b"], package="lib-a", version="2.0.0",
                  severity="critical", score=9.1, path="web/package-lock.json",
-                 fixed=["2.0.1"], summary="second")
+                 fixed=["2.0.1"])
         findings, weekly = osv.cve_findings(_project(), [a, b])
         self.assertEqual(weekly, [])
         self.assertEqual(len(findings), 1)

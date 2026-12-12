@@ -23,6 +23,9 @@ class OsvError(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class Advisory:
+    """One advisory group of one package. It keeps no free text from the
+    advisory (its summary or details): anyone who maintains a dependency can
+    publish an advisory, so that text is strangers' text."""
     ids: FrozenSet[str]
     package: str
     version: str
@@ -31,7 +34,6 @@ class Advisory:
     score: Optional[float]
     fixed: List[str]
     source_path: str
-    summary: str
 
 
 def extract_tarball(path: str, dest: str) -> str:
@@ -146,17 +148,15 @@ def advisories(report: dict) -> List[Advisory]:
                     ecosystem=info.get("ecosystem", ""),
                     severity=severity_class(max_severity, members),
                     score=_score(max_severity),
-                    fixed=_fixed_versions(members, name), source_path=path,
-                    summary=next((v["summary"] for v in members
-                                  if v.get("summary")), "")))
+                    fixed=_fixed_versions(members, name), source_path=path))
     return out
 
 
 def _detail_line(adv: Advisory) -> str:
+    """Package, version, lockfile path and fixed versions; the finding carries
+    the IDs and the severity."""
     fixed = ", ".join(adv.fixed) if adv.fixed else "no fixed version known"
-    return "%s %s (%s): %s. Fixed in: %s" % (
-        adv.package, adv.version, adv.source_path,
-        adv.summary or "no summary", fixed)
+    return "%s %s (%s). Fixed in: %s" % (adv.package, adv.version, adv.source_path, fixed)
 
 
 def cve_findings(project: Project,

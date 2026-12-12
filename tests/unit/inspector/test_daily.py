@@ -402,6 +402,28 @@ class ProposalTests(DailyCase):
                       % ALPHA, self.posts[0]["text"])
         self.assertEqual(self.state().findings["cveissue:" + ALPHA].issue, "%s#77" % ALPHA)
 
+    def test_advisory_summaries_reach_neither_the_session_nor_the_saved_advisories(self):
+        # An advisory's summary is free text from strangers (F5); its IDs,
+        # package, versions and severity still reach the session.
+        with open(os.path.join(HERE, "fixtures", "osv.json"), encoding="utf-8") as fh:
+            self.world.osv_reports["alpha"] = json.load(fh)
+        self.world.on_session = creates_issue()
+        self.run_daily()
+        finding = self.world.sessions[0]["input"]["findings"][0]
+        self.assertTrue(finding["detail"].startswith("example-lib 1.0.0 ("), finding["detail"])
+        self.assertIn("Fixed in: 1.0.3, 1.1.0", finding["detail"])
+        self.assertIn("CVE-2099-0001", finding["ids"])
+        self.assertEqual(finding["severity"], "critical")
+        session_input = json.dumps(self.world.sessions[0]["input"], ensure_ascii=False)
+        with open(self.path("osv/alpha.json"), encoding="utf-8") as fh:
+            saved = fh.read()
+        self.assertNotIn('"summary"', saved)
+        for summary in ("Prototype pollution in example-lib",
+                        "A different advisory on the same package",
+                        "Denial of service in other-lib"):
+            self.assertNotIn(summary, session_input)
+            self.assertNotIn(summary, saved)
+
     def _seed_cve_issue(self, labels):
         with open(os.path.join(HERE, "fixtures", "osv.json"), encoding="utf-8") as fh:
             self.world.osv_reports["alpha"] = json.load(fh)
