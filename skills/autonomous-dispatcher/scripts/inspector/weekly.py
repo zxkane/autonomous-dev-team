@@ -104,14 +104,6 @@ def _repos(cfg) -> List[str]:
 # -- expiry ------------------------------------------------------------------
 
 
-def _expiry_start(reviewed: Optional[datetime.datetime], st) -> Optional[datetime.datetime]:
-    """When an issue's expiry period starts: the later of its latest review
-    marker (`reviewed`; its creation when it has none) and its latest body
-    edit. None when it has neither time."""
-    times = [t for t in (reviewed or st.created_at, st.last_edited_at) if t is not None]
-    return max(times) if times else None
-
-
 def _open_proposal(st) -> bool:
     """True for an open issue with a proposal label and none of the pipeline labels."""
     labels = set(st.labels)
@@ -121,8 +113,11 @@ def _open_proposal(st) -> bool:
 
 def _period_over(reviewed: Optional[datetime.datetime], st, now: datetime.datetime,
                  limit: datetime.timedelta) -> bool:
-    start = _expiry_start(reviewed, st)
-    return start is not None and now - start >= limit
+    """True when an issue's expiry period is over. It starts at the later of its
+    latest review marker (`reviewed`; its creation when it has none) and its
+    latest body edit; an issue with neither time does not expire."""
+    times = [t for t in (reviewed or st.created_at, st.last_edited_at) if t is not None]
+    return bool(times) and now - max(times) >= limit
 
 
 def expire(cfg, deps: Deps, state: State, now: datetime.datetime, *,
@@ -171,18 +166,18 @@ def expire(cfg, deps: Deps, state: State, now: datetime.datetime, *,
             except GhError as exc:
                 logger.warning("cannot expire %s: %s", ref, error_text(exc))
                 continue
-            if not dry_run:
-                try:
-                    gh.comment(repo, number, EXPIRY_COMMENT.format(
-                        days=cfg.limits.proposal_expiry_days))
-                except GhError as exc:
-                    logger.warning("%s is closed; its expiry comment failed: %s", ref,
-                                   error_text(exc))
             closed.append(ref)
-            if not dry_run:
-                for rec in state.findings.values():
-                    if rec.issue == ref:
-                        rec.status, rec.status_changed = "expired", now
+            if dry_run:
+                continue
+            try:
+                gh.comment(repo, number, EXPIRY_COMMENT.format(
+                    days=cfg.limits.proposal_expiry_days))
+            except GhError as exc:
+                logger.warning("%s is closed; its expiry comment failed: %s", ref,
+                               error_text(exc))
+            for rec in state.findings.values():
+                if rec.issue == ref:
+                    rec.status, rec.status_changed = "expired", now
     return closed
 
 
