@@ -237,6 +237,12 @@ class OtherMessageTests(unittest.TestCase):
         self.assertEqual(m.watchdog_unreachable("timeout", "东京"), "读不到巡检状态（timeout），请检查东京")
         self.assertEqual(m.watchdog_missing("东京"), "找不到巡检的成功记录，请检查东京上的巡检 cron")
         self.assertEqual(m.watchdog_missing("a<b>"), "找不到巡检的成功记录，请检查a&lt;b&gt;上的巡检 cron")
+        self.assertEqual(m.watchdog_future("12-12 01:11", "东京"),
+                         "巡检的最后成功时间（12-12 01:11）在未来，两台主机的时钟可能不一致，"
+                         "请检查东京和看门狗所在主机的时钟")
+        self.assertEqual(m.watchdog_future("<t>", "a<b>"),
+                         "巡检的最后成功时间（&lt;t&gt;）在未来，两台主机的时钟可能不一致，"
+                         "请检查a&lt;b&gt;和看门狗所在主机的时钟")
 
     def test_dates_render_in_configured_timezone(self):
         when = datetime.datetime(2026, 12, 11, 23, 30, tzinfo=datetime.timezone.utc)

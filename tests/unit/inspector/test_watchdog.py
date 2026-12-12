@@ -24,6 +24,10 @@ def epoch_ago(hours):
     return int((NOW - datetime.timedelta(hours=hours)).timestamp())
 
 
+def epoch_ahead(minutes, now=NOW):
+    return int((now + datetime.timedelta(minutes=minutes)).timestamp())
+
+
 def invocation(status="Success", out="", code=0):
     return Result(0, json.dumps({"Status": status, "ResponseCode": code,
                                  "StandardOutputContent": out}), "")
@@ -104,6 +108,10 @@ class WatchdogCase(JobCase):
             hours, messages.time_label(
                 datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc), "UTC"),
             LABEL)
+
+    def future_text(self, epoch):
+        return messages.watchdog_future(messages.time_label(
+            datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc), "UTC"), LABEL)
 
 
 class SsmCallTests(WatchdogCase):
@@ -328,6 +336,57 @@ class DecisionTests(WatchdogCase):
         stale = NOW + datetime.timedelta(hours=40)
         self.run_watchdog(SsmRunner([success(epoch_ago(30))]), now=stale)
         self.assertEqual(len(self.posts), 2)
+
+    def test_a_last_success_over_ten_minutes_ahead_alerts_and_is_no_recovery(self):
+        # P17: the inspector host's clock is ahead. Read as fresh, this time
+        # would clear the earlier alert and hide the outage.
+        self.run_watchdog(SsmRunner([success(epoch_ago(30))]))  # an earlier stale alert
+        later = NOW + datetime.timedelta(hours=1)
+        ahead = epoch_ahead(11, now=later)
+        with self.assertLogs("inspector.watchdog", "INFO") as logged:
+            self.assertEqual(self.run_watchdog(SsmRunner([success(ahead)]), now=later), 0)
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.posts[1]["text"], self.future_text(ahead))
+        self.assertEqual(self.alert(), {"alerted_for": "future:%d" % ahead,
+                                        "alerted_at": later.isoformat()})
+        self.assertNotIn("fresh", "\n".join(logged.output))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.run_watchdog(SsmRunner([success(ahead)]), now=later, dry_run=True)
+        self.assertIn("watchdog: future", out.getvalue())
+        self.assertNotIn("fresh", out.getvalue())
+
+    def test_a_future_time_follows_the_realert_rules(self):
+        ahead = epoch_ahead(100 * 60)  # still ahead three days later
+        self.run_watchdog(SsmRunner([success(ahead)]))
+        self.assertEqual(self.posts[0]["text"], self.future_text(ahead))
+        hour = NOW + datetime.timedelta(hours=1)
+        self.assertEqual(self.run_watchdog(SsmRunner([success(ahead)]), now=hour), 0)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.alert(), {"alerted_for": "future:%d" % ahead,
+                                        "alerted_at": NOW.isoformat()})
+        again = NOW + datetime.timedelta(hours=72)
+        self.run_watchdog(SsmRunner([success(ahead)]), now=again)
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.alert()["alerted_at"], again.isoformat())
+        # a different future time is a new situation, alerted at once
+        self.run_watchdog(SsmRunner([success(ahead + 60)]), now=again)
+        self.assertEqual(len(self.posts), 3)
+
+    def test_a_future_time_past_the_last_date_is_shown_as_the_number(self):
+        far = 999999999999999  # 15 digits: _read_epoch accepts it, no datetime holds it
+        self.assertEqual(self.run_watchdog(SsmRunner([success(far)])), 0)
+        self.assertEqual(self.posts[0]["text"], messages.watchdog_future(str(far), LABEL))
+        self.assertEqual(self.alert()["alerted_for"], "future:%d" % far)
+
+    def test_up_to_ten_minutes_ahead_is_fresh(self):
+        for minutes in (5, 10):
+            with self.subTest(minutes=minutes):
+                self.run_watchdog(SsmRunner([MISSING]))  # an alert to clear
+                self.assertTrue(os.path.exists(self.alert_file()))
+                self.assertEqual(self.run_watchdog(SsmRunner([success(epoch_ahead(minutes))])), 0)
+                self.assertFalse(os.path.exists(self.alert_file()))
+        self.assertEqual(len(self.posts), 2)  # the two missing alerts only
 
     def test_stale_hours_override(self):
         epoch = epoch_ago(5)

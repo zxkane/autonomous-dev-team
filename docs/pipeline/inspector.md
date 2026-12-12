@@ -8,7 +8,7 @@ It has three jobs:
 |---|---|---|
 | `daily` | the inspector host | Collects CI failures, stalled issues, idle pipeline issues, dispatcher health and known vulnerabilities (OSV scan); reconciles them with its ledger; posts one Slack report; asks a model session to open a `proposal` issue for each finding that deserves one. |
 | `weekly` | the inspector host | Closes proposals nobody answered for `limits.proposal_expiry_days`, collects a week of pipeline metrics, has a model session write the report from them, posts it, and files up to `limits.weekly_suggestions` suggestions through the same proposal flow. |
-| `watchdog` | a second host | Checks over AWS SSM that the daily job's `last-success` file on the inspector host is fresh, and alerts the Slack channel when it is stale, missing or unreachable. |
+| `watchdog` | a second host | Checks over AWS SSM that the daily job's `last-success` file on the inspector host is fresh, and alerts the Slack channel when it is stale, missing or unreachable, or when its time lies more than 10 minutes ahead of the second host's clock (the two hosts' clocks differ; up to 10 minutes ahead counts as fresh). |
 
 A model session only ever runs inside a proposal session or the weekly report session. Everything else is collected deterministically.
 

@@ -2,8 +2,10 @@
 
 It runs hourly on a second host. Over AWS SSM it reads the modification time
 of the daily job's last-success file, and alerts the Slack channel when that
-file is stale, missing or unreadable. One alert per situation; it is repeated
-only after `realert_hours`, and the alert state is cleared on recovery.
+file is stale, missing or unreadable, or when its time lies more than
+CLOCK_SKEW_SECONDS ahead of this host's clock (the two hosts' clocks differ).
+One alert per situation; it is repeated only after `realert_hours`, and the
+alert state is cleared on recovery.
 """
 import datetime
 import json
@@ -25,10 +27,15 @@ SSM_TIMEOUT = 60
 POLL_INTERVAL = 5
 POLL_LIMIT = 24  # 24 polls, 5 s apart: the 120 s the SSM answer may take
 PENDING = ("Pending", "InProgress", "Delayed")
+# How far the last success may lie ahead of this host's clock and still count as
+# fresh; further ahead, the two hosts' clocks differ, and fresh would clear an
+# alert while the inspector may have stopped.
+CLOCK_SKEW_SECONDS = 600
 
 # situation kinds
 FRESH, STALE, MISSING, UNREACHABLE = "fresh", "stale", "missing", "unreachable"
-READ = "read"  # _read_epoch got an epoch; _situation decides fresh or stale
+FUTURE = "future"
+READ = "read"  # _read_epoch got an epoch; _situation decides fresh, stale or future
 
 
 def configure_logging(cfg, dry_run: bool) -> None:
@@ -109,12 +116,23 @@ def _situation(cfg, deps: Deps, now: datetime.datetime, limit: float):
         return UNREACHABLE, UNREACHABLE, messages.watchdog_unreachable(value, label)
     if kind == MISSING:
         return MISSING, MISSING, messages.watchdog_missing(label)
+    if value - now.timestamp() > CLOCK_SKEW_SECONDS:
+        return (FUTURE, "%s:%d" % (FUTURE, value),
+                messages.watchdog_future(_time_text(cfg, value), label))
     hours = (now.timestamp() - value) / 3600
     if hours <= limit:
         return FRESH, None, None
-    last = datetime.datetime.fromtimestamp(value, tz=datetime.timezone.utc)
-    when = messages.time_label(last, cfg.timezone)
-    return STALE, str(value), messages.watchdog_stale(int(hours), when, label)
+    return STALE, str(value), messages.watchdog_stale(int(hours), _time_text(cfg, value), label)
+
+
+def _time_text(cfg, value: int) -> str:
+    """The epoch as a local time label, or as the number when no date holds it
+    (_read_epoch accepts up to 15 digits; datetime ends with the year 9999)."""
+    try:
+        last = datetime.datetime.fromtimestamp(value, tz=datetime.timezone.utc)
+        return messages.time_label(last, cfg.timezone)
+    except (OverflowError, ValueError, OSError):
+        return str(value)
 
 
 def _load_alert(path: str) -> Optional[Tuple[str, datetime.datetime]]:

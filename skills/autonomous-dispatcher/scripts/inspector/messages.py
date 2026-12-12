@@ -258,6 +258,11 @@ def watchdog_unreachable(error: str, label: str) -> str:
     return "读不到巡检状态（%s），请检查%s" % (clean(error), clean(label))
 
 
+def watchdog_future(last_time: str, label: str) -> str:
+    return "巡检的最后成功时间（%s）在未来，两台主机的时钟可能不一致，请检查%s和看门狗所在主机的时钟" % (
+        clean(last_time), clean(label))
+
+
 def range_label(start: datetime.datetime, end: datetime.datetime, tz: str) -> str:
     return "%s ~ %s" % (date_label(start, tz), date_label(end, tz))
 
