@@ -502,12 +502,38 @@ class ProposalTests(DailyCase):
             work = os.path.dirname(sess["cwd"])
             seen.append((sess["input"]["repo"],
                          os.path.isdir(os.path.join(work, "alpha")),
-                         os.path.isdir(os.path.join(work, "beta"))))
+                         os.path.isdir(os.path.join(work, "beta")),
+                         os.path.exists(os.path.join(work, "session-0")),
+                         os.path.exists(os.path.join(work, "guard-0.json"))))
             creates_issue()(world, sess)
 
         self.world.on_session = hook
         self.assertEqual(self.run_daily(), 0)
-        self.assertEqual(seen, [(ALPHA, True, True), (BETA, False, True)])
+        self.assertEqual(seen, [(ALPHA, True, True, True, True),
+                                (BETA, False, True, False, False)])
+
+    def test_failed_private_cleanup_stops_public_sessions(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.runs[BETA] = [ci_run(BETA)]
+        self.world.on_session = creates_issue()
+        def refuse(path, **kw):  # the final best-effort cleanup passes ignore_errors
+            if not kw.get("ignore_errors"):
+                raise OSError("busy")
+
+        with mock.patch.object(daily.shutil, "rmtree", side_effect=refuse):
+            self.assertEqual(self.run_daily(), 0)
+        self.assertEqual([s["input"]["repo"] for s in self.world.sessions], [ALPHA])
+        self.assertIn("提案会话没有运行：cleanup", self.posts[0]["text"])
+        self.assertEqual(self.state().attempts, {})
+
+    def test_private_path_that_survives_deletion_stops_public_sessions(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.runs[BETA] = [ci_run(BETA)]
+        self.world.on_session = creates_issue()
+        with mock.patch.object(daily.shutil, "rmtree"):  # does nothing
+            self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(len(self.world.sessions), 1)
+        self.assertIn("提案会话没有运行：cleanup", self.posts[0]["text"])
 
     def test_reviewed_proposal_is_not_announced_again(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]

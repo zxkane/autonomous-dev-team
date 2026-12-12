@@ -366,20 +366,40 @@ class _Run:
         todo.sort(key=lambda a: a.repo in public)  # stable within each group
         purged = False
         for index, action in enumerate(todo):
-            if action.repo in public and not purged:
-                purged = True
-                self._purge_private_sources(public)
             try:
+                if action.repo in public and not purged:
+                    purged = True
+                    self._purge_private(public, range(index))
                 self._act(action, index)
             except _RunWide as exc:
                 out.session_error = str(exc)
                 logger.error("proposal sessions stopped: %s", exc)
                 break
 
-    def _purge_private_sources(self, public: Set[str]) -> None:
+    def _purge_private(self, public: Set[str], private_indexes) -> None:
+        """Delete everything this run made for non-public repos: unpacked
+        source, session workdirs and guard configs. Fails closed."""
+        paths = [os.path.join(self.work, p.id) for p in self.cfg.projects
+                 if p.repo not in public]
+        for i in private_indexes:
+            paths += [os.path.join(self.work, "session-%d" % i),
+                      os.path.join(self.work, "guard-%d.json" % i)]
+        try:
+            for path in paths:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                elif os.path.lexists(path):
+                    os.unlink(path)
+        except OSError as exc:
+            logger.error("cannot delete private files before public sessions: %s",
+                         _error_text(exc))
+            raise _RunWide("cleanup") from None
+        left = [p for p in paths if os.path.lexists(p)]
+        if left:
+            logger.error("private files remain: %d path(s)", len(left))
+            raise _RunWide("cleanup")
         for project in self.cfg.projects:
             if project.repo not in public:
-                shutil.rmtree(os.path.join(self.work, project.id), ignore_errors=True)
                 self.code_dirs.pop(project.repo, None)
 
     def _cve_labels(self, propose: List[Finding],
