@@ -2671,6 +2671,8 @@ def _judge_gh_write(op, args, ctx):
     if op == "create":
         if positionals:
             raise _Deny("gh issue create takes no positional argument; pass everything as flags")
+        if not values.get("label"):
+            raise _Deny(_create_label_reason(ctx.cfg.allowed_labels))
     elif len(positionals) != 1 or not _ISSUE_NUMBER.fullmatch(positionals[0]):
         raise _Deny("gh issue %s needs exactly one issue number (for example: gh issue %s 12 "
                     "-R %s --body-file FILE)" % (op, op, repo))
@@ -2691,6 +2693,15 @@ def _judge_gh_write(op, args, ctx):
     for path in values.get("body-file", []):
         text = _read_body_file(path, ctx, write)
         _check_text("the body file %s" % path, text, repo, public, ctx)
+
+
+def _create_label_reason(allowed):
+    """Why a gh issue create without --label is denied: the inspector finds its
+    proposals by their label, so a create must carry one of the allowed labels."""
+    if not allowed:
+        return "gh issue create needs at least one --label, and this session may add no label"
+    return ("gh issue create needs at least one --label; add %s"
+            % " or ".join("--label " + label for label in allowed))
 
 
 def _parse_write_flags(op, args):

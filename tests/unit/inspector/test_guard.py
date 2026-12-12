@@ -213,6 +213,42 @@ class GhWriteTests(GuardCase):
                              "--label proposal,autonomous")
         self.assertIn("autonomous", reason)
 
+    def test_create_needs_an_allowed_label(self):
+        # Without its label no re-review or expiry finds the issue, so a create
+        # must carry one, and the reason names the form to use.
+        b = self.body("x\n<!-- inspector-key: ci:o/pub:test -->\n")
+        for command in ("gh issue create -R o/pub --title t --body-file %s" % b,
+                        "gh issue create -R o/priv --title t --body x",
+                        "gh issue create --repo=o/pub -t t -F %s" % b):
+            with self.subTest(command=command):
+                reason = self.denied(command)
+                self.assertIn("gh issue create needs at least one --label", reason)
+                self.assertIn("add --label proposal", reason)
+        self.check([
+            ("gh issue create -R o/pub --title t --body-file %s --label proposal" % b, True),
+            ("gh issue create -R o/pub --title t --body-file %s -l proposal" % b, True),
+            ("gh issue create -R o/pub --title t --body-file %s --label=proposal" % b, True),
+            ("gh issue edit 5 -R o/pub --title t --body-file %s" % b, True),
+            ("gh issue comment 5 -R o/pub --body-file %s" % b, True),
+        ])
+        # The form is built from the session's allowed labels.
+        two = self.make_cfg(allowed_labels=["proposal", "triage"])
+        self.assertIn("add --label proposal or --label triage",
+                      self.denied("gh issue create -R o/pub --title t --body x", cfg=two))
+        # With no allowed label, a create is denied without naming one.
+        none = self.make_cfg(allowed_labels=[])
+        for command in ("gh issue create -R o/pub --title t --body x",
+                        "gh issue create -R o/pub --title t --body x --label proposal"):
+            with self.subTest(command=command):
+                self.assertNotIn("add --label", self.denied(command, cfg=none))
+        self.assertIn("may add no label", self.denied("gh issue create -R o/pub --title t "
+                                                      "--body x", cfg=none))
+        # A session without a write repository (the weekly report's) is denied
+        # by the repository check first.
+        report = self.make_cfg(write_repos=[], allowed_labels=[])
+        self.assertIn("this session may not write to o/pub",
+                      self.denied("gh issue create -R o/pub --title t --body x", cfg=report))
+
     def test_edit_cannot_change_labels(self):
         self.check([
             ("gh issue edit 5 -R o/pub --add-label autonomous", False),
@@ -256,7 +292,8 @@ class GhWriteTests(GuardCase):
     def test_dynamic_values_denied(self):
         b = self.body("x\n")
         self.check([
-            ('gh issue create -R o/priv --title "$(cat t.txt)" --body-file %s' % b, False),
+            ('gh issue create -R o/priv --title "$(cat t.txt)" --body-file %s --label proposal'
+             % b, False),
             ('gh issue comment 5 -R o/priv --body "$BODY"', False),
             ('gh issue comment 5 -R o/priv --body "Run `npm test` first"', False),
             ('gh issue comment 5 -R o/priv --body-file "$F"', False),
