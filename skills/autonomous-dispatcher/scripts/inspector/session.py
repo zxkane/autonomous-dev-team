@@ -91,26 +91,36 @@ def _tail(text: str) -> str:
     return "\n".join(text.splitlines()[-TAIL_LINES:])
 
 
+def _check_tools(tools) -> None:
+    """tools must be a comma-separated list of tool names. An empty name or
+    one with whitespace in it is refused, and so is `default`, which gives the
+    session every built-in tool."""
+    if not isinstance(tools, str) or not tools:
+        raise ValueError("tools must be a non-empty comma-separated list of tool names")
+    for name in tools.split(","):
+        if not name or any(c.isspace() for c in name) or name.lower() == "default":
+            raise ValueError("tools %r is not a comma-separated list of tool names" % tools)
+
+
 def run_session(runner, cfg, *, prompt: str, workdir: str, tools: str,
-                gh_token: Optional[str], guard_cfg_path: Optional[str],
+                gh_token: Optional[str], guard_cfg_path: str,
                 add_dirs: List[str]) -> SessionOutcome:
-    names = {t.strip() for t in tools.split(",")}
+    """Run one headless session in workdir. Every session runs under the
+    guard, so a guard config outside its directories is required."""
     if guard_cfg_path is None:
-        if names & set(WRITE_TOOLS):
-            raise ValueError("tools %r need a guard config" % tools)
-    else:
-        for directory in [workdir] + list(add_dirs):
-            if _inside(guard_cfg_path, directory):
-                raise ValueError("the guard config must be outside the session's directories")
+        raise ValueError("every session needs a guard config")
+    _check_tools(tools)
+    for directory in [workdir] + list(add_dirs):
+        if _inside(guard_cfg_path, directory):
+            raise ValueError("the guard config must be outside the session's directories")
     env = _session_env(cfg, gh_token)
     argv = list(cfg.model.launcher) + [
         "-p", prompt, "--model", cfg.model.model, "--output-format", "text",
         "--no-session-persistence", "--strict-mcp-config",
         "--permission-mode", "bypassPermissions", "--tools", tools]
-    if guard_cfg_path is not None:
-        command = shlex.join([sys.executable, "-I", GUARD_HOOK, os.path.abspath(guard_cfg_path)])
-        argv += ["--settings", json.dumps({"hooks": {"PreToolUse": [
-            {"matcher": HOOK_MATCHER, "hooks": [{"type": "command", "command": command}]}]}})]
+    command = shlex.join([sys.executable, "-I", GUARD_HOOK, os.path.abspath(guard_cfg_path)])
+    argv += ["--settings", json.dumps({"hooks": {"PreToolUse": [
+        {"matcher": HOOK_MATCHER, "hooks": [{"type": "command", "command": command}]}]}})]
     for directory in add_dirs:
         argv += ["--add-dir", directory]
     out_path = os.path.join(workdir, OUTPUT_FILE)

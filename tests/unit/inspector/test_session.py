@@ -1,5 +1,4 @@
 import json
-import logging
 import os
 import shlex
 import sys
@@ -8,7 +7,7 @@ import time
 import unittest
 from unittest import mock
 
-from inspector import session, slack
+from inspector import session, slack, weekly
 from inspector.config import (Config, Host, ModelCfg, PipelineRepo, SessionApp,
                               Slack, Watchdog)
 from inspector.model import Limits
@@ -106,7 +105,7 @@ class RunSessionTests(TmpDirCase):
         self.assertEqual(argv[argv.index("--model") + 1], "opus[1m]")
         self.assertEqual(argv[argv.index("--output-format") + 1], "text")
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
-        self.assertEqual(argv[argv.index("--tools") + 1], session.PROPOSAL_TOOLS)
+        self.assertEqual(argv[argv.index("--tools") + 1], "Bash,Read,Write,Edit,Glob,Grep,Skill")
         self.assertEqual(argv[argv.index("--add-dir") + 1], self.code)
         self.assertEqual(argv.count("--add-dir"), 1)
         self.assertFalse([a for a in argv if TOKEN in a or "stale" in a])
@@ -150,19 +149,37 @@ class RunSessionTests(TmpDirCase):
     def test_env_without_gh_token_when_none(self):
         os.environ["GH_TOKEN"] = "parent-token"
         r = FakeRunner({("cc",): Result(0, "", "")})
-        self.run_it(r, gh_token=None, tools="Read,Glob,Grep", guard_cfg_path=None)
+        self.run_it(r, gh_token=None, tools="Read,Glob,Grep")
         env = r.calls[0]["env"]
         self.assertNotIn("GH_TOKEN", env)
-        self.assertNotIn("--settings", r.calls[0]["argv"])
+        self.assertIn("--settings", r.calls[0]["argv"])  # still guarded
 
-    def test_no_guard_config_only_for_tools_without_writes(self):
+    def test_tool_lists_are_pinned(self):
+        self.assertEqual(session.PROPOSAL_TOOLS, "Bash,Read,Write,Edit,Glob,Grep,Skill")
+        self.assertEqual(weekly.REPORT_TOOLS, "Read,Write")
+
+    def test_every_session_needs_a_guard_config(self):
         r = FakeRunner({("cc",): Result(0, "", "")})
-        for tools in ("Read,Bash", "Read,Write", "Edit", "MultiEdit,Read", "NotebookEdit"):
-            with self.assertRaises(ValueError):
-                self.run_it(r, tools=tools, guard_cfg_path=None)
+        for tools in ("Read", "Read,Glob,Grep,Skill", "Read,Bash", "Read,Write", "Edit",
+                      "MultiEdit,Read", "NotebookEdit", session.PROPOSAL_TOOLS,
+                      weekly.REPORT_TOOLS):
+            with self.subTest(tools=tools):
+                with self.assertRaises(ValueError):
+                    self.run_it(r, tools=tools, guard_cfg_path=None)
         self.assertEqual(r.calls, [])
-        self.run_it(r, tools="Read,Glob,Grep,Skill", guard_cfg_path=None)
-        self.assertEqual(len(r.calls), 1)
+
+    def test_tools_must_be_a_list_of_tool_names(self):
+        # `default` gives every built-in tool; a space-separated list is one
+        # name to a comma split.
+        r = FakeRunner({("cc",): Result(0, "", "")})
+        for tools in ("default", "Default", "Read,default", "Bash Read", "Read, Write",
+                      " Read", "Read\tWrite", "", "Read,,Write", ",Read", "Read,", None):
+            with self.subTest(tools=tools):
+                with self.assertRaises(ValueError):
+                    self.run_it(r, tools=tools)
+        self.assertEqual(r.calls, [])
+        self.run_it(r, tools="Read")
+        self.assertEqual(r.calls[0]["argv"][r.calls[0]["argv"].index("--tools") + 1], "Read")
 
     def test_guard_config_must_be_outside_write_directories(self):
         r = FakeRunner({("cc",): Result(0, "", "")})
@@ -253,7 +270,7 @@ class RunSessionTests(TmpDirCase):
         started = time.monotonic()
         out = session.run_session(
             SubprocessRunner(kill_grace=2), cfg, prompt="p", workdir=self.work,
-            tools="Read", gh_token=None, guard_cfg_path=None, add_dirs=[])
+            tools="Read", gh_token=None, guard_cfg_path=self.guard_cfg, add_dirs=[])
         self.assertLess(time.monotonic() - started, 20)
         self.assertTrue(out.timed_out)
         self.assertFalse(out.ok)
