@@ -687,8 +687,15 @@ class ReportFlowTests(WeeklyCase):
         StateStore(self.state_dir).save(State(attempts={key: 2, "other": 1}))
         self.run_weekly()
         self.assertEqual(self.captured[0]["stuck"], [key])
-        self.assertEqual(self.state().attempts, {"other": 1})
+        self.assertEqual(self.state().attempts, {})  # R39b: every count is cleared
         self.assertEqual(self.runs()[0]["stuck"], [key])
+
+    def test_dry_run_leaves_every_attempt_count(self):
+        key = "ci:%s:CI" % ALPHA
+        StateStore(self.state_dir).save(State(attempts={key: 2, "other": 1}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.run_weekly(dry_run=True), 0)
+        self.assertEqual(self.state().attempts, {key: 2, "other": 1})
 
     def test_dry_run_prints_root_expiry_and_metrics_and_changes_nothing(self):
         key = "ci:%s:CI" % ALPHA
@@ -964,15 +971,17 @@ class SuggestionTests(WeeklyCase):
         self.assertEqual(self.world.count("cc"), 1)
         self.assertEqual(self.state().attempts, {})
 
-    def test_failed_creation_is_retried_then_stuck_and_later_reset(self):
+    def test_failed_creation_is_counted_and_the_weekly_reset_clears_it(self):
         self.use([suggestion("one", title="一")], create=lambda w, s: None)
         key = "suggestion:%s:one" % ALPHA
         self.run_weekly()
         self.assertIn("提案未建成，明天重试", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {key: 1})
-        self.run_weekly()
-        self.assertIn("提案两次没建成，需要你看日志", self.posts[1]["text"])
-        self.assertEqual(self.state().attempts, {key: 2})
+        self.posts.clear()
+        self.run_weekly()  # R39b: the reset clears the count before the new try
+        self.assertIn("提案未建成，明天重试", self.posts[0]["text"])
+        self.assertEqual(self.state().attempts, {key: 1})
+        StateStore(self.state_dir).save(State(attempts={key: 2}))
         self.posts.clear()
         self.run_weekly()  # stuck: listed, cleared, and given its tries again
         self.assertEqual(self.captured[-1]["stuck"], [key])

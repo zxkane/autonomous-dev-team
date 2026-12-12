@@ -634,8 +634,7 @@ class _Run:
             self._print(metrics)
             return
         metrics["expired_now"] = list(self.expired)
-        for key in self.stuck:  # each stuck key gets its retries again this week
-            self.state.attempts.pop(key, None)
+        self.state.attempts = {}  # R35: the weekly reset clears every count
         self.stage = "report"
         report = self._report(metrics)
         self.stage = "suggestions"
