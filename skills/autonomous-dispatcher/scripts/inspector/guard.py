@@ -166,6 +166,17 @@ _ACTIONS_URL = re.compile(r"(https://github\.com/[\w.-]+/[\w.-]+/actions/runs/)\
 # keeps it out of reasons and logs.
 _GITHUB_TOKEN = re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")
 
+# Other credential shapes a gh write must not post (R34a): (kind, detect, mask).
+_CREDENTIAL_SHAPES = (
+    ("private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+                r"(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)", re.S)),
+    ("Slack token", re.compile(r"\b(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]+"),
+     re.compile(r"\b(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]+")),
+    ("AWS access key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+)
+
 DRY_RUN_LOG = "guard-dry-run.log"
 
 _FIELDS = ("write_dirs", "write_repos", "public_repos", "deny_patterns",
@@ -618,7 +629,10 @@ def mask_tokens(text: str, secrets: Sequence[str] = ()) -> str:
     """text with every GitHub token and every secret value replaced by ***."""
     for secret in sorted((s for s in secrets if s), key=len, reverse=True):
         text = text.replace(secret, "***")
-    return _GITHUB_TOKEN.sub("***", text)
+    text = _GITHUB_TOKEN.sub("***", text)
+    for _, _, mask in _CREDENTIAL_SHAPES:
+        text = mask.sub("***", text)
+    return text
 
 
 def append_log(path: str, fields: Dict[str, object]) -> None:
@@ -2715,6 +2729,10 @@ def _check_text(what, text, repo, public, ctx):
                         "leave it out" % (what, marker))
     if _GITHUB_TOKEN.search(text) or any(secret in text for secret in ctx.secrets):
         raise _Deny("%s contains a GitHub token; leave it out" % what)
+    for kind, found, _ in _CREDENTIAL_SHAPES:
+        if found.search(text):
+            raise _Deny("%s contains what looks like a credential (%s); leave it out"
+                        % (what, kind))
     if public:
         pattern = scan_public(text, ctx.cfg.deny_patterns)
         if pattern:
