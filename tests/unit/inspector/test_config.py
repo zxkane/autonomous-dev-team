@@ -55,6 +55,25 @@ class ConfigTests(unittest.TestCase):
         for job in ("daily", "weekly", "watchdog"):
             cfg.require(job)
 
+    def test_unknown_top_level_key_rejected(self):
+        data = _example()
+        data["deny_pattern"] = ["typo"]
+        data["zzz"] = 1
+        with self.assertRaises(config.ConfigError) as ctx:
+            config.load_config(self._write(data))
+        self.assertIn("unknown top-level key(s): deny_pattern, zzz", str(ctx.exception))
+
+    def test_config_check_exits_2_on_unknown_top_level_key(self):
+        fakes = self._fake_handlers()
+        data = _example()
+        data["deny_pattern"] = ["typo"]
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc = cli.main(["config-check", "--config", self._write(data), "--job", "daily"])
+        self.assertEqual(rc, 2)
+        self.assertIn("deny_pattern", err.getvalue())
+        self._assert_no_job_ran(fakes)
+
     def test_limits_omitted_uses_defaults(self):
         data = _example()
         del data["limits"]

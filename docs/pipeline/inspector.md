@@ -50,7 +50,7 @@ bash skills/autonomous-dispatcher/scripts/install-inspector-timer.sh \
 
 ## Configuration
 
-A JSON file; `~` is expanded in every path key. Unknown keys are rejected. `inspector.example.json` is the template. "Needed by" lists the jobs that refuse to start without the key (`run.py config-check --job <job>` reports what is missing; "all" means daily, weekly and watchdog).
+A JSON file; `~` is expanded in every path key. Unknown keys are rejected at every level, top-level keys included, so a misspelt key fails `config-check` instead of being ignored. `inspector.example.json` is the template. "Needed by" lists the jobs that refuse to start without the key (`run.py config-check --job <job>` reports what is missing; "all" means daily, weekly and watchdog).
 
 | Key | Type | Default | Needed by |
 |---|---|---|---|

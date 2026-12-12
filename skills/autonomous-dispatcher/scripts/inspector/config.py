@@ -189,6 +189,10 @@ def load_config(path: str) -> Config:
     if not isinstance(data, dict):
         raise ConfigError("top level of %s must be an object" % path)
 
+    unknown = sorted(set(data) - {f.name for f in dataclasses.fields(Config)})
+    if unknown:
+        raise ConfigError("unknown top-level key(s): %s" % ", ".join(unknown))
+
     def text(key: str, default: str = "") -> str:
         v = data.get(key, default)
         if not isinstance(v, str):
