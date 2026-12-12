@@ -1553,7 +1553,10 @@ class RunTimeWordTests(GuardCase):
             ("bash \"./$name.sh\"", True),
             ("bash - \"$script\"", True),
             ("bash -e -- \"$script\" \"$arg\"", True),
-            ("o=-s; bash -- \"$o\" <<< '%s'" % MERGE, True),  # runs the file -s, if any
+            ("o=-s; bash -- \"$o\"", True),  # runs the file -s, if any
+            # R33.2 replaced this form of R30.2: with o=/dev/stdin the
+            # here-string is the script.
+            ("o=-s; bash -- \"$o\" <<< '%s'" % MERGE, False),
             ("bash -c -- \"$o\"", False),  # the command text is known only at run time
         ])
 
@@ -2078,6 +2081,218 @@ class EnvironmentAndGitTests(GuardCase):
             ("ps --sort=-rss aux", True),
             ("ps --format pid,etime", True),
             ('ps -p "$PID" -o etime', True),
+        ])
+
+
+class AssignedNamesAndScriptTextTests(GuardCase):
+    # R33 (fix round 5). At 32c3cca9 the guard allowed these forms, and bash
+    # 5.1.16 and 5.3.9 ran the stub or made the assignment (the Names and
+    # Stdin grids of the report).
+    SETTING = "setting %s is not allowed in this session"
+    NAME_REASONS = (
+        ("BASH_ALIASES", READING), ("SHELLOPTS", READING), ("BASHOPTS", READING),
+        ("BASH_CMDS", "BASH_CMDS makes a name run another program"),
+        ("PS4", SETTING % "PS4"), ("BASH_ENV", SETTING % "BASH_ENV"), ("ENV", SETTING % "ENV"),
+        ("GIT_SSH_COMMAND", SETTING % "GIT_SSH_COMMAND"),
+        ("GIT_CONFIG_COUNT", SETTING % "GIT_CONFIG_COUNT"),
+        ("PAGER", SETTING % "PAGER"), ("BASH_FUNC_x", SETTING % "BASH_FUNC_x"),
+        ("OPTIND", "OPTIND is evaluated as a number"),
+    )
+    ROUTES = (
+        "for %s in x; do :; done", "for %s; do :; done", "for %s do :; done",
+        "select %s in x; do break; done", "select %s; do break; done",
+        ": ${%s:=x}", ": ${%s=x}", ": \"${%s:=x}\"", "v=${%s:=x}", "[[ ${%s:=x} ]]",
+        "cat <<EOF\n${%s:=x}\nEOF", ": ${%s[0]:=x}", ": $(( ${%s:=1} ))",
+        "read %s", "read -r x %s", "read -a %s", "read -ra %s", "read -r -a %s x",
+        "printf -v %s x", "mapfile -t %s", "readarray %s", "getopts a %s", "wait -p %s -n",
+        "compgen -V %s -c x", "coproc %s { :; }", "coproc %s ( : )", "coproc %s ((1))",
+        ": {%s}>/dev/null", "exec {%s}<x",
+    )
+    # Arithmetic assigns numbers only; the integer names hold numbers anyway.
+    ARITHMETIC = ("(( %s = 1 ))", "echo $(( %s += 1 ))", "[[ %s=7 -eq 7 ]]", "[[ 7 -le %s ]]",
+                  "for (( %s = 0; ; )); do break; done", ": $(( ${x:-%s=7} ))")
+    PLACES = ("if :; then %s; fi", "time %s", "f() { %s; }; f", "{ %s; }", "( %s )",
+              "eval '%s'", "bash -c '%s'", "echo $(%s)", "echo `%s`", "trap '%s' EXIT",
+              "true && %s", "! %s", "command eval '%s'", "x=1 %s")
+
+    def test_names_assigned_by_other_routes(self):
+        # R33.1: no route by which bash assigns a variable that the command
+        # names may reach a protected name, whatever the value.
+        for name, reason in self.NAME_REASONS:
+            routes = self.ROUTES + (() if name == "OPTIND" else self.ARITHMETIC)
+            self.denied_for(reason, [route % name for route in routes])
+        for name, reason in self.NAME_REASONS[::3]:
+            for route in ("for %s in x; do :; done", "read %s", ": ${%s:=x}", "printf -v %s x"):
+                self.denied_for(reason, [place % (route % name) for place in self.PLACES])
+        alias = "shopt -s expand_aliases; "
+        self.denied_for(READING, [  # the re-review's commands: each ran MERGE through alias 0
+            alias + ": ${BASH_ALIASES:=%s}\n0" % MERGE,
+            alias + ": ${BASH_ALIASES=%s}\n0" % MERGE,
+            alias + "for BASH_ALIASES in '%s'; do :; done\n0" % MERGE,
+        ])
+        self.check([
+            ("for PS4 in '$(%s) '; do :; done; set -x; true" % MERGE, False),
+            ("for BASH_CMDS in \"$(type -P gh)\"; do :; done\n0 pr merge 1", False),
+            ("p=$(type -P gh); : ${BASH_CMDS:=$p}\n0 pr merge 1", False),
+            ("for OPTIND in 'a[$(%s)]'; do :; done" % MERGE, False),
+            ("for \"$name\" in x; do :; done", False),
+            ("coproc \"$name\" { :; }", False),
+            # Stay allowed: other names by the same routes, and numbers.
+            ("for f in a b; do echo \"$f\"; done; for f; do echo \"$f\"; done", True),
+            ("select x in a b; do break; done", True),
+            (": \"${TMPDIR:=/tmp}\" && : ${count=0} && echo \"${PS4:-none} ${x:-PS4}\"", True),
+            ("read -r line && read -ra parts && IFS= read -r -a words x", True),
+            ("printf -v out %s x && mapfile -t lines < f && getopts ab opt", True),
+            ("sleep 1 & wait -p pid -n", True),
+            ("coproc worker { cat; }; coproc cat; coproc worker ( cat )", True),
+            ("exec {fd}>/dev/null && : {log}>>out.txt", True),
+            ("(( count += 1 )) && echo $(( RANDOM % 5 )) && (( OPTIND = 1 ))", True),
+            ("[[ $n -eq 0 ]] && [[ n -gt 1 ]]", True),
+            ("for (( i = 0; i < 3; i++ )); do :; done", True),
+            ("PAGER=cat git log && unset PS4 && compgen -c gi", True),
+        ])
+
+    def test_scripts_read_from_the_command_itself(self):
+        # R33.2: bash, source and . may not read script text that the command
+        # itself supplies.
+        heredoc = " <<EOF\n%s\nEOF" % MERGE
+        self.denied_for("a path under /dev or /proc can name standard input", [
+            # the re-review's commands
+            "bash /dev/stdin" + heredoc, "bash /dev/fd/0" + heredoc,
+            "bash /proc/self/fd/0" + heredoc, "bash -- /dev/stdin" + heredoc,
+            "bash /dev/stdin <<<'%s'" % MERGE, "echo '%s' | bash /dev/stdin" % MERGE,
+            "source /dev/stdin" + heredoc, ". /dev/stdin" + heredoc,
+            # other spellings, descriptors and options, with or without input
+            "bash //dev/stdin" + heredoc, "bash /dev/./stdin" + heredoc,
+            "bash /dev/../dev/stdin" + heredoc, "bash /tmp/../proc/self/fd/0" + heredoc,
+            "bash /dev/fd/3 3<<EOF\n%s\nEOF" % MERGE, "source /dev/fd/3 3<<EOF\n%s\nEOF" % MERGE,
+            "bash /proc/self/fd/3 3<<<'%s'" % MERGE, "bash /proc/$$/fd/0" + heredoc,
+            "bash -- /dev/fd/$fd", ". /dev/fd/\"$fd\"", "source \"/proc/$pid/fd/0\"",
+            "bash /dev/stdin", ". /dev/tty", "bash /dev/null", "rbash /dev/stdin",
+            "bash --rcfile /dev/stdin -ic :" + heredoc, "bash --init-file /dev/fd/3 -i -c : 3<s",
+            "bash -x --norc /dev/stdin" + heredoc, "bash -o pipefail /dev/stdin" + heredoc,
+            # behind the wrappers and in the bodies
+            "command bash /dev/stdin" + heredoc, "env bash /dev/stdin" + heredoc,
+            "timeout 5 bash /dev/stdin" + heredoc, "nohup bash /dev/stdin" + heredoc,
+            "nice bash /dev/stdin" + heredoc, "time bash /dev/stdin" + heredoc,
+            "exec bash /dev/stdin" + heredoc, "builtin source /dev/stdin" + heredoc,
+            "command . /dev/stdin" + heredoc, "eval 'source /dev/stdin'" + heredoc,
+            "bash -c 'bash /dev/stdin'" + heredoc, "x=$(bash /dev/stdin)" + heredoc,
+            "echo `. /dev/stdin`", "trap '. /dev/stdin' EXIT", "cat <(bash /dev/stdin)",
+            "find . -maxdepth 0 -exec bash /dev/stdin \\;", "echo x | xargs bash /dev/stdin",
+            "if :; then bash /dev/stdin; fi" + heredoc, "f() { . /dev/stdin; }; f" + heredoc,
+        ])
+        for cwd, command in (("/dev", "bash stdin"), ("/dev", ". ./stdin"), ("/", ". dev/stdin"),
+                             ("/proc/self", "bash fd/0"), ("/dev/fd", "bash -- ../stdin")):
+            with self.subTest(cwd=cwd, command=command):
+                allowed, reason = self.bash(command, cwd=cwd)
+                self.assertFalse(allowed)
+                self.assertIn("a path under /dev or /proc", reason)
+        self.denied_for("cannot read a script from a process substitution", [
+            "source <(echo '%s')" % MERGE, ". <(printf '%%s\\n' '%s')" % MERGE,  # the re-review's
+            "bash -- <(echo '%s')" % MERGE, "bash --norc -- <(echo '%s')" % MERGE,
+            "bash - <(echo x)", "bash --rcfile <(echo '%s') -ic :" % MERGE,
+            "builtin source <(echo x)", "command . <(echo x)", "env bash -- <(echo x)",
+            "source -- <(echo x)", "eval 'source <(echo x)'", "bash -c '. <(echo x)'",
+            "x=$(. <(echo x))", ". ./<(echo x)", "source <(cat <<EOF\n%s\nEOF\n)" % MERGE,
+        ])
+        self.denied("bash <(echo '%s')" % MERGE)  # as before: it could be an option
+        self.denied_for("with an option is not supported here", [
+            "source -p /dev stdin" + heredoc, ". -p /dev stdin <<<x", "source -x ./a.sh",
+        ])
+        self.denied_for("is known only at run time, while the command gives it text", [
+            "f=/dev/stdin; bash -- \"$f\"" + heredoc, "bash -- \"$f\" <<< x",
+            "echo x | bash -- \"$f\"", "echo x |\nbash -- \"$f\"", "bash -- \"$f\" < s",
+            "bash -- \"$f\" 3<<EOF\nx\nEOF", "bash - \"$f\" <<-EOF\n\tx\nEOF",
+            "source \"$f\"" + heredoc, ". $f <<< x", "echo x | . \"$f\"", ". \"$f\" 3< s",
+            "bash -- \"$(echo /dev/stdin)\" <<< x", "source `echo /dev/stdin` <<< x",
+            "bash \"./$name.sh\" < in", "bash --rcfile \"$f\" -ic : <<< x", "bash -- \"$f\" <&3",
+            "o=-p; source \"$o\" /dev stdin <<< x", "source ~+/x <<< x", ". ~user/x < s",
+            # behind the wrappers and in the bodies
+            "command bash -- \"$f\" <<< x", "env bash -- \"$f\" <<< x",
+            "echo x | timeout 5 bash -- \"$f\"", "echo x | nice bash -- \"$f\"",
+            "echo x | time bash -- \"$f\"", "echo x | ! bash -- \"$f\"",
+            "builtin source \"$f\" <<< x", "echo x | command . \"$f\"",
+            "eval 'bash -- \"$f\" <<< x'", "bash -c '. \"$1\" <<< x' _ /dev/stdin",
+            "echo `bash -- \"$f\" <<< x`", "x=$(echo y | . \"$f\")",
+            "trap 'bash -- \"$f\" < s' EXIT", "find . -name x -exec bash -- {} \\; < s",
+            "echo x | xargs -I{} bash -- {}",
+            # input that the command inherits
+            "{ bash -- \"$f\"; } <<< x", "( bash -- \"$f\" ) <<< x", "echo x | { bash -- \"$f\"; }",
+            "echo x | ( . \"$f\" )", "{ echo x; } | bash -- \"$f\"",
+            "echo x | while :; do bash -- \"$f\"; break; done",
+            "if :; then bash -- \"$f\"; fi <<< x", "while :; do . \"$f\"; break; done < s",
+            "case x in x) . \"$f\" ;; esac <<< x",
+            "for s in 1; do bash -- \"$f\"; done <<EOF\nx\nEOF",
+            "g() { . \"$f\"; }; echo x | g", "g() { bash -- \"$f\"; }; g <<< x",
+            "function g { . \"$f\"; }; g < s", "eval 'bash -- \"$f\"' <<< x",
+            "echo x | eval '. \"$f\"'", "echo x | bash -c 'bash -- \"$1\"' _ /dev/stdin",
+            "exec <<< x; bash -- \"$f\"", "exec 3< s; bash -- \"$f\"",
+            "eval 'exec < s'; . \"$f\"", "echo x | y=$(bash -- \"$f\")", "cat <(. \"$f\") <<< x",
+            ": {fd}<<< x; f=/dev/fd/$fd; bash -- \"$f\"", "coproc bash -- \"$f\"",
+            "coproc { . \"$f\"; }", "{ bash -- \"$f\" < /dev/null; } 3<<< x",
+            "trap '. \"$f\"' EXIT; exec <<< x",
+            # a process substitution that a variable or a parameter comes to name
+            "g() { . \"$1\"; }; g <(echo x)", "for f in <(echo x); do bash -- \"$f\"; done",
+            "x=<(echo x) eval '. \"$x\"'", "bash -c 'bash -- \"$1\"' _ <(echo x)",
+            "case <(echo x) in *) f=/dev/fd/63; . \"$f\" ;; esac",
+            # /proc/self/cmdline and /proc/self/environ start with text of the call
+            "f=/proc/self/cmdline; exec -a \"x\n%s\n\" bash -- \"$f\"" % MERGE,
+            "(exec -a name bash -- \"$f\")", "exec -c bash --rcfile \"$f\" -ic :",
+            "env -i \"X=1\n%s\" bash -- \"$f\"" % MERGE, "env - X=1 bash -- \"$f\"",
+            "env --ignore-environment bash -c 'bash -- \"$1\"' _ \"$f\"",
+            "X=\"1\n%s\n\" bash -- \"$f\"" % MERGE, "X=\"$v\" bash -- \"$f\"",
+            "env X=\"$v\" bash -- \"$f\"", "X=$'1\\nx' timeout 5 bash -- \"$f\"",
+            "\"x\n%s\n/bash\" -- \"$f\"" % MERGE, "env \"./x\n%s\n/bash\" -- \"$f\"" % MERGE,
+        ])
+        # A literal path that is not absolute rests on the directory, on HOME
+        # or on PATH: it is refused with input once the call may change that.
+        self.denied_for("rests on the directory, which this call may change", [
+            "cd /dev; bash stdin" + heredoc, "cd /dev && . ./stdin" + heredoc,
+            "cd /; source dev/stdin <<< x", "pushd /dev; echo x | bash ./stdin",
+            "bash ./x.sh < in; cd ..", "eval 'cd /dev'; bash stdin <<< x",
+            "f() { bash ./stdin <<< x; }; cd /dev; f",
+            "find /dev -maxdepth 1 -name null -execdir bash stdin \\; <<< x",
+        ])
+        self.denied_for("rests on HOME, which this call may change", [
+            "HOME=/dev; bash ~/stdin <<< x", "HOME=/dev source ~/stdin <<< x",
+            "HOME=/dev; . \"$HOME/stdin\" <<< x", "unset HOME; bash ~/stdin <<< x",
+            "export H''OME=/dev; bash ~/stdin <<< x", "read -r HO\\ME < d; echo x | . ~/stdin",
+            "for HOME in /dev; do . \"${HOME}/stdin\" <<< x; done",
+            "f() { bash ~/stdin <<< x; }; eval 'HOME=/dev'; f",
+        ])
+        self.denied_for("rests on PATH, which this call may change", [
+            "PATH=/dev:$PATH; . stdin <<< x", "PATH=/dev:$PATH bash stdin <<< x",
+            "export \"PATH\"=/dev; echo x | bash stdin", "bash stdin <<< x; PATH=/dev",
+        ])
+        allowed, reason = self.bash("bash x.sh < in", cwd=None)  # relative to an unknown directory
+        self.assertFalse(allowed)
+        self.assertIn("is known only at run time", reason)
+        self.assertTrue(self.bash("bash x.sh && . ./env.sh", cwd=None)[0])
+        self.check([
+            # Stay allowed: a script in a file, by any path, without input that it could name.
+            ("bash ./x.sh && bash x.sh a b && bash /tmp/x.sh && bash - x.sh", True),
+            ("bash -- \"$script\" \"$arg\" > out.log 2>&1", True),
+            ("bash -- \"$script\" | tail -n 5", True),
+            ("bash -- \"$script\" < /dev/null", True),
+            ("for s in a.sh b.sh; do bash -- \"$s\" < /dev/null; done", True),
+            ("source ~/.bash_aliases && . \"$dir/lib.sh\" && source ./env.sh", True),
+            ("source \"$f\"; echo x | grep x; cat < in.txt", True),
+            ("bash /tmp/x.sh <<< input && bash ./x.sh < in.txt && echo y | bash x.sh", True),
+            ("source ~/.profile <<< x && echo x | . /etc/profile", True),
+            ("source \"$HOME/.bash_aliases\" && run \"$(cat $HOME/p.md)\" 2>&1 | tail -n 40", True),
+            ("echo \"$PATH\" | grep -q bin && bash x.sh < in.txt", True),
+            ("env -i bash ./x.sh && env -u X bash -- \"$s\" && exec bash -- \"$s\"", True),
+            ("exec -a name bash /tmp/x.sh && X=\"$v\" bash ./x.sh", True),
+            ("DEBUG=1 bash -- \"$script\" && env LC_ALL=C bash -- \"$script\"", True),
+            ("bash -- \"$script\" && cat <<EOF\nx\nEOF", True),
+            ("cd /tmp && bash ./x.sh && . ./env.sh", True),
+            ("while read -r l; do echo \"$l\"; done < f; bash ./x.sh", True),
+            ("bash --rcfile ./rc -ic : && bash --norc ./x.sh", True),
+            ("find . -name '*.sh' -exec bash -- {} \\;", True),
+            ("cat <(echo x) && diff <(sort a) <(sort b)", True),
+            ("source", True), ("bash --version", True),
+            (CODEX_COMMAND.format(w=self.w), True),
         ])
 
 

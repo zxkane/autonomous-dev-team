@@ -13,12 +13,21 @@ where bash expands a host alias among the elements of NAME=(...) (while the
 command holds only redirections, two tokens after coproc, as in
 `coproc ( a=(...) )`, and after a host alias whose value ends in a blank):
 the alias can expand to an operator, and bash then discards the rest of the
-line and runs the next line. Git is not followed either, like an
+line and runs the next line. A command cannot define an alias of its own:
+the guard refuses `alias NAME=VALUE` and every way in which a command assigns
+BASH_ALIASES by name (R28.5, R33.1). What it does not inspect still can: a
+script, a sourced file, and a variable's value that bash evaluates as a
+number, as above. Git is not followed either, like an
 interpreter: a repository that the session writes carries its own
 configuration and hooks, so the guard judges git by its subcommand and by the
 options and variables that configure it, not by the programs that its
 configuration, hooks or options such as `--upload-pack`, `grep -O` and
-`rebase --exec` run (R30.1). The real boundary is trusted input plus a
+`rebase --exec` run (R30.1). Nor does it follow script text that reaches bash
+other than through the words it reads: a script path that is a symbolic link
+to standard input, and /proc/self/environ named by a script path known only
+at run time, when the call gives an exported variable a value with a newline
+that bash places first (export, set -a, or an inherited variable such as
+PWD; R33.2). The real boundary is trusted input plus a
 per-repository, issues-only token.
 Whatever the guard cannot judge statically it denies, with a reason the model
 can act on.
@@ -31,9 +40,10 @@ A Bash command is judged in four steps:
 
 1. `_Scanner` reads the raw text the way bash does. Unquoted newlines become
    `;`; comments, line continuations between words, fd numbers and
-   here-document bodies are dropped, and so is a `{NAME}` right before a
+   here-document bodies are dropped (the `<<` stays, as a redirection with a
+   fixed word), and so is a `{NAME}` right before a
    redirection, which names the variable that receives the file descriptor
-   (the name is checked like an assignment's); punctuation and glob
+   (the name is checked as the target of an assignment); punctuation and glob
    characters inside quotes are protected from shlex; every expansion whose
    value is only known at run time becomes the marker `_DYN`, and a word that
    bash may turn into several words or other words (an unquoted expansion,
@@ -45,7 +55,9 @@ A Bash command is judged in four steps:
    loses the backslashes that bash removes at its place (`_BQ_PLAIN`). `${...}`
    and arithmetic (`$((...))`, `((...))`) hold no code: the scanner accepts
    the few forms of R26 there and denies anything else, as it denies `$[...]`
-   and a line continuation inside a word or an operator. Inside `[[ ... ]]` it
+   and a line continuation inside a word or an operator; a name that
+   `${NAME:=...}`, `${NAME=...}` or arithmetic may assign is checked as a
+   target (R33.1). Inside `[[ ... ]]` it
    marks the brackets and denies parentheses, which bash reads as part of a
    pattern, and a `#` right after `|`; it reads a `[[` so wherever it is a word
    of its own, also where bash does not, which only denies more. Text that
@@ -73,8 +85,16 @@ A Bash command is judged in four steps:
 4. `_judge_command` skips keywords and the wrappers (command, builtin, exec,
    env, nohup, timeout, time, nice, xargs), refuses the assignment words and
    variable names that configure git or that bash evaluates
-   (`_check_assignment`, `_check_name`, `_check_conditionals`; R27), and
-   judges the command word: nested shells (bash only), eval, gh, git, find's
+   (`_check_assignment`, `_check_name`, `_check_conditionals`; R27), by
+   whatever route the command assigns them: an assignment word, a for or
+   select variable, the names that read, printf -v, mapfile, getopts, wait -p
+   and compgen -V take, and coproc NAME (R33.1; set -a is not followed). It
+   judges the command word: nested shells (bash only), source and `.` (the
+   script must not be text of the command itself: no path under /dev or
+   /proc, no process substitution, and no path that is known only at run
+   time, or that rests on a directory, HOME or PATH that the call may change,
+   while the command gives it input or sets what /proc shows of a nested
+   bash; R33.2), eval, gh, git, find's
    -exec commands, launchers and privilege tools, the options and aliases that
    change how bash reads text (R28.5), the values that declare, typeset, local,
    readonly and export -a or -A may read again as a list (R29.1, R31.3), what
@@ -161,7 +181,9 @@ _MAX_WORD_TEXT_CHARS = 100_000
 # operators, and quoted glob characters from _items; _COND_START and _COND_END
 # are the [[ and ]] that bash reads as a conditional expression (R27.4);
 # _RESERVED follows an unquoted case and the reserved words that may come
-# before it, and _COMPOUND a NAME= or NAME+= right before a `(` (_segments).
+# before it, and _COMPOUND a NAME= or NAME+= right before a `(` (_segments);
+# _PROCESS follows the _DYN and _OPAQUE of a <(...) or >(...), which names a
+# file that holds what the body prints or reads (R33.2).
 # Words lose the other markers in _items; the closing ]] keeps its own
 # (_judge_command).
 _DYN = "\ue000"
@@ -169,17 +191,29 @@ _PUNCT = "();<>|&"
 _PROTECTED = _PUNCT + "{}!" + "*?[]"
 _PROTECT = str.maketrans({c: chr(0xE001 + k) for k, c in enumerate(_PROTECTED)})
 _OPAQUE, _COND_OPEN, _COND_CLOSE, _SPLIT = "\ue00f", "\ue010", "\ue011", "\ue012"
-_RESERVED, _COMPOUND = "\ue013", "\ue014"
+_RESERVED, _COMPOUND, _PROCESS = "\ue013", "\ue014", "\ue015"
 _COND_START, _COND_END = "[[" + _COND_OPEN, "]]" + _COND_CLOSE
 _RESTORE = str.maketrans({**{chr(0xE001 + k): c for k, c in enumerate(_PROTECTED)},
                           _COND_OPEN: None, _RESERVED: None, _COMPOUND: None})
-_UNMARK = str.maketrans({_DYN: None, _OPAQUE: None, _SPLIT: None, _COND_CLOSE: None})
+_UNMARK = str.maketrans({_DYN: None, _OPAQUE: None, _SPLIT: None, _COND_CLOSE: None,
+                         _PROCESS: None})
 _RESERVED_CHARS = re.compile("[\ue000-\ue01f]")
 
 _SEPARATORS = {";", ";;", ";&", ";;&", "&&", "||", "|", "|&", "&", "(", ")",
                "{", "}", "!"}
 _REDIRECTS = {"<", ">", ">>", ">|", "<>", "<&", ">&", "&>", "&>>", "<<<", "<<"}
 _OUTPUT_REDIRECTS = {">", ">>", ">|", "<>", "&>", "&>>", ">&"}
+# What gives a command input that a script path could name (R33.2): these
+# redirections (the scanner drops their fd numbers, and writes a here-document
+# as << with the word _HEREDOC_WORD), but for a literal < /dev/null, and a pipe.
+_INPUT_REDIRECTS = {"<", "<<", "<<<", "<&", "<>"}
+_HEREDOC_WORD = "-"
+_INPUT = re.compile(r"<(?!\s*/dev/null(?:[\s;&|()<>]|\Z))|(?<!\|)\|(?!\|)")
+_FUNCTION = re.compile(r"\([ \t]*\)|\bfunction\b")  # a function definition, or more
+# Where an input redirection or a pipe feeds every command of a compound
+# command: on the word that closes one (or on no word, after } or `)`), and
+# into the word that starts one.
+_COMPOUND_ENDS = {"", "done", "fi", "esac"}
 _OPERATORS = _SEPARATORS | _REDIRECTS
 
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=")
@@ -292,9 +326,12 @@ _DUMPERS = {"printenv", "set", "export", "declare", "typeset", "compgen"}
 _SEARCHERS = {"grep", "egrep", "fgrep", "rg"}
 _NOT_LITERAL = "$`" + _DYN
 # Variables that configure git or name a program it runs (R23 addendum, like
-# git -c); the pagers only as cat or empty. Not followed: builtins that assign
-# to a variable named by an operand (read, printf -v, mapfile, getopts), loop
-# variables, the := and = forms of ${...}, and set -a.
+# git -c); the pagers only as cat or empty. No other route may assign them or
+# the sets below either, whatever the value (_check_name with target; R33.1): a
+# for or select variable, the := and = forms of ${...}, the names that read,
+# printf -v, mapfile, readarray, getopts, wait -p and compgen -V take, coproc
+# NAME, {NAME} before a redirection, and a name in arithmetic. Not followed:
+# set -a, which exports what later commands assign.
 _GIT_ENV_NAMES = {"GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS",
                   "SSH_ASKPASS", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_EXTERNAL_DIFF",
                   "GIT_PROXY_COMMAND", "GIT_TEMPLATE_DIR"}
@@ -318,8 +355,12 @@ _ARGUMENT_LISTS = _BASH_NAMES | _ASSIGNERS | {"find", "git", "gh", "eval", "trap
 # with the option letters that take a value.
 _NAME_BUILTINS = {"read": "adinNptu", "printf": "v", "mapfile": "dnOsuCc",
                   "readarray": "dnOsuCc", "getopts": "", "wait": "p", "unset": "",
-                  "test": None, "[": None}
+                  "compgen": "AGWFCXPSoV", "test": None, "[": None}
+# The option values among them that name a variable to assign (compgen -V: bash 5.3).
+_NAME_OPTIONS = {("read", "a"), ("printf", "v"), ("wait", "p"), ("compgen", "V")}
 _ARITH_TESTS = {"-eq", "-ne", "-lt", "-le", "-gt", "-ge"}
+# A name that bash reads or assigns in arithmetic: not after $ or ${ (R33.1).
+_ARITH_NAME = re.compile(r"(?<![$\w{])[A-Za-z_][A-Za-z0-9_]*")
 _XARGS_SHORT_FLAGS = "0prtxo"
 _XARGS_SHORT_VALUES = "adEILnPs"  # -e, -i, -l take an optional attached value
 _XARGS_LONG_VALUES = {"--arg-file", "--delimiter", "--max-args", "--max-procs",
@@ -462,6 +503,21 @@ _RUN_TIME_OPTIONS = ("the options of %s are computed at run time and cannot be c
 _RUN_TIME_SHELL_OPTION = ("a word computed at run time in %s's options could be an option "
                           "such as -c, which makes the next word code; write the options "
                           "literally and put -- before a script name")
+_SCRIPT_FILE = "write the script to a file and run it by its literal path"
+_DEVICE_SCRIPT = ("%s cannot read a script from %s: a path under /dev or /proc can name "
+                  "standard input or a file descriptor, whose text the guard cannot check; "
+                  + _SCRIPT_FILE)
+_PROCESS_SCRIPT = ("%s cannot read a script from a process substitution <(...), whose text "
+                   "the guard cannot check; " + _SCRIPT_FILE)
+_FED_SCRIPT = ("%s reads a script whose path %s, while the command gives it text that the "
+               "path could name: input (a here-document, a here-string, <, a pipe or a "
+               "process substitution), or what /proc shows of it (exec -a, exec -c, env -i, "
+               "or a variable set for the command with a newline or a run-time value); "
+               + _SCRIPT_FILE)
+_RUN_TIME_PATH = "is known only at run time"
+_MOVING_PATH = "rests on %s, which this call may change"
+_DIRECTORY = "the directory"
+_SOURCE_OPTION = "%s with an option is not supported here; give it the script's literal path"
 _XARGS_REPLACE = ("the xargs replace string is computed at run time and cannot be checked; "
                   "write it literally")
 _FIND_WORD = ("%s in the arguments of find could be an action such as -exec, which runs "
@@ -644,6 +700,15 @@ class _Ctx:
     commands: List[str] = dataclasses.field(default_factory=list)  # every command run
     written: List[str] = dataclasses.field(default_factory=list)  # output redirect targets
     changes_dir: bool = False
+    # R33.2 (_judge_script, _check_scripts): fed while the commands being
+    # judged get input of their own; feeds, inputs and functions once the call
+    # holds input that later commands inherit, any input, a function definition.
+    fed: bool = False
+    feeds: bool = False
+    inputs: bool = False
+    functions: bool = False
+    named: Set[str] = dataclasses.field(default_factory=set)  # of HOME and PATH (_named)
+    scripts: List[Tuple[str, bool, Tuple[str, ...]]] = dataclasses.field(default_factory=list)
 
 
 def _judge_bash(command, cfg, cwd, secrets):
@@ -655,6 +720,7 @@ def _judge_bash(command, cfg, cwd, secrets):
     verdict = None
     try:
         _judge_shell(command, ctx, 0)
+        _check_scripts(ctx)
         _check_write_call(ctx)
     except _Deny as deny:
         verdict = deny.reason
@@ -679,12 +745,44 @@ def _judge_shell(text, ctx, depth):
     if len(flat) > _MAX_WORD_TEXT_CHARS:
         raise _Deny("the command is too long to check outside here-documents; put long "
                     "text in a file (Write tool or a quoted here-document)")
+    if _INPUT.search(flat) or _PROCESS in flat:
+        # A substitution's body inherits the input of the command it is in, a
+        # {NAME}< keeps its file descriptor open for later commands, and a
+        # process substitution (which has a body) is a file that a variable
+        # or a parameter may come to name.
+        ctx.inputs = True
+        ctx.feeds = ctx.feeds or bool(scanner.bodies) or scanner.named_input
+    ctx.functions = ctx.functions or bool(_FUNCTION.search(flat))
     for body in scanner.bodies:
         _judge_shell(body, ctx, depth + 1)
     tokens = _words(flat)
     _check_conditionals(tokens)
+    fed = ctx.fed  # of the command whose text this is (eval, bash -c, trap)
     for segment in _segments(tokens):
+        ctx.fed = fed or segment.fed
+        ctx.feeds = ctx.feeds or segment.feeds
         _judge_segment(segment, ctx, depth)
+    ctx.fed = fed
+
+
+def _check_scripts(ctx):
+    """R33.2, once the whole call is read: a script path that is not fixed
+    must not go with text of the call that it could name. Not fixed is a path
+    known only at run time, and one that rests on something the call changes
+    (_judge_script): the directory, or HOME or PATH when a word names them.
+    Such text is the input of the path's own command, input that the call
+    hands on to later commands (`feeds`: a redirection on a compound command
+    or a subshell, a pipe into one, exec with one, {NAME}<, coproc, a process
+    substitution, and any input next to a substitution), and any input at all
+    once the call defines a function, which gets its input where it is
+    called."""
+    feeds = ctx.feeds or (ctx.functions and ctx.inputs)
+    for name, fed, rests_on in ctx.scripts:
+        changed = [what for what in rests_on
+                   if what in ctx.named or (what == _DIRECTORY and ctx.changes_dir)]
+        if (fed or feeds) and (changed or not rests_on):
+            how = _MOVING_PATH % changed[0] if changed else _RUN_TIME_PATH
+            raise _Deny(_FED_SCRIPT % (name, how))
 
 
 def _check_write_call(ctx):
@@ -768,6 +866,7 @@ class _Scanner:
         self.parens = 0
         self.cond = False  # inside [[ ... ]]
         self.array = False  # inside the elements of NAME=(...)
+        self.named_input = False  # a {NAME}< was read: its descriptor stays open (R33.2)
         self.word = (start, 0)  # where the current word began: in the text and in out
 
     def scan(self):
@@ -813,6 +912,7 @@ class _Scanner:
                     raise _Deny(_PROCESS_SUBSHELL)
                 self.i += 2
                 self._substitution()
+                self.out.append(_PROCESS)
             elif s.startswith("<<<", self.i):
                 self._put("<<<", 3)
             elif s.startswith("<<", self.i):
@@ -937,7 +1037,8 @@ class _Scanner:
         """A {NAME} or {NAME[SUBSCRIPT]} right before < or > is no word: bash
         stores the redirection's file descriptor in that variable and runs the
         words after it as the command. It is dropped, and the name is checked
-        like an assignment's (R27.1); bash evaluates the subscript."""
+        as the target of an assignment (R27.1, R33.1); bash evaluates the
+        subscript."""
         begin, at = self.word
         raw = self.s[begin:self.i]
         if not (raw.startswith("{") and raw.endswith("}") and self.out[-1:] == ["}"]):
@@ -945,7 +1046,8 @@ class _Scanner:
         name = raw[1:-1]
         if _PLAIN_NAME.fullmatch(name) or (_SUBSCRIPTED.match(name) and name.endswith("]")):
             _check_word(name)
-            _check_assignment(name)
+            _check_name(name, target=True)
+            self.named_input = self.named_input or self.s[self.i] == "<"
             del self.out[at:]
             self.out.append(" ")
 
@@ -1142,6 +1244,7 @@ class _Scanner:
         if bad:
             raise _Deny(_ARITH_FORM)
         end = j + 2
+        _check_arithmetic_names(s[start:end])
         _check_dropped(s[start:end])
         self.out.append(" ; " if command else _DYN)
         self.i = end
@@ -1178,6 +1281,8 @@ class _Scanner:
             return j + 1
         operator = _PARAM_OPERATOR.match(s, j)
         if operator:
+            if operator.group().endswith("="):  # ${NAME:=WORD} and ${NAME=WORD} assign
+                _check_name(name.group(), target=True)
             return self._parameter_text(operator.end(), arith)
         form = _PARAM_SUBSTRING.match(s, j) or _PARAM_TRANSFORM.match(s, j)
         if not form:
@@ -1222,7 +1327,8 @@ class _Scanner:
         self.i = j + 1
 
     def _heredoc_operator(self):
-        """<<WORD or <<-WORD: the body starts after the current line."""
+        """<<WORD or <<-WORD: the body starts after the current line. The
+        operator stays, with a fixed word, as a redirection of its command."""
         s, j = self.s, self.i + 2
         strip = s.startswith("-", j)
         if strip:
@@ -1247,7 +1353,7 @@ class _Scanner:
         if not word and not quoted:
             raise _Deny(_PARSE % "a << has no delimiter word")
         self.heredocs.append(("".join(word), strip, quoted))
-        self.out.append(" ")
+        self.out.append(" << %s " % _HEREDOC_WORD)
         self.i = j
 
     def _heredoc_bodies(self):
@@ -1323,7 +1429,8 @@ class _Segment:
     word is a case pattern, and elements when the words are the elements of
     an array assignment NAME=(...) in the command, which go to arrays.
     subscript is set when a subscript there or in an assignment word may hold
-    code (R27.1; _segments)."""
+    code (R27.1; _segments). fed is set when the command gets input of its
+    own, and feeds when its input reaches other commands too (R33.2; _feed)."""
     words: List[str] = dataclasses.field(default_factory=list)
     redirects: List[Tuple[str, str]] = dataclasses.field(default_factory=list)
     reserved: List[bool] = dataclasses.field(default_factory=list)
@@ -1331,6 +1438,8 @@ class _Segment:
     elements: bool = False
     subscript: bool = False
     arrays: List["_Segment"] = dataclasses.field(default_factory=list)
+    fed: bool = False
+    feeds: bool = False
 
 
 def _split_operators(run):
@@ -1408,6 +1517,7 @@ def _segments(tokens):
     pattern_next = keep = False  # keep: newlines and ( may come before the pattern
     outer = None  # while the elements of NAME=(...) are read: the command it is in
     compound = False  # the last item was a NAME= right before a ( (_COMPOUND)
+    piped = into = False  # a pipe leads to the next command; to a ( or { (_feed)
     for is_op, text, token in _items(tokens):
         after_name, compound = compound, False
         if outer is not None:  # an element or the closing )
@@ -1440,6 +1550,8 @@ def _segments(tokens):
             current.reserved.append(False)
         elif is_op:
             if current.words or current.redirects:
+                _feed(current, piped, into)
+                piped, into = text in ("|", "|&"), False
                 segments += [current] + current.arrays
                 current.pattern = (pattern_next and text in ("|", ")") and not current.redirects
                                    and len(current.words) == 1 and current.words[0] != "esac")
@@ -1450,8 +1562,11 @@ def _segments(tokens):
                     pattern_next, keep = True, True
                 else:
                     pattern_next, keep = text in _CASE_ITEM_ENDS, True
-            elif not (pattern_next and keep and text in (";", "(")):
-                pattern_next, keep = text in _CASE_ITEM_ENDS, True
+            else:
+                piped = piped or text in ("|", "|&")  # after } or `)`
+                into = into or (piped and text in ("(", "{"))
+                if not (pattern_next and keep and text in (";", "(")):
+                    pattern_next, keep = text in _CASE_ITEM_ENDS, True
             current = _Segment()
         else:
             current.words.append(text)
@@ -1465,8 +1580,27 @@ def _segments(tokens):
     if outer is not None:
         raise _Deny(_PARSE % "an array assignment NAME=( has no closing )")
     if current.words or current.redirects:
+        _feed(current, piped, into)
         segments += [current] + current.arrays
     return segments
+
+
+def _feed(segment, piped, into):
+    """Set what R33.2 needs of a simple command. fed: it gets input of its
+    own, from a redirection (but a literal < /dev/null) or from a pipe; a
+    newline, which the scanner writes as `;`, may follow the pipe. feeds: that
+    input reaches other commands too, since the redirection stands on the end
+    of a compound command or a subshell (done, fi, esac, or no word at all
+    after } or `)`) or goes with exec, the pipe leads into a compound command
+    (`piped` with its first word, or `into` a ( or {), or the command is a
+    coprocess, whose input is a pipe from the shell."""
+    inputs = any(op in _INPUT_REDIRECTS and (op, target) != ("<", "/dev/null")
+                 for op, target in segment.redirects)
+    first = segment.words[0] if segment.words else ""
+    segment.fed = piped or inputs
+    segment.feeds = (into or "coproc" in segment.words
+                     or inputs and (first in _COMPOUND_ENDS or "exec" in segment.words)
+                     or piped and first in _COMPOUND_STARTS)
 
 
 def _assignment_position(words):
@@ -1537,6 +1671,7 @@ def _judge_segment(segment, ctx, depth):
                 if any("GH_TOKEN" in word for word in segment.words) else ())
     for k, word in enumerate(segment.words):
         _check_word(word, k in searched)
+        ctx.named |= _named(word)
     for _, target in segment.redirects:
         _check_word(target)
     if segment.subscript:
@@ -1615,7 +1750,9 @@ def _check_name(word, target=False):
     anything; not a variable that changes how bash reads text (R28.5); no
     subscript but [digits], [@] or [*], which bash evaluates (R27.1). A
     target receives a value at run time, which a variable with the integer
-    attribute would evaluate as a number. A glob pattern in the name could match a
+    attribute would evaluate as a number, and which is not known here: so no
+    variable that _check_assignment refuses for some value may be a target
+    (R33.1). A glob pattern in the name could match a
     file whose name holds a subscript (R29.3); BASH_CMDS makes a name run
     another program (R29.2)."""
     name = word.split("=", 1)[0].rstrip("+").split("[", 1)[0]
@@ -1632,7 +1769,26 @@ def _check_name(word, target=False):
         raise _Deny(_DYNAMIC_NAME % (" in " + shown if shown else ""))
     if target and name in _INTEGER_NAMES:
         raise _Deny(_INTEGER_TARGET % name)
+    if target and _configures(name):
+        raise _Deny(_GIT_ENV % name)
     return name
+
+
+def _configures(name):
+    """True for a variable that configures git or names a program it runs, a
+    pager, and a variable whose value bash runs as code."""
+    return (name.startswith(("GIT_CONFIG", "BASH_FUNC_")) or name in _GIT_ENV_NAMES
+            or name in _PAGER_NAMES or name in _SHELL_CODE_NAMES)
+
+
+def _check_arithmetic_names(text):
+    """In arithmetic bash assigns to a name (`((NAME=1))`, `NAME++`), if only
+    numbers: no name there may be one that _check_name refuses as a target
+    (R33.1), but for those with the integer attribute, which hold numbers
+    anyway (`$((RANDOM % 5))`). A name after $ is expanded first."""
+    for name in _ARITH_NAME.findall(text):
+        if name not in _INTEGER_NAMES:
+            _check_name(name, target=True)
 
 
 def _check_assignment(word, builtin=None):
@@ -1644,9 +1800,8 @@ def _check_assignment(word, builtin=None):
     name = _check_name(word)
     _, eq, value = word.partition("=")
     append = word.split("=", 1)[0].endswith("+")
-    if (name.startswith("GIT_CONFIG") or name in _GIT_ENV_NAMES
-            or name in _PAGER_NAMES and (not eq or append or value not in ("cat", ""))
-            or name in _SHELL_CODE_NAMES or name.startswith("BASH_FUNC_")):
+    if _configures(name) and not (name in _PAGER_NAMES and eq and not append
+                                  and value in ("cat", "")):
         raise _Deny(_GIT_ENV % name)
     if name in _INTEGER_NAMES and not _DIGITS.fullmatch(value):
         raise _Deny(_INTEGER_VALUE % name)
@@ -1669,6 +1824,7 @@ def _check_conditionals(tokens):
                 text = operand.translate(_RESTORE)
                 if _OPAQUE in text or "[" in text:
                     raise _Deny(_ARITH_FORM)
+                _check_arithmetic_names(_show(text))
 
 
 def _judge_command(words, ctx, depth, feeder=None):
@@ -1695,7 +1851,10 @@ def _judge_command(words, ctx, depth, feeder=None):
     elif name in _NAME_BUILTINS:
         _judge_names(name, args)
     if name in _BASH_NAMES:
+        ctx.fed = ctx.fed or _sets_process_text(words[:len(words) - len(args)])
         _judge_nested_shell(name, args, ctx, depth)
+    elif name in ("source", "."):
+        _judge_source(name, args, ctx)
     elif name == "eval":
         _judge_nested("eval", " ".join(args[1:] if args[:1] == ["--"] else args), ctx, depth)
     elif name == "trap":
@@ -1768,6 +1927,8 @@ def _find_command(words, feeder=None, readings=None):
         if word in _KEYWORDS:
             i += 1
             continue
+        if word in ("for", "select") and words[i + 1:i + 2]:
+            _check_name(words[i + 1], target=True)  # the loop assigns it (R33.1)
         if word in ("for", "select") and words[i + 2:i + 3] == ["do"]:
             i += 3  # `for NAME do COMMAND`: bash needs no `;` before do
             continue
@@ -1777,7 +1938,14 @@ def _find_command(words, feeder=None, readings=None):
             i += 2
             continue
         if word == "coproc":
-            i += 2 if words[i + 2:i + 3] and words[i + 2] in _COMPOUND_STARTS else 1
+            # coproc NAME COMPOUND assigns NAME (R33.1). The compound command
+            # may be a ( or a ((, which end this simple command: then NAME is
+            # its last word, and is judged as a command name as well.
+            named = bool(words[i + 2:i + 3]) and words[i + 2] in _COMPOUND_STARTS
+            if named or (words[i + 1:] and not words[i + 2:]
+                         and _PLAIN_NAME.fullmatch(words[i + 1])):
+                _check_name(words[i + 1], target=True)
+            i += 2 if named else 1
             continue
         name = _command_name(word)
         if name == "xargs":
@@ -1939,7 +2107,9 @@ def _judge_nested_shell(name, args, ctx, depth):
     or -c, also as the last word (R29.3, R30.2): it is refused unless a literal
     -- or - comes before it (bash -- "$script") or it starts with a literal
     character that no option starts with (bash "./$name.sh"); it is then the
-    script name."""
+    script name. The script, like the file of --rcfile and --init-file, must
+    not be one whose text the command itself can supply (R33.2,
+    _judge_script)."""
     command_mode = read_stdin = False
     i = 0
     while i < len(args):
@@ -1955,6 +2125,8 @@ def _judge_nested_shell(name, args, ctx, depth):
             return
         if arg.startswith("--"):
             if arg in _SHELL_VALUE_OPTIONS:
+                if i + 1 < len(args):
+                    _judge_script("%s %s" % (name, arg), args[i + 1], ctx)
                 i += 2
             elif arg in _SHELL_FLAGS:
                 i += 1
@@ -1983,6 +2155,80 @@ def _judge_nested_shell(name, args, ctx, depth):
     elif read_stdin or not operands:
         raise _Deny("%s reading commands from standard input cannot be checked; run the "
                     "commands directly or with %s -c '...'" % (name, name))
+    else:
+        _judge_script(name, operands[0], ctx)
+
+
+def _judge_source(name, args, ctx):
+    """source FILE and . FILE run the text of FILE in this shell: FILE must
+    not be one whose text the command itself can supply (R33.2,
+    _judge_script). bash 5.3 takes an option, -p PATH, which names the
+    directories to search; a first word known only at run time is judged as
+    the file, which it is unless it is that option."""
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if not args:
+        return
+    if args[0].startswith("-") and len(args[0]) > 1:
+        raise _Deny(_SOURCE_OPTION % name)
+    _judge_script(name, args[0], ctx)
+
+
+def _judge_script(name, word, ctx):
+    """R33.2: the script that bash, source or . reads from the file `word`
+    must not be text of the command itself. Refused at once: a process
+    substitution, and a path under /dev or /proc (/dev/stdin, /dev/fd/N,
+    /proc/self/fd/N), also when only its literal start lies there. Any other
+    path that is not absolute and literal is kept for _check_scripts, with
+    `fed`, whether its command gets input of its own, and with what the path
+    rests on: the directory for a relative path, also PATH for a name without
+    a slash (bash searches PATH for it), HOME for ~/x and a quoted "$HOME"/x,
+    and nothing for a path known only at run time, which is any other path
+    with a run-time part or a tilde, and a relative path when the session
+    directory is unknown."""
+    if _PROCESS in word:
+        raise _Deny(_PROCESS_SCRIPT % name)
+    word = _HOME_PREFIX.sub("~", word, count=1)
+    literal = re.split("[%s%s]" % (_DYN, _SPLIT), word, maxsplit=1)[0]
+    known = ctx.cwd and os.path.isabs(ctx.cwd)
+    path = literal if literal.startswith("/") or not known else os.path.join(ctx.cwd, literal)
+    if path.startswith("/") and literal and not word.startswith("~"):
+        path = "/" + os.path.normpath(path).lstrip("/")
+        if path in ("/dev", "/proc") or path.startswith(("/dev/", "/proc/")):
+            raise _Deny(_DEVICE_SCRIPT % (name, _show(word)))
+    if literal != word or (word.startswith("~") and not word.startswith("~/")):
+        ctx.scripts.append((name, ctx.fed, ()))
+    elif word.startswith("~/"):
+        ctx.scripts.append((name, ctx.fed, ("HOME",)))
+    elif not word.startswith("/"):
+        rests_on = (_DIRECTORY,) if "/" in word else (_DIRECTORY, "PATH")
+        ctx.scripts.append((name, ctx.fed, rests_on if known else ()))
+
+
+def _sets_process_text(prefix):
+    """True when the words that start a nested bash (assignments, the wrappers
+    with their options, and the command word last) set its zeroth argument
+    (exec -a, or a command word that holds a newline), replace its environment
+    (exec -c, env -i, env -) or give it a variable whose value holds a newline
+    or is known only at run time, which bash puts first: /proc/self/cmdline or
+    /proc/self/environ then starts with a line of the call's own text, and a
+    script path known only at run time could name that file, as it could name
+    input (R33.2)."""
+    names = {os.path.basename(word) for word in prefix}
+    short = [word[1:] for word in prefix if word.startswith("-") and not word.startswith("--")]
+    given = [word for word in prefix if "=" in word and not word.startswith("-")]
+    return ("\n" in prefix[-1]
+            or "exec" in names and any(set(letters) & set("ac") for letters in short)
+            or "env" in names and ("--ignore-environment" in prefix
+                                   or any(not letters or "i" in letters for letters in short))
+            or any("\n" in word or _DYN in word for word in given))
+
+
+def _named(word):
+    """Which of HOME and PATH a word names other than right after $ or ${:
+    only such a word lets the call assign or unset the variable, by whatever
+    route (an assignment word, a loop variable, an operand of read or unset)."""
+    return {name for name in ("HOME", "PATH") if re.search(r"(?<![$\w{])%s\b" % name, word)}
 
 
 def _judge_nested(name, text, ctx, depth):
@@ -2125,9 +2371,9 @@ def _builtin_options(args, values):
 
 def _judge_names(name, args):
     """The variable names among the operands of read, mapfile, readarray,
-    getopts and unset, the values of printf -v and wait -p, and the operand
-    after -v of test and [ (R27.1, _check_name). Other option values are not
-    names; mapfile -C runs a command."""
+    getopts and unset, the values of read -a, printf -v, wait -p and compgen
+    -V, and the operand after -v of test and [ (R27.1, R33.1, _check_name).
+    Other option values are not names; mapfile -C runs a command."""
     if _NAME_BUILTINS[name] is None:  # test, [
         for k, arg in enumerate(args[:-1]):
             if arg == "-v":
@@ -2135,11 +2381,11 @@ def _judge_names(name, args):
         return
     operands, options = _builtin_options(args, _NAME_BUILTINS[name])
     for letter, value in options:
-        if letter == "C":
+        if letter == "C" and name != "compgen":
             raise _Deny(_MAPFILE_CALLBACK)
-        if (name, letter) in (("printf", "v"), ("wait", "p")):
+        if (name, letter) in _NAME_OPTIONS:
             _check_name(value, target=True)
-    if name in ("printf", "wait"):
+    if name in ("printf", "wait", "compgen"):
         return
     for word in operands[1:2] if name == "getopts" else operands:
         _check_name(word, target=name != "unset")
@@ -2193,6 +2439,8 @@ def _judge_find(args, ctx, depth, feeder):
                     args[end] == "+" and args[end - 1] == "{}"):
                 end += 1
             command = [word.replace("{}", _DYN) for word in args[i:end]]
+            if action not in ("-exec", "-ok"):  # -execdir runs it in the file's directory
+                ctx.changes_dir = True
             try:
                 _judge_command(command, ctx, depth, "find " + (_show(action) or "-exec"))
             except _Deny as deny:
