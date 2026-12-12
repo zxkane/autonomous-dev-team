@@ -17,9 +17,9 @@ from typing import Dict, List, Optional, Set, Tuple
 from . import checks, jobs, messages, osv, proposals, reconcile, slack
 from .cli import EXIT_FAILURE, EXIT_LOCK_TIMEOUT, EXIT_OK
 from .github import GhError, GitHub
+from .jobs import error_text, write_json
 from .messages import Item
 from .model import Finding, Project
-from .jobs import error_text, write_json
 from .proposal_flow import Outcome, ProposalRunner, issue_number, make_item
 from .runner import Deps
 from .state import LockTimeout, Record, State, StateStore

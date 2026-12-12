@@ -4,7 +4,6 @@ import datetime
 import os
 import signal
 import subprocess
-import sys
 import time
 from typing import Callable, Dict, List, Optional
 
@@ -32,11 +31,12 @@ class Runner:
 @dataclasses.dataclass(frozen=True)
 class Deps:
     """What a job needs from the outside: the subprocess seam, the HTTP post
-    function for Slack, and a clock returning a tz-aware time."""
+    function for Slack, a clock returning a tz-aware time, and the sleep
+    function the watchdog polls with (daily and weekly ignore it)."""
     runner: Runner
     http_post: Callable
     clock: Callable[[], datetime.datetime]
-    sleep: Callable[[float], None] = time.sleep  # only the watchdog polls
+    sleep: Callable[[float], None] = time.sleep
 
 
 class SubprocessRunner(Runner):

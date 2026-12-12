@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import time
 import unittest
 from unittest import mock
 
@@ -38,11 +39,13 @@ MISSING = invocation("Failed", "", 1)
 class SsmRunner(Runner):
     """The aws calls the watchdog makes: token read, send-command and polls.
 
-    `polls` is consumed one entry per get-command-invocation; running past its
-    end fails the test, which is how the poll limit is checked."""
+    `polls` is consumed one entry per get-command-invocation. A poll past its
+    end sets `overrun` (WatchdogCase.tearDown asserts it stays unset) and
+    raises, which the watchdog reports as unreachable."""
 
     def __init__(self, polls=(), send=None):
         self.polls = list(polls)
+        self.overrun = False
         self.send = send or Result(0, "cmd-123\n", "")
         self.token = Result(0, SLACK_TOKEN + "\n", "")
         self.calls = []
@@ -57,6 +60,7 @@ class SsmRunner(Runner):
             return self.send
         if head == ("aws", "ssm", "get-command-invocation"):
             if not self.polls:
+                self.overrun = True
                 raise AssertionError("polled past the limit")
             return self.polls.pop(0)
         return Result(127, "", "no fake for %r" % (argv,))
@@ -72,8 +76,15 @@ class WatchdogCase(JobCase):
             target_instance_id=INSTANCE, target_region=REGION, last_success_path=PATH,
             target_label=LABEL, stale_hours=26, realert_hours=72))
         self.sleeps = []
+        self.runners = []
+        self.addCleanup(self.check_no_overrun)
+
+    def check_no_overrun(self):
+        for runner in self.runners:
+            self.assertFalse(runner.overrun, "the watchdog polled past the limit")
 
     def run_watchdog(self, runner, now=NOW, stale_hours=None, dry_run=False):
+        self.runners.append(runner)
         deps = Deps(runner, self.http_post, lambda: now, self.sleeps.append)
         return watchdog.run_watchdog(self.cfg, deps, now, stale_hours, dry_run)
 
@@ -182,7 +193,7 @@ class SsmCallTests(WatchdogCase):
                 os.unlink(self.alert_file())
 
     def test_non_integer_output_is_unreachable(self):
-        for out in ("", "not a number\n", "12.5\n", "1 2\n", "-5x"):
+        for out in ("", "not a number\n", "12.5\n", "1 2\n", "-5x", "9" * 400):
             with self.subTest(out=out):
                 self.posts.clear()
                 self.run_watchdog(SsmRunner([invocation("Success", out)]))
@@ -221,6 +232,21 @@ class SsmCallTests(WatchdogCase):
         self.run_watchdog(runner)
         self.assertEqual(self.posts[0]["text"],
                          messages.watchdog_unreachable("x" * 200, LABEL))
+        self.posts.clear()
+        os.unlink(self.alert_file())
+        slack.register_secret(SLACK_TOKEN)
+        self.run_watchdog(SsmRunner(send=Result(255, "", "bad %s here" % SLACK_TOKEN)))
+        self.assertEqual(self.posts[0]["text"],
+                         messages.watchdog_unreachable("bad *** here", LABEL))
+
+    def test_poll_output_that_is_not_a_json_object_is_a_bad_response(self):
+        for out in ("not json", "[1]", "5", ""):
+            with self.subTest(out=out):
+                self.posts.clear()
+                self.run_watchdog(SsmRunner([Result(0, out, "")]))
+                self.assertEqual(self.posts[0]["text"],
+                                 messages.watchdog_unreachable("bad response", LABEL))
+                os.unlink(self.alert_file())
 
 
 class DecisionTests(WatchdogCase):
@@ -318,8 +344,11 @@ class DecisionTests(WatchdogCase):
 
     def test_unreadable_or_malformed_state_counts_as_no_file(self):
         os.makedirs(self.state_dir)
+        stamp = NOW.isoformat()
         for content in ("{not json", "[]", '{"alerted_for": 5}',
-                        '{"alerted_for": "missing", "alerted_at": "yesterday"}'):
+                        '{"alerted_for": "missing", "alerted_at": "yesterday"}',
+                        '{"alerted_for": 5, "alerted_at": "%s"}' % stamp,
+                        '{"alerted_for": "missing", "alerted_at": "2026-12-12T00:30:00"}'):
             with self.subTest(content=content):
                 self.posts.clear()
                 with open(self.alert_file(), "w", encoding="utf-8") as fh:
@@ -347,6 +376,28 @@ class FailureTests(WatchdogCase):
         self.post_fails = False
         self.assertEqual(self.run_watchdog(SsmRunner([MISSING])), 0)
         self.assertEqual(len(self.posts), 1)
+
+    def test_an_alert_that_cannot_be_recorded_is_logged_and_exits_1(self):
+        with mock.patch.object(watchdog.jobs, "write_json",
+                               side_effect=OSError("disk full")), \
+                self.assertLogs("inspector.watchdog", "ERROR") as logged:
+            self.assertEqual(self.run_watchdog(SsmRunner([MISSING])), 1)
+        self.assertEqual(len(self.posts), 1)
+        line = "\n".join(logged.output)
+        self.assertIn("posted; cannot record it", line)
+        self.assertIn("disk full", line)
+        self.assertIn("missing", line)
+
+    def test_a_failed_delete_on_recovery_is_logged_and_exits_1(self):
+        self.run_watchdog(SsmRunner([MISSING]))
+        with mock.patch.object(watchdog.os, "unlink",
+                               side_effect=PermissionError("denied")), \
+                self.assertLogs("inspector.watchdog", "ERROR") as logged:
+            rc = self.run_watchdog(SsmRunner([success(epoch_ago(1))]))
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot clear the alert state", "\n".join(logged.output))
+        self.assertIn("denied", "\n".join(logged.output))
+        self.assertTrue(os.path.exists(self.alert_file()))
 
     def test_post_failure_without_a_file_leaves_none(self):
         self.post_fails = True
@@ -452,9 +503,10 @@ class LoggingAndCliTests(WatchdogCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             watchdog.configure_logging(self.cfg, dry_run=True)
-        self.post_fails = True
-        self.assertEqual(self.run_watchdog(SsmRunner([MISSING])), 1)
-        self.assertIn("watchdog", err.getvalue())
+        boom = RuntimeError("down, token %s" % SLACK_TOKEN)
+        with mock.patch.object(slack.Slack, "post", side_effect=boom):
+            self.assertEqual(self.run_watchdog(SsmRunner([MISSING])), 1)
+        self.assertIn("watchdog alert (missing) failed: down, token ***", err.getvalue())
         self.assertNotIn(SLACK_TOKEN, err.getvalue())
 
     def test_cli_watchdog_passes_the_options(self):
@@ -469,13 +521,16 @@ class LoggingAndCliTests(WatchdogCase):
             rc = cli.main(["watchdog", "--config", path, "--stale-hours", "3.5", "--dry-run"])
         self.assertEqual(rc, 0)
         logs.assert_called_once()
+        self.assertTrue(logs.call_args.args[1])
         self.assertIsInstance(run.call_args.args[1], Deps)
+        self.assertIs(run.call_args.args[1].sleep, time.sleep)
         self.assertIsNotNone(run.call_args.args[2].tzinfo)
         self.assertEqual(run.call_args.args[3], 3.5)
         self.assertTrue(run.call_args.args[4])
-        with mock.patch.object(watchdog, "configure_logging"), \
+        with mock.patch.object(watchdog, "configure_logging") as logs, \
                 mock.patch.object(watchdog, "run_watchdog", return_value=0) as run:
             cli.main(["watchdog", "--config", path])
+        self.assertFalse(logs.call_args.args[1])
         self.assertIsNone(run.call_args.args[3])
         self.assertFalse(run.call_args.args[4])
 

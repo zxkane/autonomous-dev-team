@@ -1,6 +1,7 @@
 """Command line: config-check, daily, weekly, watchdog."""
 import argparse
 import datetime
+import math
 import sys
 from typing import Callable, Dict, List, Optional
 
@@ -11,43 +12,39 @@ EXIT_FAILURE = 1
 EXIT_CONFIG = 2
 EXIT_LOCK_TIMEOUT = 75
 
-def _daily(cfg: config_mod.Config, args: argparse.Namespace) -> int:
-    from . import daily, slack
+def _deps():
+    """The real collaborators: subprocesses, Slack over HTTPS, the UTC clock."""
+    from . import slack
     from .runner import Deps, SubprocessRunner
-
-    daily.configure_logging(cfg, args.dry_run)
 
     def clock() -> datetime.datetime:
         return datetime.datetime.now(datetime.timezone.utc)
 
-    deps = Deps(SubprocessRunner(), slack.urllib_post, clock)
-    return daily.run_daily(cfg, deps, clock(), args.dry_run)
+    return Deps(SubprocessRunner(), slack.urllib_post, clock)
+
+
+def _daily(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    from . import daily
+
+    daily.configure_logging(cfg, args.dry_run)
+    deps = _deps()
+    return daily.run_daily(cfg, deps, deps.clock(), args.dry_run)
 
 
 def _weekly(cfg: config_mod.Config, args: argparse.Namespace) -> int:
-    from . import slack, weekly
-    from .runner import Deps, SubprocessRunner
+    from . import weekly
 
     weekly.configure_logging(cfg, args.dry_run)
-
-    def clock() -> datetime.datetime:
-        return datetime.datetime.now(datetime.timezone.utc)
-
-    deps = Deps(SubprocessRunner(), slack.urllib_post, clock)
-    return weekly.run_weekly(cfg, deps, clock(), args.dry_run)
+    deps = _deps()
+    return weekly.run_weekly(cfg, deps, deps.clock(), args.dry_run)
 
 
 def _watchdog(cfg: config_mod.Config, args: argparse.Namespace) -> int:
-    from . import slack, watchdog
-    from .runner import Deps, SubprocessRunner
+    from . import watchdog
 
     watchdog.configure_logging(cfg, args.dry_run)
-
-    def clock() -> datetime.datetime:
-        return datetime.datetime.now(datetime.timezone.utc)
-
-    deps = Deps(SubprocessRunner(), slack.urllib_post, clock)
-    return watchdog.run_watchdog(cfg, deps, clock(), args.stale_hours, args.dry_run)
+    deps = _deps()
+    return watchdog.run_watchdog(cfg, deps, deps.clock(), args.stale_hours, args.dry_run)
 
 
 # job name -> handler(cfg, args) -> exit code; one for every job in config.JOBS.
@@ -56,6 +53,16 @@ HANDLERS: Dict[str, Callable[[config_mod.Config, argparse.Namespace], int]] = {
     "weekly": _weekly,
     "watchdog": _watchdog,
 }
+
+
+def _positive_hours(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("%r is not a number" % text) from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be a finite number greater than 0, not %r" % text)
+    return value
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -73,7 +80,7 @@ def _parser() -> argparse.ArgumentParser:
 
     wd = sub.add_parser("watchdog")
     wd.add_argument("--config", required=True)
-    wd.add_argument("--stale-hours", type=float, default=None)
+    wd.add_argument("--stale-hours", type=_positive_hours, default=None)
     wd.add_argument("--dry-run", action="store_true")
     return p
 

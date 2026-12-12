@@ -25,9 +25,9 @@ from . import checks, guard, jobs, messages, proposals, session
 from . import slack as slack_mod
 from .cli import EXIT_FAILURE, EXIT_LOCK_TIMEOUT, EXIT_OK
 from .github import GhError, GitHub, normalize_login, parse_time
+from .jobs import error_text, write_json
 from .messages import Item
 from .model import LEDGER_KINDS, Finding
-from .jobs import error_text, write_json
 from .proposal_flow import (Outcome, ProposalRunner, issue_number, make_item,
                             private_patterns)
 from .runner import Deps

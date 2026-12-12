@@ -92,6 +92,7 @@ class Config:
             need("watchdog.target_instance_id", w.target_instance_id)
             need("watchdog.target_region", w.target_region)
             need("watchdog.last_success_path", w.last_success_path)
+            need("watchdog.target_label", w.target_label)
         else:
             need("state_dir", self.state_dir)
             need("projects", self.projects)

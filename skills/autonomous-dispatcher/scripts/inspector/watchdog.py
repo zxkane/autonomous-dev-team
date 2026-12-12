@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import shlex
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 from . import jobs, messages, slack
 from .cli import EXIT_FAILURE, EXIT_OK
@@ -28,6 +28,7 @@ PENDING = ("Pending", "InProgress", "Delayed")
 
 # situation kinds
 FRESH, STALE, MISSING, UNREACHABLE = "fresh", "stale", "missing", "unreachable"
+READ = "read"  # _read_epoch got an epoch; _situation decides fresh or stale
 
 
 def configure_logging(cfg, dry_run: bool) -> None:
@@ -48,12 +49,11 @@ def _aws(deps: Deps, argv):
     return res, None
 
 
-def _read_epoch(cfg, deps: Deps) -> Tuple[str, Optional[object]]:
+def _read_epoch(cfg, deps: Deps) -> Tuple[str, Union[int, str, None]]:
     """Ask the target host for the file's mtime through SSM.
 
-    Returns (FRESH, epoch) when an epoch was read (FRESH only means "read":
-    the caller compares it with the limit), (MISSING, None) when the file does
-    not exist, or (UNREACHABLE, text)."""
+    Returns (READ, epoch), (MISSING, None) when the file does not exist, or
+    (UNREACHABLE, text)."""
     w = cfg.watchdog
     command = "stat -c %Y " + shlex.quote(w.last_success_path)
     res, err = _aws(deps, [
@@ -92,8 +92,8 @@ def _read_epoch(cfg, deps: Deps) -> Tuple[str, Optional[object]]:
             continue
         if status == "Success":
             out = out.strip()
-            if re.fullmatch(r"[0-9]+", out):
-                return FRESH, int(out)
+            if re.fullmatch(r"[0-9]{1,15}", out):
+                return READ, int(out)
             return UNREACHABLE, "bad output"
         if status == "Failed" and code == 1:
             return MISSING, None  # stat itself failed: no such file
@@ -112,11 +112,8 @@ def _situation(cfg, deps: Deps, now: datetime.datetime, limit: float):
     hours = (now.timestamp() - value) / 3600
     if hours <= limit:
         return FRESH, None, None
-    try:
-        last = datetime.datetime.fromtimestamp(value, tz=datetime.timezone.utc)
-        when = messages.time_label(last, cfg.timezone)
-    except (OverflowError, OSError, ValueError):
-        return UNREACHABLE, UNREACHABLE, messages.watchdog_unreachable("bad output", label)
+    last = datetime.datetime.fromtimestamp(value, tz=datetime.timezone.utc)
+    when = messages.time_label(last, cfg.timezone)
     return STALE, str(value), messages.watchdog_stale(int(hours), when, label)
 
 
@@ -153,13 +150,15 @@ def run_watchdog(cfg, deps: Deps, now: datetime.datetime,
         logger.info("the last success is fresh")
         if dry_run:
             print("watchdog: fresh, nothing to report")
-        elif os.path.exists(path):
+        else:
             try:
                 os.unlink(path)
             except FileNotFoundError:
                 pass
             except OSError as exc:
-                logger.warning("cannot clear the alert state: %s", jobs.error_text(exc))
+                # A surviving record would silence the next episode.
+                logger.error("cannot clear the alert state: %s", jobs.error_text(exc))
+                return EXIT_FAILURE
         return EXIT_OK
     if _suppressed(_load_alert(path), key, now, cfg.watchdog.realert_hours):
         logger.info("%s: already alerted for this situation", kind)
@@ -171,9 +170,14 @@ def run_watchdog(cfg, deps: Deps, now: datetime.datetime,
         return EXIT_OK
     try:
         _post(cfg, deps, text)
-        jobs.write_json(path, {"alerted_for": key, "alerted_at": now.isoformat()})
     except Exception as exc:  # noqa: BLE001 - the next hourly run tries again
         logger.error("watchdog alert (%s) failed: %s", kind, jobs.error_text(exc))
+        return EXIT_FAILURE
+    try:
+        jobs.write_json(path, {"alerted_for": key, "alerted_at": now.isoformat()})
+    except Exception as exc:  # noqa: BLE001 - the next run alerts again
+        logger.error("watchdog alert (%s) posted; cannot record it: %s", kind,
+                     jobs.error_text(exc))
         return EXIT_FAILURE
     logger.warning("alerted: %s", kind)
     return EXIT_OK

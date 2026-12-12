@@ -166,6 +166,31 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         self.assertTrue(err.getvalue())
 
+    def test_watchdog_requires_a_target_label(self):
+        data = _example()
+        data["watchdog"]["target_label"] = ""
+        cfg = config.load_config(self._write(data))
+        with self.assertRaisesRegex(config.ConfigError, "watchdog.target_label"):
+            cfg.require("watchdog")
+        cfg.require("daily")
+
+    def test_watchdog_command_refuses_a_missing_label(self):
+        data = _example()
+        del data["watchdog"]["target_label"]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["watchdog", "--config", self._write(data)]), 2)
+        self.assertIn("watchdog.target_label", err.getvalue())
+
+    def test_stale_hours_must_be_finite_and_positive(self):
+        for value in ("inf", "-inf", "nan", "0", "-1", "abc"):
+            with self.subTest(value=value):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    cli.main(["watchdog", "--config", EXAMPLE, "--stale-hours=" + value])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("--stale-hours", err.getvalue())
+
     def test_every_job_has_a_handler(self):
         self.assertEqual(set(cli.HANDLERS), set(config.JOBS))
         data = _example()
