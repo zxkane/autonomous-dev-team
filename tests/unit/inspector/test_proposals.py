@@ -211,6 +211,12 @@ def comment(login, body, minutes_after_noon, number=1):
             "created_at": when.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
+def timeless(login, body):
+    """Two comments with no time: one without `created_at`, one with None (P1)."""
+    return [{"user": {"login": login}, "body": body},
+            {"user": {"login": login}, "body": body, "created_at": None}]
+
+
 class FakeGh:
     def __init__(self, numbers=None, statuses=None, comments=None):
         self.numbers = numbers or {}
@@ -333,6 +339,21 @@ class RereviewTests(unittest.TestCase):
         self.assertEqual(self.rereviews(gh), [])
         self.assertEqual(proposals.apply_review(gh, REPO, 8, BOT), "reviewed")
 
+    def test_a_marker_without_a_time_is_skipped(self):
+        # P1. Counted as the latest, the round-2 marker would end the review:
+        # neither of these issues would be re-reviewed.
+        for bare in timeless(BOT, marker(2, "fail", "fail")):
+            with self.subTest(bare=bare):
+                # beside a timed marker, the timed one decides (round 1 unfinished)
+                gh = FakeGh({KEY: [8]}, {8: status(0)},
+                            {8: [comment(BOT, marker(1, "fail", "pass"), 60), bare]})
+                self.assertEqual([a.issue_no for a in self.rereviews(gh)], [8])
+                # alone, the issue counts as unreviewed, with or without an edit
+                for edited in (None, 90):
+                    gh = FakeGh({KEY: [8]}, {8: status(0, edited_minutes=edited)},
+                                {8: [bare]})
+                    self.assertEqual([a.issue_no for a in self.rereviews(gh)], [8])
+
 
 class LastReviewAtTests(unittest.TestCase):
     def test_latest_marker_time_of_the_app(self):
@@ -345,6 +366,17 @@ class LastReviewAtTests(unittest.TestCase):
     def test_none_without_a_marker(self):
         gh = FakeGh(comments={5: [comment(BOT, "no marker here", 10)]})
         self.assertIsNone(proposals.last_review_at(gh, REPO, 5, BOT))
+
+    def test_a_marker_without_a_time_is_skipped(self):
+        # P1: weekly.expire counts from this time, so a marker without one is
+        # neither the latest nor treated as the oldest.
+        for bare in timeless(BOT, marker(2, "pass", "pass")):
+            with self.subTest(bare=bare):
+                gh = FakeGh(comments={5: [comment(BOT, marker(1, "fail", "pass"), 60), bare]})
+                self.assertEqual(proposals.last_review_at(gh, REPO, 5, BOT),
+                                 datetime.datetime(2026, 12, 10, 13, 0, tzinfo=UTC))
+                gh = FakeGh(comments={5: [bare]})
+                self.assertIsNone(proposals.last_review_at(gh, REPO, 5, BOT))
 
 
 class ApplyReviewTests(unittest.TestCase):
@@ -382,6 +414,15 @@ class ApplyReviewTests(unittest.TestCase):
         gh = FakeGh({}, {3: status(0, edited_minutes=None)},
                     {3: [comment(BOT, marker(2, "pass", "pass"), 5)]})
         self.assertEqual(proposals.apply_review(gh, REPO, 3, BOT), "reviewed")
+
+    def test_a_marker_without_a_time_is_skipped(self):
+        # P1. Counted, the passing marker would swap the labels.
+        for bare in timeless(BOT, marker(1, "pass", "pass")):
+            with self.subTest(bare=bare):
+                for markers in ([comment(BOT, marker(1, "fail", "pass"), 5), bare], [bare]):
+                    gh = FakeGh(comments={3: markers})
+                    self.assertEqual(proposals.apply_review(gh, REPO, 3, BOT), "pending")
+                    self.assertEqual(gh.label_calls, [])
 
     def test_marker_format_is_strict(self):
         gh = FakeGh(comments={3: [comment(BOT, "<!-- inspector-review: round=3 "
