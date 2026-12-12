@@ -51,6 +51,9 @@ def configure_logging(cfg, dry_run: bool, log_file: str) -> None:
     handlers = [logging.StreamHandler()]
     if not dry_run:
         path = log_path(cfg, log_file)
+        # makedirs applies `mode` to the leaf only, so the state dir is made on
+        # its own to get 0700 whatever the umask (existing ones are left alone).
+        os.makedirs(cfg.state_dir, mode=0o700, exist_ok=True)
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         handlers.append(logging.FileHandler(path, encoding="utf-8"))
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
