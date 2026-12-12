@@ -203,6 +203,8 @@ mkcfg "$CFG2" "$STATE2"
 run_installer --job watchdog --schedule "0 * * * *" --config "$CFG2"
 assert_eq "exit" "0" "$?"
 assert_eq "logs mode" "700" "$(stat -c %a "$STATE2/logs")"
+assert_eq "new state dir mode" "700" "$(stat -c %a "$STATE2")"
+assert_eq "new state dir parent mode" "700" "$(stat -c %a "$TMPDIR_T/state2")"
 
 echo "=== TC-IIT-13: a relative config path is stored absolute ==="
 reset_table

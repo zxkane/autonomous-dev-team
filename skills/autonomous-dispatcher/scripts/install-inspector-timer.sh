@@ -142,7 +142,8 @@ reject_unsafe "state_dir" "$STATE_DIR"
 
 # (mkdir -p -m would set the mode of the deepest directory only; chmod makes
 # the intent explicit and also tightens a logs directory that already exists.)
-mkdir -p "${STATE_DIR}/logs" || die "cannot create ${STATE_DIR}/logs"
+# Directories created here are 0700 (umask 077); existing ones are not changed.
+(umask 077 && mkdir -p "${STATE_DIR}/logs") || die "cannot create ${STATE_DIR}/logs"
 chmod 700 "${STATE_DIR}/logs" || die "cannot set mode 700 on ${STATE_DIR}/logs"
 
 LINE="${SCHEDULE} PATH=\$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin '${PYTHON3}' -I '${RUN_PY}' ${JOB} --config '${CONFIG_ABS}' >> '${STATE_DIR}/logs/cron.log' 2>&1 ${MARKER}"
