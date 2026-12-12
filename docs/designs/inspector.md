@@ -1,0 +1,233 @@
+# Design: project inspector
+
+## Problem
+
+Projects driven by the autonomous pipeline run unattended. When one stalls, a
+workflow on `main` keeps failing, the dispatcher stops ticking, or a dependency
+picks up a high-severity advisory, nobody notices until much later. Typical
+symptoms: an issue sits in `stalled` for days, dependency-bot PRs age for a
+month, and host state directories pile up.
+
+The inspector makes three things true:
+
+- a broken or stuck pipeline is reported the same day;
+- once a week the owner gets a short report on how the pipelines performed,
+  with a few improvement suggestions;
+- a high-severity vulnerability in a dependency turns into a reviewed upgrade
+  proposal.
+
+Results go to a chat channel. The owner replies in the thread and a chat agent
+acts on the reply.
+
+## Scope
+
+In scope:
+
+- Daily checks: failing workflows on the default branch, `stalled` issues,
+  pipeline-state issues with no activity for a while, whether the dispatcher
+  is ticking, high/critical vulnerabilities.
+- Weekly analysis over a 7-day window, plus at most three suggestions.
+- Turning findings that need a code change into reviewed `proposal` issues.
+- A watchdog on a second host that alerts when the daily job stops running.
+
+Non-goals (a run that does any of these has failed, even if it completes):
+
+- The same finding reported every day.
+- A "all clear" message on days with nothing to report.
+- Feeding text written by strangers in public repositories to a model that has
+  write access.
+- The inspector stopping without anyone knowing.
+- Merging pull requests, adding the `autonomous` label, deleting anything.
+  The only close the inspector performs is on a proposal that has expired.
+- Managing host OS patches, changing CI runners, or touching other projects'
+  dispatchers.
+
+## Components
+
+- `inspector` Python package (standard library only, Python 3.10 or newer) in
+  `skills/autonomous-dispatcher/scripts/inspector/`. Entry point `run.py`,
+  invoked as `python3 -I run.py <subcommand>`.
+- A JSON config file kept outside the repository (`inspector.example.json`
+  shows every key with placeholder values). It holds the project list, chat
+  channel, secret locations and host paths.
+- Every external command goes through a `Runner` seam, so unit tests never
+  reach a real `gh`, `aws`, model launcher or scanner.
+- Collection, de-duplication, chat posting and label changes are deterministic
+  code. Only issue creation and proposal review are delegated to a restricted
+  headless model session.
+
+Subcommands: `config-check --config P --job J` (validates and prints the state
+directory), `daily|weekly --config P [--dry-run]`,
+`watchdog --config P [--stale-hours H] [--dry-run]`. Exit codes: 0 success,
+1 run failure, 2 configuration error, 75 timed out waiting for the run lock.
+
+## Daily job
+
+The job collects findings without a model, de-duplicates them, and calls the
+model only when something needs an issue. With no new finding it posts nothing.
+
+Checks per project:
+
+1. CI: the latest run of each workflow on the default branch that is still
+   failing. Workflow runs are retained for only a few days, so the finding key
+   uses the workflow name, never a run id; otherwise the first failing run of a
+   streak changes as old runs expire and the finding is re-sent.
+2. Pipeline issues: any issue labelled `stalled`, and any issue in an
+   in-flight state label (`in-progress`, `pending-review`, `reviewing`,
+   `pending-dev`) with no activity for the idle threshold. The last pipeline
+   comment is attached as the reason.
+3. Dispatcher: the cron line is installed, the tick log shows a completed tick
+   within the freshness window, and the recent log has no errors. Tick log
+   lines carry a time of day but no date, so freshness uses the file's
+   modification time and treats a `Tick complete` time later than "now" as
+   belonging to the previous day.
+4. Vulnerabilities: the default branch is downloaded as a tarball into a
+   scratch directory and scanned with a version-pinned, checksum-verified
+   OSV-Scanner. The local checkout is never scanned or modified.
+
+A failure to collect data for one repository (rate limit, server error,
+download failure) produces one "data read failed" line for that repository.
+Other repositories are inspected as usual, and findings that were active for
+the failed repository stay active; they are not marked resolved just because
+this run could not observe them.
+
+## Weekly job
+
+For each project over the last 7 days: merged PRs, completed pipeline issues,
+median time from `autonomous` label to merge, review rounds, retries and
+`stalled` counts with a failure-reason breakdown, default-branch CI failure
+rate, dependency-bot PR backlog, lower-severity vulnerabilities. For the host:
+disk use, number of dispatcher state directories, leftover worktrees. Also how
+many daily runs succeeded last week, and counts and links for findings that
+were declined or expired but still apply.
+
+The data goes to a headless model session that writes the report and at most
+three suggestions. Suggestions that need only local configuration are listed in
+the report and do not become issues. The weekly job also closes proposals that
+passed the expiry period.
+
+## Issue flow
+
+Findings and weekly suggestions that need a code change share one flow.
+
+1. The issue is created in the repository where the problem lives (or in the
+   pipeline repository for pipeline problems). Issues in public repositories
+   reference only that repository's own data and are scanned for private names
+   before creation.
+2. A restricted model session creates it with the issue-creation skill, labels
+   it `proposal`, and embeds `<!-- inspector-key: ... -->` in the body for
+   de-duplication.
+3. The same session runs an engineering plan review and a second-model review
+   unattended and records the verdict as an issue comment. If both pass, the
+   label becomes `proposal-reviewed`. If not, the issue is revised and reviewed
+   once more; if it still fails, chat marks it "needs your decision".
+4. The chat message links the issue and states the replies understood: OK adds
+   `autonomous`, "no" closes it.
+5. A `proposal` or `proposal-reviewed` issue with no reply after 14 days is
+   closed with a comment by the weekly job.
+
+The dispatcher scans only `autonomous`, so it never picks up either proposal
+label. Adding `autonomous` is the existing maintainer-apply transition and is
+done only after the owner agrees.
+
+### Vulnerability proposals
+
+At most one open vulnerability proposal exists per repository. New
+high/critical findings are merged into it (body updated, comment added) and
+de-duplicated by advisory id. If dependency-bot PRs already cover the fix, the
+issue says the batch upgrade replaces them. While a vulnerability issue is
+already in the pipeline (labelled `autonomous`, a pipeline-state label or
+`stalled`), new findings are held until it closes; its text is not changed.
+
+## Chat message flow
+
+- At most one root message per run, at most 10 lines, one line per finding with
+  a link. Details live in the issue. The weekly report puts detail in a single
+  thread reply.
+- Dynamic text (comments, log lines) has HTML comments removed and `<`, `>`,
+  `&` escaped before posting, and mentions of people or channels cannot be
+  triggered by quoted text.
+- Messages are in the owner's language; templates live in one module.
+
+### Thread replies (handled by the chat agent)
+
+| Reply | Action |
+|---|---|
+| OK, or "do #N" | If the issue has `proposal-reviewed`: add `autonomous`, remove `proposal-reviewed`. Otherwise explain and do nothing. |
+| "no" | Close as not planned with a comment. |
+| Change request | Append to the issue body, relabel to `proposal`; the next run re-reviews and posts again. |
+| "retry #N" | Remove `stalled` so the dispatcher picks it up again. |
+
+The chat agent never creates issues, never labels an unreviewed issue
+`autonomous`, and never touches the inspector host. There is no instruction
+that bypasses review; the owner can add the label on GitHub directly.
+
+## De-duplication, limits, expiry
+
+- State lives under the state directory (default `~/.local/state/pa-inspector/`)
+  and records the key of every finding. A finding is posted once, on first
+  appearance.
+- Before creating an issue the inspector searches open issues for the same
+  inspector key.
+- At most 3 new proposals per day.
+- Declined or expired findings drop out of daily messages and are only counted
+  weekly. A still-present high/critical vulnerability is raised again after 30
+  days.
+- Findings of kind `cveissue` and `suggestion` are ledger entries kept for a
+  fixed time; observed kinds (`ci`, `stalled`, `idle`, `dispatcher`, `cve`)
+  are marked resolved only when a successful collection no longer sees them.
+
+## Guards and safety
+
+- The chat token and the GitHub App token live only in process memory and in
+  the environment of child processes. They never appear in argv, log files,
+  files on disk or chat messages; a redaction filter is attached to every log
+  handler.
+- A model session receives only collected summaries, and in public repositories
+  only text from trusted authors (the owner, the pipeline's own app, and the
+  dependency bot). Other authors' text is never given to a model.
+- The session's GitHub token is minted per repository with only `issues: write`
+  and `metadata: read`.
+- A PreToolUse guard hook checks every Bash and write call of the session. It
+  rejects merging, deleting, pushing, label changes outside the proposal
+  labels, and any write that contains the pipeline's reserved marker text
+  (the pipeline reads those markers from its own app's comments). It judges
+  command substitutions recursively, unwraps `env`, `timeout` and similar
+  wrappers, and denies `sudo`, `su`, `doas` and the other launchers it does
+  not follow. The guard stops model mistakes, not a determined
+  adversary: host credentials stay readable by the user running the job. The
+  boundary is trusted input plus the per-repository issues-only token.
+- Retries: a session that fails is retried on the next run, up to a limit; the
+  chat message then says the owner needs to read the log.
+
+## Watchdog
+
+A cron job on a different host reads the daily job's last-success timestamp
+over a read-only remote command. If it is older than the stale threshold
+(default 26 hours) it posts one alert line, and repeats no more often than the
+re-alert interval. It runs hourly so that a stopped daily job is noticed within
+about one threshold plus one hour. When the daily job itself fails and chat is
+reachable, it posts a one-line failure notice and writes the local log.
+
+## Configuration
+
+One JSON file, `~` expanded in paths. Keys: `timezone`, `state_dir`,
+`osv_binary`, `slack` (channel, token parameter and region), `model`
+(launcher argv, model, session working directory), `session_app` (app id, key
+path, login in the REST form `<slug>[bot]`, token script), `trusted_authors`
+(REST-form logins), `deny_patterns`, `extra_write_dirs`, `limits` (optional;
+defaults: 3 proposals per day, 6 idle hours, 15 tick-freshness minutes, 14
+proposal-expiry days, 30 CVE re-raise days, 10 root-message lines, 3 weekly
+suggestions, 7 weekly-window days, 1800 s session timeout, 7200 s lock wait,
+2 retries), `pipeline_repo`, `projects` (id, repo, public flag, local
+directory, tick log, cron marker, optional metrics path, head-path prefixes
+excluded from development metrics), `host` (disk paths, state glob) and
+`watchdog` (target instance, region, last-success path, label, stale hours,
+re-alert hours). Each job validates only the keys it needs: the watchdog does
+not require a project list.
+
+## Schedule
+
+Daily at 01:00 and weekly on Monday at 01:30 (host time zone UTC), watchdog
+hourly on a second host. Crontab lines carry an `# adt-inspector:` marker so
+installers can find and replace them.

@@ -1,0 +1,9 @@
+[
+ {"databaseId": 1006, "workflowName": "CI", "status": "completed", "conclusion": "failure", "createdAt": "2026-12-10T10:00:00Z", "url": "https://github.com/example-org/example-repo/actions/runs/1006", "event": "push"},
+ {"databaseId": 1005, "workflowName": "CI", "status": "completed", "conclusion": "failure", "createdAt": "2026-12-09T10:00:00Z", "url": "https://github.com/example-org/example-repo/actions/runs/1005", "event": "push"},
+ {"databaseId": 1004, "workflowName": "CI", "status": "completed", "conclusion": "success", "createdAt": "2026-12-08T10:00:00Z", "url": "https://github.com/example-org/example-repo/actions/runs/1004", "event": "push"},
+ {"databaseId": 1007, "workflowName": "CI", "status": "in_progress", "conclusion": "", "createdAt": "2026-12-10T11:00:00Z", "url": "https://github.com/example-org/example-repo/actions/runs/1007", "event": "push"},
+ {"databaseId": 2003, "workflowName": "Release", "status": "completed", "conclusion": "success", "createdAt": "2026-12-10T09:00:00Z", "url": "https://github.com/example-org/example-repo/actions/runs/2003", "event": "push"},
+ {"databaseId": 2002, "workflowName": "Release", "status": "completed", "conclusion": "failure", "createdAt": "2026-12-09T09:00:00Z", "url": "https://github.com/example-org/example-repo/actions/runs/2002", "event": "push"},
+ {"databaseId": 3001, "workflowName": "Nightly", "status": "completed", "conclusion": "cancelled", "createdAt": "2026-12-10T08:00:00Z", "url": "https://github.com/example-org/example-repo/actions/runs/3001", "event": "schedule"}
+]

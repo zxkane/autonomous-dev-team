@@ -79,6 +79,9 @@ temp/
 # TypeScript
 *.tsbuildinfo
 
+# Python
+__pycache__/
+
 # Debug
 .npm/
 .pnpm-debug.log*

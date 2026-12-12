@@ -1,0 +1,288 @@
+"""Proposal flow: which issues to create, update or re-review, and the
+bookkeeping around them. Pure decisions; the session itself is session.py."""
+import dataclasses
+import datetime
+import logging
+import os
+import re
+import string
+from typing import Dict, List, Optional, Tuple
+
+from .github import normalize_login, parse_time
+from .model import Finding
+from .state import Record, State
+
+logger = logging.getLogger("inspector.proposals")
+
+CVE_PREFIX = "cveissue:"
+PIPELINE_LABELS = ("autonomous", "in-progress", "pending-review", "reviewing",
+                   "pending-dev", "stalled")
+OPEN_PROPOSAL_LABELS = ("proposal", "proposal-reviewed")
+REVIEW_RE = re.compile(
+    r"<!--\s*inspector-review:\s*round=(1|2)\s+plan-eng-review=(pass|fail)"
+    r"\s+codex=(pass|fail)\s*-->")
+UNREVIEWED_AFTER = datetime.timedelta(hours=1)
+PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "proposal.md")
+PUBLIC_RULE = ('- $repo is public: write only facts about this repository. Call any other '
+               'project "a downstream project". Never mention private repository names, '
+               'hostnames, account, instance or channel IDs, email addresses or internal links.')
+
+
+@dataclasses.dataclass
+class Action:
+    kind: str  # "create" | "update" | "rereview"
+    repo: str
+    key: str
+    findings: List[Finding] = dataclasses.field(default_factory=list)
+    issue_no: Optional[int] = None
+
+
+def cve_issue_key(repo: str) -> str:
+    return CVE_PREFIX + repo
+
+
+def _ref(repo: str, n: int) -> str:
+    return "%s#%d" % (repo, n)
+
+
+def _number(ref: Optional[str]) -> Optional[int]:
+    _, _, tail = (ref or "").rpartition("#")
+    return int(tail) if tail.isdigit() else None
+
+
+def _ensure_record(state: State, key: str, kind: str, findings: List[Finding], repo: str,
+                   now: datetime.datetime) -> Record:
+    rec = state.findings.get(key)
+    if rec is None:
+        first = findings[0] if findings else None
+        rec = Record(
+            kind=kind, project=first.project if first else "", repo=repo, status="active",
+            first_seen=now, last_seen=now, status_changed=now,
+            ids=first.ids if first and kind != "cveissue" else frozenset(),
+            severity=first.severity if first and kind != "cveissue" else None,
+            title=first.title if first and kind != "cveissue" else "")
+        state.findings[key] = rec
+    return rec
+
+
+def _fold(state: State, action: Action, ref: str) -> None:
+    for f in action.findings:
+        if f.kind == "cve" and f.key in state.findings:
+            state.set_issue(f.key, ref)
+
+
+def record_created(state: State, action: Action, issue_ref: str,
+                   now: datetime.datetime, tz_name: str) -> None:
+    kind = "cveissue" if action.key.startswith(CVE_PREFIX) else (
+        action.findings[0].kind if action.findings else "ci")
+    _ensure_record(state, action.key, kind, action.findings, action.repo, now)
+    state.set_issue(action.key, issue_ref)
+    _fold(state, action, issue_ref)
+    state.add_created(now, tz_name)
+    state.attempts.pop(action.key, None)
+
+
+def record_updated(state: State, action: Action, issue_ref: str) -> None:
+    _fold(state, action, issue_ref)
+
+
+def record_failure(state: State, key: str, retry_limit: int) -> bool:
+    state.attempts[key] = state.attempts.get(key, 0) + 1
+    return state.attempts[key] >= retry_limit
+
+
+def record_reviewed(state: State, key: str) -> None:
+    state.attempts.pop(key, None)
+
+
+def _rank(action: Action) -> int:
+    if action.key.startswith(CVE_PREFIX):
+        return 0 if any(f.severity == "critical" for f in action.findings) else 1
+    return 2
+
+
+def _holds(labels) -> bool:
+    """True when an open CVE proposal with these labels must not be updated:
+    it is in the pipeline, or it is not a proposal we own."""
+    labels = set(labels)
+    return bool(labels & set(PIPELINE_LABELS)) or not labels & set(OPEN_PROPOSAL_LABELS)
+
+
+def _hands_off(st) -> bool:
+    """True when the inspector must leave an issue alone: it is closed, or it
+    has entered the pipeline (any of PIPELINE_LABELS)."""
+    return st.state != "OPEN" or bool(set(st.labels) & set(PIPELINE_LABELS))
+
+
+def plan_actions(propose: List[Finding], state: State,
+                 marked: Dict[str, Dict[str, int]],
+                 cve_issue_labels: Dict[str, List[str]], created_today: int, cap: int,
+                 *, retry_limit: int = 2, now: Optional[datetime.datetime] = None
+                 ) -> Tuple[List[Action], List[Finding], List[Finding], List[Finding]]:
+    """Returns (actions, deferred, held, stuck) findings. stuck holds the
+    candidates skipped because their key reached retry_limit, in input order
+    (all of a repo's CVE findings for a CVE key). Adopting a marked issue
+    records its number in `state`; `now` stamps a record created then."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    updates: List[Action] = []
+    creates: List[Action] = []
+    held: List[Finding] = []
+    stuck_keys = set()
+    cve_by_repo = {}  # type: Dict[str, List[Finding]]
+    other = []  # type: List[Finding]
+    for f in propose:
+        if f.kind == "cve":
+            cve_by_repo.setdefault(f.repo, []).append(f)
+        else:
+            other.append(f)
+
+    for repo, findings in cve_by_repo.items():
+        key = cve_issue_key(repo)
+        if state.attempts.get(key, 0) >= retry_limit:
+            stuck_keys.update(f.key for f in findings)
+            continue
+        rec = state.findings.get(key)
+        issue_no = _number(rec.issue) if rec else None
+        adopted = marked.get(repo, {}).get(key)
+        if issue_no is None and adopted is not None:
+            _ensure_record(state, key, "cveissue", findings, repo, now)
+            state.set_issue(key, _ref(repo, adopted))
+            issue_no = adopted
+        if issue_no is None:
+            creates.append(Action("create", repo, key, findings, None))
+            continue
+        if _holds(cve_issue_labels.get(repo, [])):
+            held.extend(findings)
+        else:
+            updates.append(Action("update", repo, key, findings, issue_no))
+
+    for f in other:
+        if state.attempts.get(f.key, 0) >= retry_limit:
+            stuck_keys.add(f.key)
+            continue
+        adopted = marked.get(f.repo, {}).get(f.key)
+        if adopted is not None:
+            _ensure_record(state, f.key, f.kind, [f], f.repo, now)
+            state.set_issue(f.key, _ref(f.repo, adopted))
+            continue
+        creates.append(Action("create", f.repo, f.key, [f], None))
+
+    creates.sort(key=_rank)  # stable: input order within a class
+    slots = max(0, cap - created_today)
+    deferred = [f for a in creates[slots:] for f in a.findings]
+    stuck = [f for f in propose if f.key in stuck_keys]
+    return creates[:slots] + updates, deferred, held, stuck
+
+
+def _bot_markers(gh, repo: str, n: int, app_login: str):
+    """(created_at, round, eng_pass, codex_pass) for every review marker the
+    bot posted on issue n, oldest first."""
+    want = normalize_login(app_login)
+    found = []
+    for c in gh.comments(repo, n):
+        if normalize_login((c.get("user") or {}).get("login", "")) != want:
+            continue
+        created = parse_time(c.get("created_at"))
+        for m in REVIEW_RE.finditer(c.get("body") or ""):
+            found.append((created, int(m.group(1)), m.group(2) == "pass",
+                          m.group(3) == "pass"))
+    found.sort(key=lambda t: t[0])
+    return found
+
+
+def last_review_at(gh, repo: str, n: int, app_login: str) -> Optional[datetime.datetime]:
+    """When the app posted its latest review marker on issue n, or None."""
+    markers = _bot_markers(gh, repo, n, app_login)
+    return markers[-1][0] if markers else None
+
+
+def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.datetime,
+                   *, retry_limit: int = 2) -> List[Action]:
+    """A rereview action for each open proposal of the app that carries
+    `proposal`, is not in the pipeline and needs a review (R21 a, b, c)."""
+    actions = []
+    for key, numbers in gh.marked_issue_numbers(repo, app_login).items():
+        if state.attempts.get(key, 0) >= retry_limit:
+            continue
+        n = numbers[0]
+        st = gh.issue_status(repo, n)
+        if _hands_off(st) or "proposal" not in st.labels:
+            continue
+        markers = _bot_markers(gh, repo, n, app_login)
+        if markers:
+            created, round_, eng, codex = markers[-1]
+            edited = st.last_edited_at is not None and st.last_edited_at > created
+            incomplete = round_ == 1 and not (eng and codex)
+            need = edited or incomplete
+        else:
+            need = st.created_at is not None and now - st.created_at > UNREVIEWED_AFTER
+        if need:
+            actions.append(Action("rereview", repo, key, [], n))
+    return actions
+
+
+def apply_review(gh, repo: str, n: int, app_login: str) -> str:
+    """"reviewed" (after swapping `proposal` for `proposal-reviewed`),
+    "needs-decision" or "pending", from the latest review marker of the app.
+    "hands-off" when the issue is closed or has entered the pipeline: no label
+    edit, and the caller reports nothing and counts no attempt."""
+    markers = _bot_markers(gh, repo, n, app_login)
+    st = gh.issue_status(repo, n)
+    if _hands_off(st):
+        return "hands-off"
+    if not markers:
+        return "pending"
+    created, round_, eng, codex = markers[-1]
+    edited = st.last_edited_at
+    if edited is not None and edited > created:
+        return "pending"  # the marker reviewed an older body
+    if eng and codex:
+        gh.edit_labels(repo, n, add=["proposal-reviewed"], remove=["proposal"])
+        return "reviewed"
+    return "needs-decision" if round_ == 2 else "pending"
+
+
+def begin_update(gh, repo: str, n: int) -> bool:
+    """Right before an update session: False when the issue is closed or in a
+    state plan_actions would hold; otherwise make sure it carries `proposal`,
+    not `proposal-reviewed`, so no label claims a review the new body lacks."""
+    st = gh.issue_status(repo, n)
+    if st.state != "OPEN" or _holds(st.labels):
+        return False
+    if "proposal-reviewed" in st.labels:
+        gh.edit_labels(repo, n, add=["proposal"], remove=["proposal-reviewed"])
+    return True
+
+
+def verify_created(gh, repo: str, key: str, app_login: str) -> Optional[int]:
+    numbers = gh.marked_issue_numbers(repo, app_login).get(key)
+    if not numbers:
+        return None
+    if len(numbers) > 1:
+        logger.warning("several open issues carry %s: %s; using %d", key,
+                       ", ".join(str(x) for x in sorted(numbers)), min(numbers))
+    return min(numbers)
+
+
+def render_prompt(action: Action, *, workdir: str, code_dir: str, public: bool) -> str:
+    with open(PROMPT_FILE, encoding="utf-8") as fh:
+        template = string.Template(fh.read())
+    public_rule = string.Template(PUBLIC_RULE).substitute(repo=action.repo) if public else ""
+    return template.substitute(
+        repo=action.repo, workdir=workdir, code_dir=code_dir, key=action.key,
+        issue=str(action.issue_no) if action.issue_no is not None else "none",
+        action=action.kind, public_rule=public_rule)
+
+
+def session_input(action: Action, *, public: bool, dependabot_prs: List[dict],
+                  code_dir: str) -> dict:
+    return {
+        "action": action.kind, "repo": action.repo, "public": public, "key": action.key,
+        "issue": action.issue_no,
+        "findings": [{"kind": f.kind, "key": f.key, "title": f.title, "detail": f.detail,
+                      "url": f.url, "severity": f.severity, "ids": sorted(f.ids)}
+                     for f in action.findings],
+        "dependabot_prs": [{"number": p["number"], "title": p["title"], "url": p["url"]}
+                           for p in dependabot_prs],
+        "code_dir": code_dir,
+    }
