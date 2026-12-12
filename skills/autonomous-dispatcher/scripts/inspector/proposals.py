@@ -108,6 +108,12 @@ def _holds(labels) -> bool:
     return bool(labels & set(PIPELINE_LABELS)) or not labels & set(OPEN_PROPOSAL_LABELS)
 
 
+def _hands_off(st) -> bool:
+    """True when the inspector must leave an issue alone: it is closed, or it
+    has entered the pipeline (any of PIPELINE_LABELS)."""
+    return st.state != "OPEN" or bool(set(st.labels) & set(PIPELINE_LABELS))
+
+
 def plan_actions(propose: List[Finding], state: State,
                  marked: Dict[str, Dict[str, int]],
                  cve_issue_labels: Dict[str, List[str]], created_today: int, cap: int,
@@ -192,13 +198,15 @@ def last_review_at(gh, repo: str, n: int, app_login: str) -> Optional[datetime.d
 
 def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.datetime,
                    *, retry_limit: int = 2) -> List[Action]:
+    """A rereview action for each open proposal of the app that carries
+    `proposal`, is not in the pipeline and needs a review (R21 a, b, c)."""
     actions = []
     for key, numbers in gh.marked_issue_numbers(repo, app_login).items():
         if state.attempts.get(key, 0) >= retry_limit:
             continue
         n = numbers[0]
         st = gh.issue_status(repo, n)
-        if "proposal" not in st.labels:
+        if _hands_off(st) or "proposal" not in st.labels:
             continue
         markers = _bot_markers(gh, repo, n, app_login)
         if markers:
@@ -214,11 +222,18 @@ def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.da
 
 
 def apply_review(gh, repo: str, n: int, app_login: str) -> str:
+    """"reviewed" (after swapping `proposal` for `proposal-reviewed`),
+    "needs-decision" or "pending", from the latest review marker of the app.
+    "hands-off" when the issue is closed or has entered the pipeline: no label
+    edit, and the caller reports nothing and counts no attempt."""
     markers = _bot_markers(gh, repo, n, app_login)
+    st = gh.issue_status(repo, n)
+    if _hands_off(st):
+        return "hands-off"
     if not markers:
         return "pending"
     created, round_, eng, codex = markers[-1]
-    edited = gh.issue_status(repo, n).last_edited_at
+    edited = st.last_edited_at
     if edited is not None and edited > created:
         return "pending"  # the marker reviewed an older body
     if eng and codex:

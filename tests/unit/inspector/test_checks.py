@@ -92,6 +92,12 @@ class IssueTests(unittest.TestCase):
         keys = [f.key for f in self.run_checks(now=at(16, 0))]
         self.assertNotIn("idle:example-org/example-repo#7:in-progress", keys)
 
+    def test_idle_watches_the_four_active_states_only(self):
+        # proposals.PIPELINE_LABELS is a different, longer list; one name per list.
+        self.assertEqual(checks.ACTIVE_STATE_LABELS,
+                         ("in-progress", "pending-review", "reviewing", "pending-dev"))
+        self.assertFalse(hasattr(checks, "PIPELINE_LABELS"))
+
 
 class DispatcherTests(unittest.TestCase):
     CRON = "*/15 * * * * /run/tick.sh # autonomous-dev-team:demo\n"

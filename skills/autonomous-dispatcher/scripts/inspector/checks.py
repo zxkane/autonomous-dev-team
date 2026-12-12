@@ -8,7 +8,7 @@ from inspector.github import parse_time
 from inspector.model import Finding
 
 BAD_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
-PIPELINE_LABELS = ("in-progress", "pending-review", "reviewing", "pending-dev")
+ACTIVE_STATE_LABELS = ("in-progress", "pending-review", "reviewing", "pending-dev")
 DETAIL_MAX = 160
 
 _HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
@@ -114,7 +114,7 @@ def issue_findings(project, issues, prs, comments_by_issue, trusted, now,
         if active >= cutoff:
             continue
         idle_for = int((now - active).total_seconds() // 3600)
-        for label in PIPELINE_LABELS:
+        for label in ACTIVE_STATE_LABELS:
             if label in labels:
                 out.append(Finding(
                     key="idle:%s#%d:%s" % (repo, n, label), kind="idle",

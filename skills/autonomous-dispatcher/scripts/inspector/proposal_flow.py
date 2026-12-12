@@ -312,6 +312,10 @@ class ProposalRunner:
             logger.warning("cannot judge the review of %s#%d: %s", action.repo, number,
                            error_text(exc))
             return
+        if review == "hands-off":
+            # Closed or in the pipeline: not ours to judge any more. No report
+            # line and no failed attempt; a new proposal keeps only its link.
+            return
         if review == "reviewed":
             proposals.record_reviewed(state, action.key)
         elif review != "needs-decision":

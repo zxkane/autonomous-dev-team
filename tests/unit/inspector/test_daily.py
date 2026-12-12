@@ -283,6 +283,22 @@ class ProposalTests(DailyCase):
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(len(self.world.sessions), 1)
 
+    def test_new_proposal_already_in_the_pipeline_is_linked_without_a_review_state(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+
+        def created_then_taken(world, sess):
+            creates_issue()(world, sess)
+            world.status[(ALPHA, 77)] = status(("proposal", "autonomous"))
+
+        self.world.on_session = created_then_taken
+        self.assertEqual(self.run_daily(), 0)
+        text = self.posts[0]["text"]
+        link = "→ 提案 <https://github.com/%s/issues/77|#77>" % ALPHA
+        self.assertIn(link + "\n", text)  # no （…） review state after the link
+        self.assertEqual(self.world.edits, [])
+        self.assertEqual(self.state().attempts, {})
+        self.assertEqual(self.state().findings["ci:%s:CI" % ALPHA].issue, "%s#77" % ALPHA)
+
     def test_review_that_failed_twice_marks_the_proposal_needs_decision(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
         self.world.on_session = creates_issue(
@@ -584,6 +600,34 @@ class RereviewTests(DailyCase):
         StateStore(self.state_dir).save(self._unreviewed_proposal())
         self.run_daily()
         self.assertEqual(self.posts[0]["text"], "#40 复评：评审通过")
+
+    def _threaded_proposal(self):
+        state = self._unreviewed_proposal()
+        state.threads["%s#40" % ALPHA] = "1699999999.000100"
+        StateStore(self.state_dir).save(state)
+
+    def test_proposal_in_the_pipeline_is_not_re_reviewed(self):
+        self._threaded_proposal()
+        self.world.status[(ALPHA, 40)] = status(("proposal", "in-progress"),
+                                                created="2026-12-11T20:00:00Z")
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.count("cc"), 0)
+        self.assertEqual(self.world.edits, [])
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.state().attempts, {})
+
+    def test_proposal_that_enters_the_pipeline_during_its_review_is_left_alone(self):
+        self._threaded_proposal()
+        open_status = status(created="2026-12-11T20:00:00Z")
+        self.world.status[(ALPHA, 40)] = [
+            open_status, open_status,  # the status sync, then find_rereviews
+            status(("proposal", "autonomous"), created="2026-12-11T20:00:00Z")]  # apply_review
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.count("cc"), 1)  # its session posted a passing marker
+        self.assertEqual(self.world.edits, [])  # but no label changes on it now
+        self.assertEqual(self.posts, [])  # no 复评 line: nothing is retried
+        self.assertEqual(self.state().attempts, {})  # and no failed attempt
+        self.assertTrue(self.runs()[-1]["ok"])
 
 
 class HelperTests(DailyCase):

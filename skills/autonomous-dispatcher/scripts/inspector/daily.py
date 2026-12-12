@@ -193,7 +193,7 @@ class _Run:
     def _issues(self, project: Project) -> List[Finding]:
         issues = self.gh.open_issues(project.repo)
         prs = self.gh.open_prs(project.repo)
-        watched = {"stalled"} | set(checks.PIPELINE_LABELS)
+        watched = {"stalled"} | set(checks.ACTIVE_STATE_LABELS)
         comments = {i["number"]: self.gh.comments(project.repo, i["number"])
                     for i in issues if watched & set(x["name"] for x in i.get("labels", []))}
         return checks.issue_findings(project, issues, prs, comments,

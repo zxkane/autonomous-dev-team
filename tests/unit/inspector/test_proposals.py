@@ -229,10 +229,11 @@ class FakeGh:
         self.label_calls.append((repo, n, list(add), list(remove)))
 
 
-def status(created_minutes, edited_minutes=None, labels=("proposal",)):
+def status(created_minutes, edited_minutes=None, labels=("proposal",), state="OPEN"):
     base = datetime.datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
     return IssueStatus(
-        state="OPEN", state_reason=None, labels=tuple(labels),
+        state=state, state_reason=None if state == "OPEN" else "NOT_PLANNED",
+        labels=tuple(labels),
         last_edited_at=None if edited_minutes is None else base + datetime.timedelta(
             minutes=edited_minutes),
         created_at=base + datetime.timedelta(minutes=created_minutes))
@@ -240,6 +241,17 @@ def status(created_minutes, edited_minutes=None, labels=("proposal",)):
 
 KEY = "ci:%s:CI" % REPO
 LATER = datetime.datetime(2026, 12, 12, 1, 0, tzinfo=UTC)
+# Written out, not read from proposals.PIPELINE_LABELS, so that a label dropped
+# from the module fails the tests that use this list.
+PIPELINE = ("autonomous", "in-progress", "pending-review", "reviewing", "pending-dev",
+            "stalled")
+
+
+def hands_off_statuses(**kw):
+    """(label, status) for every pipeline label beside `proposal`, then a closed issue."""
+    out = [(label, status(0, labels=("proposal", label), **kw)) for label in PIPELINE]
+    out.append(("closed", status(0, labels=("proposal",), state="CLOSED", **kw)))
+    return out
 
 
 class RereviewTests(unittest.TestCase):
@@ -294,6 +306,22 @@ class RereviewTests(unittest.TestCase):
     def test_issue_without_proposal_label_is_skipped(self):
         gh = FakeGh({KEY: [8]}, {8: status(0, labels=("proposal-reviewed",))}, {})
         self.assertEqual(self.rereviews(gh), [])
+
+    def test_pipeline_labels_are_the_documented_ones(self):
+        self.assertEqual(proposals.PIPELINE_LABELS, PIPELINE)
+
+    def test_issue_in_the_pipeline_or_closed_is_not_re_reviewed(self):
+        # Open and with `proposal` alone, each issue would be re-reviewed: its
+        # body was edited after the last marker, or it has no marker after an hour.
+        triggers = (({"edited_minutes": 90}, {8: [comment(BOT, marker(1, "pass", "pass"), 60)]}),
+                    ({}, {}))
+        for kw, comments in triggers:
+            gh = FakeGh({KEY: [8]}, {8: status(0, **kw)}, comments)
+            self.assertEqual([a.issue_no for a in self.rereviews(gh)], [8])  # the control
+            for label, st in hands_off_statuses(**kw):
+                with self.subTest(label=label, marker=bool(comments)):
+                    gh = FakeGh({KEY: [8]}, {8: st}, comments)
+                    self.assertEqual(self.rereviews(gh), [])
 
     def test_latest_marker_is_by_time_not_list_order(self):
         gh = FakeGh({KEY: [8]}, {8: status(0)},
@@ -358,6 +386,18 @@ class ApplyReviewTests(unittest.TestCase):
                                   comment(BOT, "<!-- inspector-review: round=1 "
                                                "plan-eng-review=ok codex=pass -->", 6)]})
         self.assertEqual(proposals.apply_review(gh, REPO, 3, BOT), "pending")
+
+    def test_issue_in_the_pipeline_or_closed_keeps_its_labels(self):
+        # With `proposal` alone these markers give reviewed, needs-decision and
+        # pending (round 1 fail, and no marker at all).
+        for markers in ([comment(BOT, marker(1, "pass", "pass"), 5)],
+                        [comment(BOT, marker(2, "fail", "pass"), 5)],
+                        [comment(BOT, marker(1, "fail", "pass"), 5)], []):
+            for label, st in hands_off_statuses():
+                with self.subTest(label=label, markers=markers):
+                    gh = FakeGh({}, {3: st}, {3: markers})
+                    self.assertEqual(proposals.apply_review(gh, REPO, 3, BOT), "hands-off")
+                    self.assertEqual(gh.label_calls, [])
 
 
 class BeginUpdateTests(unittest.TestCase):
