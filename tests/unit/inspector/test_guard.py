@@ -496,6 +496,21 @@ class GhReadTests(GuardCase):
             ("gh auth status --hostname github.com -a", True),
         ])
 
+    def test_version_alone_allowed(self):
+        # gh version and gh --version only read; with any other argument they
+        # stay denied (F4).
+        self.check([
+            ("gh version", True),
+            ("gh --version", True),
+            ("v=$(gh --version)", True),
+            ("gh version --foo", False),
+            ("gh version x", False),
+            ("gh version -R o/pub", False),
+            ("gh --version x", False),
+            ("gh --version --help", False),
+            ("printf x | xargs gh version", False),
+        ])
+
     def test_gh_under_xargs_denied(self):
         self.check([
             ("printf '5\\n' | xargs gh issue view -R o/pub", False),
@@ -909,6 +924,19 @@ class ShellParsingTests(GuardCase):
             ("echo trailing\\", False),
             ("cat >", False),
             ("cat > | head", False),
+            ("x=$(case a in a) echo;; esac)", False),
+        ])
+
+    def test_case_in_substitution_reason_names_the_quoted_form(self):
+        # An unquoted `case` inside $(...) reads as the keyword even where it
+        # is only an argument; the reason names the quoting that passes (F4).
+        reason = self.denied("N=$(grep -c case f)")
+        self.assertIn("case ... esac", reason)
+        self.assertIn("use if/elif instead", reason)
+        self.assertIn("'case'", reason)
+        self.check([
+            ("N=$(grep -c 'case' f)", True),
+            ('N=$(grep -c "case" f)', True),
             ("x=$(case a in a) echo;; esac)", False),
         ])
 

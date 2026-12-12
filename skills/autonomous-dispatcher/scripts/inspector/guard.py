@@ -406,7 +406,9 @@ _GH_READS = {
 }
 _GH_ALLOWED = ("issue create/comment/edit/view/list, search issues/prs, "
                "pr view/list/diff/checks, run view/list, repo view, label list, "
-               "auth status, api (GET only)")
+               "auth status, api (GET only), version or --version alone")
+# gh version and gh --version, with no other argument: they only print.
+_GH_VERSION_CALLS = (["version"], ["--version"])
 _SHORT_FLAGS = {"-t": "title", "-b": "body", "-F": "body-file", "-l": "label",
                 "-R": "repo"}
 _SHORT_OF = {name: short for short, name in _SHORT_FLAGS.items()}
@@ -979,7 +981,8 @@ class _Scanner:
                 self.parens -= 1
                 self._put(c, 1)
             elif self.in_subst and self._at_word("case"):
-                raise _Deny("case ... esac inside $(...) cannot be checked; use if/elif instead")
+                raise _Deny("case ... esac inside $(...) cannot be checked; use if/elif "
+                            "instead, or quote the word ('case') where it is only an argument")
             elif c in "[]" and not self.array and self._cond_bracket():
                 pass
             elif (c in "cdeituw" and not (self.in_subst or self.cond or self.array)
@@ -2561,6 +2564,8 @@ def _judge_gh(args, ctx, feeder):
                     "each gh command directly" % feeder)
     group = args[0] if args else ""
     sub = args[1] if len(args) > 1 else ""
+    if list(args) in _GH_VERSION_CALLS:
+        return
     if group == "api":
         _judge_gh_api(args[1:])
     elif group.startswith("-") or sub.startswith("-"):
