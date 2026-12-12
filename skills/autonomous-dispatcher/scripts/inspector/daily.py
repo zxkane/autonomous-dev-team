@@ -257,14 +257,20 @@ class _Run:
         out.stuck = list(dict.fromkeys(_action_key(f) for f in stuck))
         todo = list(actions)
         updating = {(a.repo, a.issue_no) for a in actions if a.kind == "update"}
+        found = []
         for project in cfg.projects:
             # An update's review is that issue's review for this run.
-            todo.extend(self._rereviews(project.repo, project.id, updating))
+            found.extend(self._rereviews(project.repo, project.id, updating))
         # The pipeline repo takes proposals too (the weekly suggestions); an edit
         # to one is reviewed again like any other.
         pipeline = cfg.pipeline_repo.repo
         if pipeline and pipeline not in {p.repo for p in cfg.projects}:
-            todo.extend(self._rereviews(pipeline, pipeline, set()))
+            found.extend(self._rereviews(pipeline, pipeline, set()))
+        for action in found:
+            if action.kind == "promote":
+                self._promote(action)
+            else:
+                todo.append(action)
         runner = ProposalRunner(cfg, self.deps, self.gh, state, self.now, self.work, out,
                                 self.code_dirs, self.trees)
         # A project repo's source comes from its OSV stage; any other repo needs a download.
@@ -273,9 +279,23 @@ class _Run:
             out.failed.append(Item("fetch_failed", repo, stage="source"))
         runner.run(todo)
 
+    def _promote(self, action: proposals.Action) -> None:
+        """Make the label swap that an earlier run could not make after a
+        passing review, without a session, and report it as a review result.
+        Any other outcome is not reported and counts no attempt."""
+        n = action.issue_no
+        try:
+            review = proposals.apply_review(self.gh, action.repo, n, self.cfg.session_app.login)
+        except GhError as exc:
+            logger.warning("cannot promote %s#%d: %s", action.repo, n, error_text(exc))
+            return
+        if review == "reviewed":
+            proposals.record_reviewed(self.state, action.key)
+            self.outcome.rereviews.append(("%s#%d" % (action.repo, n), n, review))
+
     def _rereviews(self, repo: str, label: str, skip: Set[Tuple[str, int]]) -> list:
-        """Re-review actions for `repo`, minus those on issues in `skip`; a
-        failed lookup is recorded as a fetch failure under `label`."""
+        """Re-review and promote actions for `repo`, minus those on issues in
+        `skip`; a failed lookup is recorded as a fetch failure under `label`."""
         try:
             found = proposals.find_rereviews(
                 self.gh, repo, self.cfg.session_app.login, self.state, self.now,

@@ -669,6 +669,41 @@ class RereviewTests(DailyCase):
         state.threads["%s#40" % ALPHA] = "1699999999.000100"
         StateStore(self.state_dir).save(state)
 
+    def _passed_but_still_proposal(self, edited=None):
+        """#40 passed its review at 20:30, but the swap to proposal-reviewed
+        failed then: it still carries `proposal`. One failed attempt is on record."""
+        state = self._unreviewed_proposal()
+        state.threads["%s#40" % ALPHA] = "1699999999.000100"
+        state.attempts["ci:%s:CI" % ALPHA] = 1
+        StateStore(self.state_dir).save(state)
+        self.world.status[(ALPHA, 40)] = status(created="2026-12-11T20:00:00Z", edited=edited)
+        self.world.comments[(ALPHA, 40)] = [bot_comment(PASS2, "2026-12-11T20:30:00Z")]
+
+    def test_passing_review_that_kept_its_proposal_label_is_promoted_without_a_session(self):
+        # P10: the run swaps the labels itself and reports a review result.
+        self._passed_but_still_proposal()
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.count("cc"), 0)  # no session
+        self.assertEqual(self.world.count("bash"), 0)  # and no token minted
+        self.assertEqual([e[1:] for e in self.world.edits],
+                         [(ALPHA, 40, ["proposal-reviewed"], ["proposal"])])
+        self.assertEqual([(p["text"], p.get("thread_ts")) for p in self.posts],
+                         [("#40 复评：评审通过", "1699999999.000100")])
+        self.assertEqual(self.state().attempts, {})
+        self.assertEqual(self.runs()[-1]["sessions"], 0)
+        self.run_daily()  # now labelled proposal-reviewed: nothing more to do
+        self.assertEqual((len(self.world.edits), len(self.posts)), (1, 1))
+
+    def test_passing_review_followed_by_an_edit_is_re_reviewed(self):
+        self._passed_but_still_proposal(edited="2026-12-11T21:00:00Z")
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["rereview"])
+        session_at = next(i for i, c in enumerate(self.world.calls) if c["argv"][0] == "cc")
+        self.assertEqual([e[1:] for e in self.world.edits],
+                         [(ALPHA, 40, ["proposal-reviewed"], ["proposal"])])
+        self.assertLess(session_at, self.world.edits[0][0])  # swapped after the new review
+        self.assertEqual(self.posts[0]["text"], "#40 复评：评审通过")
+
     def test_proposal_in_the_pipeline_is_not_re_reviewed(self):
         self._threaded_proposal()
         self.world.status[(ALPHA, 40)] = status(("proposal", "in-progress"),

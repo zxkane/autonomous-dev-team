@@ -347,8 +347,24 @@ class RereviewTests(unittest.TestCase):
                     {8: [comment(BOT, marker(1, "pass", "fail"), 30)]})
         self.assertEqual([a.issue_no for a in self.rereviews(gh)], [8])
 
-    def test_reviewed_round_one_pass_needs_nothing(self):
-        gh = FakeGh({KEY: [8]}, {8: status(0)},
+    def test_passing_review_that_kept_proposal_needs_only_the_label_swap(self):
+        # P10: an earlier run's label swap failed. A promote action needs no
+        # session; a later edit makes it a re-review again.
+        for round_ in (1, 2):
+            with self.subTest(round=round_):
+                passing = {8: [comment(BOT, marker(round_, "pass", "pass"), 30)]}
+                gh = FakeGh({KEY: [8]}, {8: status(0, edited_minutes=30)}, passing)
+                self.assertEqual([(a.kind, a.repo, a.key, a.issue_no) for a in self.rereviews(gh)],
+                                 [("promote", REPO, KEY, 8)])
+                gh = FakeGh({KEY: [8]}, {8: status(0, edited_minutes=31)}, passing)
+                self.assertEqual([a.kind for a in self.rereviews(gh)], ["rereview"])
+                # a key at the retry limit is left alone, as for a re-review
+                gh = FakeGh({KEY: [8]}, {8: status(0)}, passing)
+                self.assertEqual(self.rereviews(gh, State(attempts={KEY: 2})), [])
+        # no promotion for a failed round 2 (it needs a decision) or without `proposal`
+        gh = FakeGh({KEY: [8]}, {8: status(0)}, {8: [comment(BOT, marker(2, "pass", "fail"), 30)]})
+        self.assertEqual(self.rereviews(gh), [])
+        gh = FakeGh({KEY: [8]}, {8: status(0, labels=("proposal-reviewed",))},
                     {8: [comment(BOT, marker(1, "pass", "pass"), 30)]})
         self.assertEqual(self.rereviews(gh), [])
 
@@ -369,9 +385,11 @@ class RereviewTests(unittest.TestCase):
 
     def test_issue_in_the_pipeline_or_closed_is_not_re_reviewed(self):
         # Open and with `proposal` alone, each issue would be re-reviewed: its
-        # body was edited after the last marker, or it has no marker after an hour.
+        # body was edited after the last marker, or it has no marker after an
+        # hour; or promoted: its last marker passed and no edit followed.
         triggers = (({"edited_minutes": 90}, {8: [comment(BOT, marker(1, "pass", "pass"), 60)]}),
-                    ({}, {}))
+                    ({}, {}),
+                    ({}, {8: [comment(BOT, marker(1, "pass", "pass"), 60)]}))
         for kw, comments in triggers:
             gh = FakeGh({KEY: [8]}, {8: status(0, **kw)}, comments)
             self.assertEqual([a.issue_no for a in self.rereviews(gh)], [8])  # the control
@@ -384,7 +402,8 @@ class RereviewTests(unittest.TestCase):
         gh = FakeGh({KEY: [8]}, {8: status(0)},
                     {8: [comment(BOT, marker(2, "pass", "pass"), 60),
                          comment(BOT, marker(1, "fail", "pass"), 30)]})
-        self.assertEqual(self.rereviews(gh), [])
+        # the round-2 pass is the latest, so only its label swap is missing
+        self.assertEqual([a.kind for a in self.rereviews(gh)], ["promote"])
         self.assertEqual(proposals.apply_review(gh, REPO, 8, BOT), "reviewed")
 
     def test_a_marker_without_a_time_is_skipped(self):

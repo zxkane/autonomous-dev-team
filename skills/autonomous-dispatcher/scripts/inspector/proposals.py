@@ -30,7 +30,7 @@ PUBLIC_RULE = ('- $repo is public: write only facts about this repository. Call 
 
 @dataclasses.dataclass
 class Action:
-    kind: str  # "create" | "update" | "rereview"
+    kind: str  # "create" | "update" | "rereview" | "promote" (a label swap, no session)
     repo: str
     key: str
     findings: List[Finding] = dataclasses.field(default_factory=list)
@@ -224,8 +224,11 @@ def last_review_at(gh, repo: str, n: int, app_login: str) -> Optional[datetime.d
 
 def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.datetime,
                    *, retry_limit: int = 2) -> List[Action]:
-    """A rereview action for each open proposal of the app that carries
-    `proposal`, is not in the pipeline and needs a review (R21 a, b, c)."""
+    """For each open proposal of the app that carries `proposal` and is not
+    in the pipeline: a rereview action when it needs a review (R21 a, b, c),
+    or a promote action when its latest review marker passed (round 1 or 2)
+    and no body edit followed it. Then only the swap to `proposal-reviewed`
+    is missing (it failed on an earlier run), and making it needs no session."""
     actions = []
     for key, numbers in gh.marked_issue_numbers(repo, app_login).items():
         if state.attempts.get(key, 0) >= retry_limit:
@@ -235,15 +238,18 @@ def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.da
         if _hands_off(st) or "proposal" not in st.labels:
             continue
         markers = _bot_markers(gh, repo, n, app_login)
+        kind = None
         if markers:
             created, round_, eng, codex = markers[-1]
             edited = st.last_edited_at is not None and st.last_edited_at > created
-            incomplete = round_ == 1 and not (eng and codex)
-            need = edited or incomplete
-        else:
-            need = st.created_at is not None and now - st.created_at > UNREVIEWED_AFTER
-        if need:
-            actions.append(Action("rereview", repo, key, [], n))
+            if edited or (round_ == 1 and not (eng and codex)):
+                kind = "rereview"
+            elif eng and codex:
+                kind = "promote"
+        elif st.created_at is not None and now - st.created_at > UNREVIEWED_AFTER:
+            kind = "rereview"
+        if kind:
+            actions.append(Action(kind, repo, key, [], n))
     return actions
 
 
