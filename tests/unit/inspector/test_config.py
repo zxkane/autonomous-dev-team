@@ -194,6 +194,75 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(config.ConfigError):
             config.load_config(self._write(data))
 
+    def test_every_job_needs_a_state_dir(self):
+        # P25: with an empty state_dir the watchdog kept watchdog.json in the
+        # current directory.
+        data = _example()
+        data["state_dir"] = ""
+        cfg = config.load_config(self._write(data))
+        for job in config.JOBS:
+            with self.subTest(job=job):
+                with self.assertRaises(config.ConfigError) as ctx:
+                    cfg.require(job)
+                self.assertEqual(str(ctx.exception), "%s needs: state_dir" % job)
+
+    def test_the_watchdog_refuses_an_empty_state_dir_before_it_runs(self):
+        data = _example()
+        data["state_dir"] = ""
+        path = self._write(data)
+        fakes = self._fake_handlers()
+        for argv in (["watchdog", "--config", path],
+                     ["config-check", "--config", path, "--job", "watchdog"]):
+            with self.subTest(command=argv[0]):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(cli.main(argv), 2)
+                self.assertEqual(out.getvalue(), "")  # the installer gets no state dir
+                self.assertIn("watchdog needs: state_dir", err.getvalue())
+        self._assert_no_job_ran(fakes)
+
+    def test_a_state_dir_that_is_not_absolute_after_expansion_is_refused(self):
+        home = os.path.join(self.tmp.name, "home")
+        message = "state_dir must be an absolute path after ~ expansion"
+        fakes = self._fake_handlers()
+        for value, env in (("state", {}), ("./state", {}), ("state/x", {}),
+                           ("~/x", {"HOME": "relative-home"}),
+                           (None, {"HOME": "relative-home"})):  # the default
+            with self.subTest(state_dir=value, env=env):
+                data = _example()
+                if value is None:
+                    del data["state_dir"]
+                else:
+                    data["state_dir"] = value
+                path = self._write(data)
+                with mock.patch.dict(os.environ, dict({"HOME": home}, **env)):
+                    with self.assertRaises(config.ConfigError) as ctx:
+                        config.load_config(path)
+                    self.assertEqual(str(ctx.exception), message)
+                    for job in config.JOBS:
+                        out, err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            self.assertEqual(cli.main(
+                                ["config-check", "--config", path, "--job", job]), 2)
+                            self.assertEqual(cli.main([job, "--config", path]), 2)
+                        self.assertEqual(out.getvalue(), "")
+                        self.assertEqual(err.getvalue().count(message), 2)
+        self._assert_no_job_ran(fakes)
+
+    def test_a_tilde_state_dir_expands_to_an_absolute_path(self):
+        home = os.path.join(self.tmp.name, "home")
+        data = _example()
+        data["state_dir"] = "~/x"
+        with mock.patch.dict(os.environ, {"HOME": home}):
+            cfg = config.load_config(self._write(data))
+            del data["state_dir"]
+            default = config.load_config(self._write(data, "default.json"))
+        self.assertEqual(cfg.state_dir, os.path.join(home, "x"))
+        self.assertTrue(os.path.isabs(cfg.state_dir))
+        for job in config.JOBS:
+            cfg.require(job)
+        self.assertEqual(default.state_dir, os.path.join(home, ".local", "state", "pa-inspector"))
+
     def test_config_check_prints_state_dir(self):
         data = _example()
         data["state_dir"] = "~/pa-state"

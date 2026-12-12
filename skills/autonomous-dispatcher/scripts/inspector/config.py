@@ -91,6 +91,7 @@ class Config:
         need("slack.channel", self.slack.channel)
         need("slack.token_ssm_parameter", self.slack.token_ssm_parameter)
         need("slack.token_ssm_region", self.slack.token_ssm_region)
+        need("state_dir", self.state_dir)  # every job keeps its state there
         if job == "watchdog":
             w = self.watchdog
             need("watchdog.target_instance_id", w.target_instance_id)
@@ -98,7 +99,6 @@ class Config:
             need("watchdog.last_success_path", w.last_success_path)
             need("watchdog.target_label", w.target_label)
         else:
-            need("state_dir", self.state_dir)
             need("projects", self.projects)
             need("model.launcher", self.model.launcher)
             need("model.model", self.model.model)
@@ -221,9 +221,14 @@ def load_config(path: str) -> Config:
     # A path on the remote host: never expanded with the local home.
     if watchdog.last_success_path and not watchdog.last_success_path.startswith("/"):
         raise ConfigError("watchdog.last_success_path must be an absolute path")
+    state_dir = _path(data.get("state_dir", "~/.local/state/pa-inspector"), "state_dir")
+    # A relative one would put the state in whatever directory a job starts in.
+    # An empty one is left to require(), which names it as missing.
+    if state_dir and not os.path.isabs(state_dir):
+        raise ConfigError("state_dir must be an absolute path after ~ expansion")
     return Config(
         timezone=text("timezone", "UTC"),
-        state_dir=_path(data.get("state_dir", "~/.local/state/pa-inspector"), "state_dir"),
+        state_dir=state_dir,
         osv_binary=_path(data.get("osv_binary", ""), "osv_binary"),
         slack=_fields(Slack, _obj(data, "slack"), "slack"),
         model=_fields(ModelCfg, _obj(data, "model"), "model", list_fields=("launcher",)),

@@ -66,7 +66,7 @@ A JSON file; `~` is expanded in every path key. Unknown keys are rejected at eve
 | Key | Type | Default | Needed by |
 |---|---|---|---|
 | `timezone` | string | `UTC` | none (zone name for the dates in reports and for the daily proposal count) |
-| `state_dir` | path | `~/.local/state/pa-inspector` | daily, weekly |
+| `state_dir` | path | `~/.local/state/pa-inspector` | all (the watchdog keeps `watchdog.json` there). It must be absolute once `~` is expanded; a relative one fails `config-check` for every job. |
 | `osv_binary` | path | empty | daily |
 | `slack.channel` | string | empty | all |
 | `slack.token_ssm_parameter` | string | empty | all (SSM SecureString holding the bot token) |
