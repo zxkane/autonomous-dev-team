@@ -87,7 +87,9 @@ read_crontab() {
 }
 
 # drop_marker IN OUT — copy IN to OUT without this job's line(s); every other
-# line is kept as it is. Sets REMOVED to the number of lines dropped.
+# line is kept as it is. Sets REMOVED to the number of lines dropped. Returns 1
+# when a write to OUT fails (a full disk, say): the partial copy must never be
+# installed, since it would delete the lines that did not make it.
 REMOVED=0
 drop_marker() {
   local line
@@ -97,13 +99,17 @@ drop_marker() {
       REMOVED=$((REMOVED + 1))
       continue
     fi
-    printf '%s\n' "$line"
+    printf '%s\n' "$line" || return 1
   done <"$1" >"$2"
+}
+
+stage_failed() {
+  die "cannot stage the new crontab in ${TMP}; the crontab is unchanged"
 }
 
 if [[ "$UNINSTALL" == true ]]; then
   read_crontab "$TMP/current"
-  drop_marker "$TMP/current" "$TMP/new"
+  drop_marker "$TMP/current" "$TMP/new" || stage_failed
   if [[ "$REMOVED" -eq 0 ]]; then
     echo "install-inspector-timer.sh: no ${JOB} line in the crontab; nothing to remove"
     exit 0
@@ -153,8 +159,8 @@ chmod 700 "${STATE_DIR}/logs" || die "cannot set mode 700 on ${STATE_DIR}/logs"
 LINE="${SCHEDULE} PATH=\$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin '${PYTHON3}' -I '${RUN_PY}' ${JOB} --config '${CONFIG_ABS}' >> '${STATE_DIR}/logs/cron.log' 2>&1 ${MARKER}"
 
 read_crontab "$TMP/current"
-drop_marker "$TMP/current" "$TMP/new"
-printf '%s\n' "$LINE" >>"$TMP/new"
+drop_marker "$TMP/current" "$TMP/new" || stage_failed
+printf '%s\n' "$LINE" >>"$TMP/new" || stage_failed
 crontab "$TMP/new" || die "cannot write the crontab"
 
 # Read it back: exactly one line carries the marker, and it is the one above.

@@ -32,14 +32,18 @@ trap 'rm -rf "$TMPDIR_T"' EXIT
 export HOME="$TMPDIR_T/home"
 mkdir -p "$HOME" "$TMPDIR_T/bin"
 export FAKE_CRONTAB_FILE="$TMPDIR_T/crontab.table"
+export FAKE_CRONTAB_WRITES="$TMPDIR_T/crontab.writes"
 unset FAKE_CRONTAB_FAIL FAKE_CRONTAB_FAIL_AFTER_WRITE
 
 # Fake crontab: `-l` prints the table (exit 1 and "no crontab for" when there
 # is none, or a different error when FAKE_CRONTAB_FAIL is set, or once a table
 # was written while FAKE_CRONTAB_FAIL_AFTER_WRITE is set); `crontab FILE`
-# installs FILE as the table.
+# installs FILE as the table and adds a line to FAKE_CRONTAB_WRITES. It first
+# lifts the file-size limit that TC-IIT-17 puts on the installer, so the table
+# is always read whole and only the installer's own writes are limited.
 cat > "$TMPDIR_T/bin/crontab" <<'FAKE'
 #!/bin/bash
+ulimit -S -f unlimited 2>/dev/null
 if [[ "${1:-}" == "-l" ]]; then
   if [[ -n "${FAKE_CRONTAB_FAIL:-}" ]] ||
      [[ -n "${FAKE_CRONTAB_FAIL_AFTER_WRITE:-}" && -e "$FAKE_CRONTAB_FILE.written" ]]; then
@@ -53,6 +57,7 @@ if [[ "${1:-}" == "-l" ]]; then
   cat "$FAKE_CRONTAB_FILE"
   exit 0
 fi
+printf '%s\n' "$1" >> "$FAKE_CRONTAB_WRITES"
 cp "$1" "$FAKE_CRONTAB_FILE"
 if [[ -n "${FAKE_CRONTAB_FAIL_AFTER_WRITE:-}" ]]; then
   : > "$FAKE_CRONTAB_FILE.written"
@@ -85,6 +90,32 @@ table() { cat "$FAKE_CRONTAB_FILE" 2>/dev/null; }
 marker_count() { grep -c -F " # adt-inspector:$1" "$FAKE_CRONTAB_FILE" 2>/dev/null; }
 
 run_installer() { bash "$INSTALLER" "$@" >"$TMPDIR_T/out" 2>"$TMPDIR_T/err"; }
+
+# limited_installer ARGS — run_installer under a 2 KiB file-size limit, with
+# SIGXFSZ ignored so a write past the limit fails (EFBIG) instead of killing
+# the installer. The fake crontab lifts the limit for itself.
+limited_installer() {
+  (
+    trap '' XFSZ
+    ulimit -S -f 2
+    run_installer "$@"
+  )
+}
+
+# filler N — N comment lines of 32 bytes each.
+filler() {
+  local i
+  for ((i = 1; i <= $1; i++)); do printf '# filler line %017d\n' "$i"; done
+}
+
+# refused LABEL RC MESSAGE — the run exited 1 with MESSAGE on stderr, made no
+# `crontab FILE` call and left the table equal to $TMPDIR_T/want.table.
+refused() {
+  assert_eq "$1: exit" "1" "$2"
+  if grep -q -F -- "$3" "$TMPDIR_T/err"; then pass "$1: says why"; else fail "$1: stderr lacks '$3': $(cat "$TMPDIR_T/err")"; fi
+  if [[ -e "$FAKE_CRONTAB_WRITES" ]]; then fail "$1: crontab written"; else pass "$1: no write call"; fi
+  if cmp -s "$TMPDIR_T/want.table" "$FAKE_CRONTAB_FILE"; then pass "$1: table kept"; else fail "$1: table changed"; fi
+}
 
 CFG="$TMPDIR_T/inspector.json"
 STATE="$TMPDIR_T/state"
@@ -249,6 +280,26 @@ unset FAKE_CRONTAB_FAIL_AFTER_WRITE
 rm -f "$FAKE_CRONTAB_FILE.written"
 assert_eq "line in place" "1" "$(marker_count daily)"
 if table | grep -q -F -- "0 2 * * * PATH="; then pass "the new schedule"; else fail "not the new line: $(table)"; fi
+
+echo "=== TC-IIT-17: a failed staging write exits 1 before the crontab is written ==="
+STAGE_ERR="cannot stage the new crontab"
+# 3,250 bytes: the copy without the daily line runs past the 2 KiB limit.
+reset_table
+{ filler 10; printf '%s\n' '0 3 * * * /usr/bin/true # adt-inspector:daily'; filler 90; } > "$TMPDIR_T/want.table"
+cp "$TMPDIR_T/want.table" "$FAKE_CRONTAB_FILE"
+rm -f "$FAKE_CRONTAB_WRITES"
+limited_installer --job daily --uninstall
+refused "uninstall, the copy fails" "$?" "$STAGE_ERR"
+cp "$TMPDIR_T/want.table" "$FAKE_CRONTAB_FILE"
+rm -f "$FAKE_CRONTAB_WRITES"
+limited_installer --job daily --schedule "0 1 * * *" --config "$CFG"
+refused "install, the copy fails" "$?" "$STAGE_ERR"
+# 2,016 bytes: the copy fits under the limit, the appended job line does not.
+filler 63 > "$TMPDIR_T/want.table"
+cp "$TMPDIR_T/want.table" "$FAKE_CRONTAB_FILE"
+rm -f "$FAKE_CRONTAB_WRITES"
+limited_installer --job daily --schedule "0 1 * * *" --config "$CFG"
+refused "install, the final append fails" "$?" "$STAGE_ERR"
 
 echo
 echo "Results: ${PASS} passed, ${FAIL} failed"
