@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from inspector import cli, config
 from inspector.runner import Result, SubprocessRunner
@@ -177,12 +178,15 @@ class ConfigTests(unittest.TestCase):
     def test_watchdog_command_refuses_a_missing_label(self):
         data = _example()
         del data["watchdog"]["target_label"]
+        fakes = self._fake_handlers()
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertEqual(cli.main(["watchdog", "--config", self._write(data)]), 2)
         self.assertIn("watchdog.target_label", err.getvalue())
+        self._assert_no_job_ran(fakes)
 
     def test_stale_hours_must_be_finite_and_positive(self):
+        fakes = self._fake_handlers()
         for value in ("inf", "-inf", "nan", "0", "-1", "abc"):
             with self.subTest(value=value):
                 err = io.StringIO()
@@ -190,15 +194,31 @@ class ConfigTests(unittest.TestCase):
                     cli.main(["watchdog", "--config", EXAMPLE, "--stale-hours=" + value])
                 self.assertEqual(ctx.exception.code, 2)
                 self.assertIn("--stale-hours", err.getvalue())
+                self._assert_no_job_ran(fakes)
 
     def test_every_job_has_a_handler(self):
         self.assertEqual(set(cli.HANDLERS), set(config.JOBS))
+        fakes = self._fake_handlers()
         data = _example()
         data["projects"] = []
         p = self._write(data)
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["weekly", "--config", p]), 2)
+        self._assert_no_job_ran(fakes)
+
+    def _fake_handlers(self):
+        """Replace every job handler for this test: no test may reach a real
+        job (real aws calls, files under the real HOME)."""
+        fakes = {job: mock.Mock(return_value=0) for job in config.JOBS}
+        patcher = mock.patch.dict(cli.HANDLERS, fakes)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return fakes
+
+    def _assert_no_job_ran(self, fakes):
+        for job, fake in fakes.items():
+            fake.assert_not_called()
 
 
 class RunnerTests(unittest.TestCase):
