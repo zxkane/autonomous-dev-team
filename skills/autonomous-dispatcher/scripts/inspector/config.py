@@ -2,7 +2,7 @@
 import dataclasses
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from .model import Limits, Project
 

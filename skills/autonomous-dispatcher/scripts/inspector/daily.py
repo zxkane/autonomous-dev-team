@@ -282,7 +282,8 @@ class _Run:
                                 self.code_dirs, self.trees)
         # A project repo's source comes from its OSV stage; any other repo needs a download.
         project_repos = {p.repo for p in cfg.projects}
-        runner.fetch_sources(a.repo for a in todo if a.repo not in project_repos)
+        for repo in runner.fetch_sources(a.repo for a in todo if a.repo not in project_repos):
+            out.failed.append(Item("fetch_failed", repo, stage="source"))
         runner.run(todo)
 
     def _cve_labels(self, propose: List[Finding],

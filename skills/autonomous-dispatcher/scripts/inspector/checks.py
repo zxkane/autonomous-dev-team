@@ -2,7 +2,7 @@
 import datetime
 import json
 import re
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from inspector.github import parse_time
 from inspector.model import Finding

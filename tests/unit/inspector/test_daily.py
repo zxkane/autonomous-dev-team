@@ -549,7 +549,8 @@ class RereviewTests(DailyCase):
         sess = self.world.sessions[0]
         self.assertEqual((sess["input"]["action"], sess["input"]["repo"]), ("rereview", PIPELINE))
         self.assertEqual(sess["input"]["issue"], 41)
-        self.assertTrue(sess["input"]["code_dir"].endswith("/fetched/1/src/pipeline-main"))
+        self.assertIn("/fetched/", sess["input"]["code_dir"])
+        self.assertTrue(sess["input"]["code_dir"].endswith("/src/pipeline-main"))
         self.assertEqual(sess["add_dirs"], [sess["input"]["code_dir"]])
         self.assertEqual(sess["guard"]["write_repos"], [PIPELINE])
         self.assertEqual(self.posts[0]["text"], "#41 复评：评审通过")
@@ -571,7 +572,7 @@ class RereviewTests(DailyCase):
         self.assertEqual(self.run_daily(), 0)
         self.assertEqual(self.world.count("cc"), 0)
         self.assertEqual(self.state().attempts, {})
-        self.assertEqual(self.posts, [])
+        self.assertIn("%s 数据读取失败：源码下载" % PIPELINE, self.posts[0]["text"])
 
     def test_unreadable_pipeline_repo_is_reported_as_a_failed_rereview(self):
         self.world.fail.add((PIPELINE, "marked"))

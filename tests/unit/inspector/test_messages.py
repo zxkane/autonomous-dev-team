@@ -335,7 +335,7 @@ class WeeklyLayoutTests(unittest.TestCase):
             "加 autonomous 到合并中位 5.5 小时，main CI 失败 2/8；数据读取失败：CI 运行记录、weird",
             "• beta：数据读取失败：合并的 PR",
             "• 主机：磁盘 /data 41%；状态目录 5 个；worktree alpha 3 个（可清理 1）；"
-            "读取失败：disk:/、worktrees:beta",
+            "读取失败：磁盘 /、worktree beta",
             "• 本周 daily：成功 6 次，失败 1 次"])
 
     def test_fallback_summary_goes_through_the_root_cleaning(self):
@@ -355,6 +355,23 @@ class WeeklyLayoutTests(unittest.TestCase):
         self.assertEqual(m.failure("expire", "e", "/l"), "巡检失败（关闭过期提案）：e。日志：/l")
         self.assertEqual(m.stage_label("report"), "周报会话")
         self.assertEqual(m.stage_label("suggestions"), "周报建议")
+
+    def test_a_failed_weekly_create_has_an_honest_line(self):
+        item = m.Item("suggestion", "demo", fnd("k", "suggestion", title="T"),
+                      issue_url=URL, issue_no=12, state="create-failed")
+        self.assertEqual(m.weekly("w", [], [item]).split("\n"),
+                         ["周报 w", "• 建议：T → 提案未建成，不会自动重试"])
+
+    def test_source_download_stage_label(self):
+        self.assertEqual(m.stage_label("source"), "源码下载")
+        self.assertEqual(line(m.Item("fetch_failed", "demo", stage="source")),
+                         "• demo 数据读取失败：源码下载（详见日志）")
+
+    def test_host_error_labels_are_chinese(self):
+        self.assertEqual(m.host_error_label("disk:/data"), "磁盘 /data")
+        self.assertEqual(m.host_error_label("state_dirs"), "状态目录")
+        self.assertEqual(m.host_error_label("worktrees:beta"), "worktree beta")
+        self.assertEqual(m.host_error_label("other"), "other")
 
     def test_model_failure_line(self):
         self.assertEqual(m.WEEKLY_MODEL_FAILED, "周报生成失败（模型）")

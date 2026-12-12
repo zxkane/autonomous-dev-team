@@ -29,7 +29,8 @@ logger = logging.getLogger("inspector.proposal_flow")
 ERROR_MAX = 200
 SESSION_LABELS = ["proposal"]
 # R5 states that have no proposal to link
-NO_LINK_CODES = ("create-retry", "create-stuck", "update-retry", "update-stuck", "deferred")
+NO_LINK_CODES = ("create-retry", "create-stuck", "create-failed", "update-retry",
+                 "update-stuck", "deferred")
 
 
 def error_text(exc: BaseException) -> str:
@@ -99,9 +100,10 @@ class Outcome:
 
 
 def _bounded(name: str) -> str:
-    # ASCII classes, not \w: \w matches Chinese characters, so a name written
-    # right next to Chinese text would slip through.
-    return r"(?<![A-Za-z0-9_.-])" + re.escape(name) + r"(?![A-Za-z0-9_.-])"
+    # Only an ASCII letter or digit next to the name blocks a match, so the name
+    # is found at the end of a sentence, inside a hyphen compound or a slug, and
+    # next to Chinese text (\w would match Chinese characters).
+    return r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])"
 
 
 def private_patterns(cfg) -> List[str]:
@@ -133,7 +135,6 @@ class ProposalRunner:
         self.cfg, self.deps, self.gh, self.state, self.now = cfg, deps, gh, state, now
         self.work, self.outcome = work, outcome
         self.code_dirs, self.trees = code_dirs, trees
-        self._fetched = 0
 
     def public_repos(self) -> List[str]:
         cfg = self.cfg
@@ -142,23 +143,32 @@ class ProposalRunner:
             public.append(cfg.pipeline_repo.repo)
         return public
 
-    def fetch_sources(self, repos) -> None:
+    def fetch_sources(self, repos) -> List[str]:
         """Download and unpack the source of every repo that has none yet. A
         repo whose source cannot be had is left out: its actions are skipped
-        and no failure is counted."""
+        and no failure is counted. Returns the repos that could not be had.
+        Every directory is new, whichever runner makes it."""
+        failed = []
         for repo in dict.fromkeys(repos):
             if repo in self.code_dirs:
                 continue
-            self._fetched += 1
-            base = os.path.join(self.work, "fetched", str(self._fetched))
-            self.trees.append((repo, base))  # registered first, so a purge also removes a partial one
             try:
-                os.makedirs(base, mode=0o700, exist_ok=True)
+                parent = os.path.join(self.work, "fetched")
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+                base = tempfile.mkdtemp(dir=parent)
+            except OSError as exc:
+                logger.warning("cannot fetch the source of %s: %s", repo, error_text(exc))
+                failed.append(repo)
+                continue
+            self.trees.append((repo, base))  # a purge also removes a partial one
+            try:
                 archive = os.path.join(base, "source.tar")
                 self.gh.tarball(repo, archive)
                 self.code_dirs[repo] = osv.extract_tarball(archive, os.path.join(base, "src"))
             except (GhError, osv.OsvError, OSError) as exc:
                 logger.warning("cannot fetch the source of %s: %s", repo, error_text(exc))
+                failed.append(repo)
+        return failed
 
     def run(self, todo: List[proposals.Action], extra_private=()) -> None:
         """Run the actions, private repos first. Before the first public session

@@ -798,6 +798,33 @@ class SuggestionTests(WeeklyCase):
         self.assertEqual(self.runs()[0]["suggestions"], 3)
         self.assertEqual(self.runs()[0]["created"], 2)
 
+    def test_a_public_suggestion_whose_slug_names_a_private_project_is_not_proposed(self):
+        self.use([suggestion("retry-cap-for-alpha", repo=BETA, title="调整重试上限",
+                             rationale="Retries are capped too low.")])
+        self.assertEqual(self.run_weekly(), 0)
+        self.assertEqual([s for s in self.world.sessions if s["input"] is not None], [])
+        self.assertNotIn("提案", self.posts[0]["text"].split("• 建议：")[1].split("\n")[0])
+
+    def test_a_declined_key_is_dropped_whatever_its_text(self):
+        old = NOW - datetime.timedelta(days=20)
+        StateStore(self.state_dir).save(State({
+            "suggestion:%s:no" % BETA: Record(
+                kind="suggestion", project="beta", repo=BETA, status="declined", first_seen=old,
+                last_seen=old, status_changed=old, issue="%s#9" % BETA, title="拒了")}))
+        self.use([suggestion("no", repo=BETA, title="被拒的", rationale="Like %s did." % ALPHA)])
+        self.run_weekly()
+        self.assertNotIn("被拒的", self.posts[0]["text"])
+
+    def test_the_summary_lines_beyond_the_limit_are_logged(self):
+        lines = ["line %d" % i for i in range(weekly.SUMMARY_MAX + 2)]
+        with self.assertLogs("inspector.weekly", "WARNING") as logs:
+            report = weekly.parse_report("## 摘要\n" + "\n".join(lines) + "\n")
+        self.assertEqual(report[0], lines[:weekly.SUMMARY_MAX])
+        joined = "\n".join(logs.output)
+        for dropped in lines[weekly.SUMMARY_MAX:]:
+            self.assertIn(dropped, joined)
+        self.assertNotIn(lines[0] + "\n", joined)
+
     def test_a_created_suggestion_is_recorded_and_threaded(self):
         self.use([suggestion("one", title="一", rationale="Evidence and effect.")])
         self.run_weekly()
@@ -841,9 +868,10 @@ class SuggestionTests(WeeklyCase):
     def test_private_names_are_matched_next_to_chinese_text(self):
         from inspector import guard, proposal_flow
         patterns = proposal_flow.private_patterns(self.cfg)
-        for text in ("跟进alpha", "alpha的问题", "see alpha now"):
+        for text in ("Retries rose in alpha.", "the alpha-style cap", "retry-cap-for-alpha",
+                     "x.alpha", "alpha_mode", "跟进alpha", "alpha的问题", "see alpha now"):
             self.assertIsNotNone(guard.scan_public(text, patterns), text)
-        for text in ("alphabet", "alpha-tools", "x.alpha"):
+        for text in ("alphabet", "alpha2", "betaalpha"):
             self.assertIsNone(guard.scan_public(text, patterns), text)
 
     def test_public_suggestion_with_a_name_next_to_chinese_is_not_proposed(self):
@@ -860,7 +888,7 @@ class SuggestionTests(WeeklyCase):
         self.assertEqual(proposal_flow.private_patterns(cfg), PRIVATE_PATTERNS)
         cfg = dataclasses.replace(cfg, pipeline_repo=PipelineRepo(repo=PIPELINE, public=False))
         self.assertEqual(proposal_flow.private_patterns(cfg)[3:], [
-            r"example\-org/pipeline", r"(?<![A-Za-z0-9_.-])pipeline(?![A-Za-z0-9_.-])"])
+            r"example\-org/pipeline", r"(?<![A-Za-z0-9])pipeline(?![A-Za-z0-9])"])
 
     def test_pipeline_repo_suggestion_uses_a_downloaded_source(self):
         self.use([suggestion("ci-speed", repo=PIPELINE, title="流水线提速")])
@@ -869,7 +897,8 @@ class SuggestionTests(WeeklyCase):
         self.assertEqual(sess["input"]["repo"], PIPELINE)
         self.assertTrue(sess["input"]["public"])
         self.assertEqual(sess["add_dirs"], [sess["input"]["code_dir"]])
-        self.assertTrue(sess["input"]["code_dir"].endswith("/fetched/1/src/pipeline-main"))
+        self.assertIn("/fetched/", sess["input"]["code_dir"])
+        self.assertTrue(sess["input"]["code_dir"].endswith("/src/pipeline-main"))
         rec = self.state().findings["suggestion:%s:ci-speed" % PIPELINE]
         self.assertEqual(rec.project, PIPELINE)
 
@@ -1010,28 +1039,33 @@ class SuggestionTests(WeeklyCase):
         self.assertIn("提案会话没有运行：token_mint_failed", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {})
 
-    def test_a_repo_without_a_downloadable_source_is_skipped_quietly(self):
+    def test_a_repo_without_a_downloadable_source_is_skipped_with_a_line(self):
         self.world.fail.add((ALPHA, "tarball"))
         self.use([suggestion("one", title="一")])
         self.assertEqual(self.run_weekly(), 0)
         self.assertEqual(self.world.count("cc"), 1)
         self.assertEqual(self.state().attempts, {})
+        text = self.posts[0]["text"]
+        self.assertIn("• %s 数据读取失败：源码下载（详见日志）" % ALPHA, text)
+        self.assertIn("• 建议：一", text)
 
     def test_failed_creation_is_counted_and_the_weekly_reset_clears_it(self):
         self.use([suggestion("one", title="一")], create=lambda w, s: None)
         key = "suggestion:%s:one" % ALPHA
         self.run_weekly()
-        self.assertIn("提案未建成，明天重试", self.posts[0]["text"])
+        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
+        self.assertNotIn("明天重试", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {key: 1})
         self.posts.clear()
         self.run_weekly()  # R39b: the reset clears the count before the new try
-        self.assertIn("提案未建成，明天重试", self.posts[0]["text"])
+        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {key: 1})
         StateStore(self.state_dir).save(State(attempts={key: 2}))
         self.posts.clear()
         self.run_weekly()  # stuck: listed, cleared, and given its tries again
         self.assertEqual(self.captured[-1]["stuck"], [key])
-        self.assertIn("提案未建成，明天重试", self.posts[0]["text"])
+        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
+        self.assertNotIn("两次没建成", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {key: 1})
 
 

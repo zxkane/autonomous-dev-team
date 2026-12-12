@@ -23,7 +23,7 @@ STAGE_LABELS = {
     # the weekly report's collection stages
     "merged_prs": "合并的 PR", "issues_since": "issue 活动", "labels": "标签历史",
     "comments": "评论", "metrics": "指标文件", "dependabot": "Dependabot",
-    "expire": "关闭过期提案", "report": "周报会话", "suggestions": "周报建议",
+    "source": "源码下载", "expire": "关闭过期提案", "report": "周报会话", "suggestions": "周报建议",
 }
 WEEKLY_MODEL_FAILED = "周报生成失败（模型）"
 DETAILS_MAX = 8000
@@ -64,6 +64,8 @@ def _proposal(item: Item) -> Tuple[str, bool]:
         return " → 提案未建成，明天重试", False
     if state == "create-stuck":
         return " → 提案两次没建成，需要你看日志", False
+    if state == "create-failed":
+        return " → 提案未建成，不会自动重试", False
     if state == "update-retry":
         return " → 提案未更新，明天重试", False
     if state == "update-stuck":
@@ -300,6 +302,18 @@ def weekly_details(moved: List[str], details: List[str]) -> Optional[str]:
     return "\n".join(kept + [DETAILS_CUT])
 
 
+def host_error_label(code: str) -> str:
+    """A Chinese label for a host read error (`disk:<path>`, `state_dirs`,
+    `worktrees:<project>`); an unknown code stays as it is."""
+    if code.startswith("disk:"):
+        return "磁盘 " + code[len("disk:"):]
+    if code == "state_dirs":
+        return "状态目录"
+    if code.startswith("worktrees:"):
+        return "worktree " + code[len("worktrees:"):]
+    return code
+
+
 def weekly_fallback_lines(metrics: dict) -> List[str]:
     """The summary when the model produced no report: plain numbers from
     metrics.json. The lines are raw text; weekly_root cleans them."""
@@ -339,7 +353,7 @@ def weekly_fallback_lines(metrics: dict) -> List[str]:
                                "（可清理 %d）" % w["prunable"] if w.get("prunable") else "")
                 for w in trees))
         if host.get("errors"):
-            parts.append("读取失败：" + "、".join(host["errors"]))
+            parts.append("读取失败：" + "、".join(host_error_label(e) for e in host["errors"]))
     lines.append("• 主机：" + ("；".join(parts) if parts else "数据读取失败"))
     runs = metrics.get("daily_runs")
     lines.append("• 本周 daily：" + ("成功 %d 次，失败 %d 次" % (runs["ok"], runs["failed"])

@@ -529,6 +529,8 @@ def parse_report(text: Optional[str]) -> Optional[Tuple[List[str], List[str]]]:
         return None
     if len(summary) > SUMMARY_MAX:
         logger.warning("the summary has %d lines; keeping %d", len(summary), SUMMARY_MAX)
+        for dropped in summary[SUMMARY_MAX:]:
+            logger.warning("summary line dropped: %s", dropped)
     return summary[:SUMMARY_MAX], _section(text, "细节") or []
 
 
@@ -736,15 +738,19 @@ class _Run:
             elif e["repo"] not in projects:
                 logger.info("suggestion %s names a repo that is not configured", key)
                 order.append(("plain", finding))
-            elif (e["repo"] in public and
-                  (hit := guard.scan_public(e["title"] + "\n" + e["rationale"], patterns))):
-                logger.warning("suggestion %s names private detail (pattern %s); not proposed",
-                               key, hit)
-                order.append(("plain", finding))
             else:
                 rec = state.findings.get(key)
                 if rec is not None and rec.status in ("declined", "expired"):
                     logger.info("suggestion %s was %s before; dropped", key, rec.status)
+                    continue
+                hit = None
+                if e["repo"] in public:
+                    hit = guard.scan_public(
+                        "\n".join((e["title"], e["rationale"], e["slug"])), patterns)
+                if hit:
+                    logger.warning("suggestion %s names private detail (pattern %s); not proposed",
+                                   key, hit)
+                    order.append(("plain", finding))
                     continue
                 findings[key] = finding
                 order.append(("code", finding))
@@ -763,12 +769,15 @@ class _Run:
             cfg.limits.new_proposals_per_day, retry_limit=cfg.limits.retry_limit, now=self.now)
         codes = {f.key: "deferred" for f in deferred}
         codes.update({f.key: "create-stuck" for f in stuck})
+        failed_fetches: List[str] = []
         if actions:
             runner = self._runner()
-            runner.fetch_sources(a.repo for a in actions)
+            failed_fetches = runner.fetch_sources(a.repo for a in actions)
             runner.run(actions, extra_private=[
                 os.path.join(self.work, "report"), os.path.join(self.work, "guard-report.json")])
-        codes.update(out.states)
+        # Nothing retries a weekly suggestion, so its failed create says so.
+        codes.update({k: "create-failed" if v in ("create-retry", "create-stuck") else v
+                      for k, v in out.states.items()})
         items = []
         for how, finding in order:
             if how == "config":
@@ -780,6 +789,7 @@ class _Run:
                 item = make_item(finding, rec.issue if rec else None, codes.get(finding.key))
                 if item is not None:
                     items.append(item)
+        items.extend(Item("fetch_failed", repo, stage="source") for repo in failed_fetches)
         return items
 
     # -- messages -----------------------------------------------------------
