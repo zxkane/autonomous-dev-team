@@ -247,6 +247,10 @@ def watchdog_stale(hours, last_time: str, label: str) -> str:
         clean(hours), clean(last_time), clean(label))
 
 
+def watchdog_missing(label: str) -> str:
+    return "找不到巡检的成功记录，请检查%s上的巡检 cron" % clean(label)
+
+
 def watchdog_unreachable(error: str, label: str) -> str:
     return "读不到巡检状态（%s），请检查%s" % (clean(error), clean(label))
 

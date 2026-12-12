@@ -37,11 +37,24 @@ def _weekly(cfg: config_mod.Config, args: argparse.Namespace) -> int:
     return weekly.run_weekly(cfg, deps, clock(), args.dry_run)
 
 
-# job name -> handler(cfg, args) -> exit code. Task 11 registers watchdog here;
-# until then the stub below answers.
+def _watchdog(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    from . import slack, watchdog
+    from .runner import Deps, SubprocessRunner
+
+    watchdog.configure_logging(cfg, args.dry_run)
+
+    def clock() -> datetime.datetime:
+        return datetime.datetime.now(datetime.timezone.utc)
+
+    deps = Deps(SubprocessRunner(), slack.urllib_post, clock)
+    return watchdog.run_watchdog(cfg, deps, clock(), args.stale_hours, args.dry_run)
+
+
+# job name -> handler(cfg, args) -> exit code; one for every job in config.JOBS.
 HANDLERS: Dict[str, Callable[[config_mod.Config, argparse.Namespace], int]] = {
     "daily": _daily,
     "weekly": _weekly,
+    "watchdog": _watchdog,
 }
 
 
@@ -77,8 +90,4 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "config-check":
         print(cfg.state_dir)
         return EXIT_OK
-    handler = HANDLERS.get(job)
-    if handler is None:
-        print("inspector %s: not implemented yet" % job, file=sys.stderr)
-        return EXIT_FAILURE
-    return handler(cfg, args)
+    return HANDLERS[job](cfg, args)

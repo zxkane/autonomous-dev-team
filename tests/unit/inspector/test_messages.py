@@ -224,6 +224,8 @@ class OtherMessageTests(unittest.TestCase):
         self.assertEqual(m.watchdog_stale(30, "12-10 09:00", "东京"),
                          "巡检已 30 小时没有成功运行（最后一次 12-10 09:00），请检查东京上的巡检 cron")
         self.assertEqual(m.watchdog_unreachable("timeout", "东京"), "读不到巡检状态（timeout），请检查东京")
+        self.assertEqual(m.watchdog_missing("东京"), "找不到巡检的成功记录，请检查东京上的巡检 cron")
+        self.assertEqual(m.watchdog_missing("a<b>"), "找不到巡检的成功记录，请检查a&lt;b&gt;上的巡检 cron")
 
     def test_dates_render_in_configured_timezone(self):
         when = datetime.datetime(2026, 12, 11, 23, 30, tzinfo=datetime.timezone.utc)

@@ -166,19 +166,14 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         self.assertTrue(err.getvalue())
 
-    def test_job_commands_are_stubs_until_implemented(self):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = cli.main(["watchdog", "--config", EXAMPLE, "--dry-run"])
-        self.assertEqual(rc, 1)
-        self.assertIn("not implemented", err.getvalue())
+    def test_every_job_has_a_handler(self):
+        self.assertEqual(set(cli.HANDLERS), set(config.JOBS))
         data = _example()
         data["projects"] = []
         p = self._write(data)
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli.main(["weekly", "--config", p]), 2)
-            self.assertEqual(cli.main(["watchdog", "--config", p]), 1)
 
 
 class RunnerTests(unittest.TestCase):
