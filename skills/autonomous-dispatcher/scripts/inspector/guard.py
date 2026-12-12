@@ -13,16 +13,21 @@ where bash expands a host alias among the elements of NAME=(...) (while the
 command holds only redirections, two tokens after coproc, as in
 `coproc ( a=(...) )`, and after a host alias whose value ends in a blank):
 the alias can expand to an operator, and bash then discards the rest of the
-line and runs the next line. A command cannot define an alias of its own:
-the guard refuses `alias NAME=VALUE` and every way in which a command assigns
-BASH_ALIASES by name (R28.5, R33.1). What it does not inspect still can: a
-script, a sourced file, and a variable's value that bash evaluates as a
-number, as above. Git is not followed either, like an
-interpreter: a repository that the session writes carries its own
+line and runs the next line. A command can define an alias of its own only
+as a number: the guard refuses `alias NAME=VALUE` and every way in which a
+command assigns BASH_ALIASES by name (R28.5, R33.1) but one. In an operand
+of `[[ ... -eq ... ]]`, which bash evaluates as arithmetic, it does not check
+a name in the text that a `${...}` default supplies, so
+`[[ ${x:-BASH_ALIASES=7} -eq 7 ]]` sets an element to a number
+(`alias 0='7'`), and sets PS4 or another name to a number the same way. What
+it does not inspect still can: a script, a sourced file, and a variable's
+value that bash evaluates as a number, as above. Git is not followed either,
+like an interpreter: a repository that the session writes carries its own
 configuration and hooks, so the guard judges git by its subcommand and by the
 options and variables that configure it, not by the programs that its
 configuration, hooks or options such as `--upload-pack`, `grep -O` and
-`rebase --exec` run (R30.1). Nor does it follow script text that reaches bash
+`rebase --exec` run (R30.1); `rg --pre` runs the program it names in the same
+way. Nor does it follow script text that reaches bash
 other than through the words it reads: a script path that is a symbolic link
 to standard input; /proc/self/environ named by a script path known only at
 run time, when the call gives an exported variable a value with a newline
@@ -31,8 +36,22 @@ PWD; R33.2); and the command's own output named by such a path (/dev/stdout,
 /dev/stderr, /proc/self/fd/1, or /dev/fd/N of a descriptor open for writing),
 from which bash reads back what the command wrote to a file or to a pipe
 whose reader has not taken it yet (R33a.3). Each amounts to writing the
-script to a file and running it. The real boundary is trusted input plus a
-per-repository, issues-only token.
+script to a file and running it. Three more such routes are known and still
+open:
+- a descriptor opened on /dev whose number a name receives, by a `{NAME}`
+  redirection (`exec {HOME}</dev`) or by arithmetic
+  (`((HOME=10)); exec 10</dev`), with a script path under /dev/fd: after
+  `cd /dev/fd`, `~/stdin` names /dev/stdin (R33.2's check of a HOME that the
+  call may change reads only the command's words, which hold neither);
+- `shopt -s autocd` in a nested interactive bash (`bash -i -c`), where a
+  directory written as a command changes the directory, so that a relative
+  script path such as `stdin` names /dev/stdin after `/dev` (the guard expects
+  a directory change only from cd, pushd and find -execdir);
+- trap text that sources a script path (DEBUG, ERR, or RETURN under set -T),
+  which runs before the last command of a pipeline under `shopt -s lastpipe`
+  with the pipe as its input (the guard treats only function bodies as code
+  that runs elsewhere).
+The real boundary is trusted input plus a per-repository, issues-only token.
 Whatever the guard cannot judge statically it denies, with a reason the model
 can act on.
 
