@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from inspector import cli, daily, slack
+from inspector import cli, daily, proposal_flow, slack
 from inspector.config import (Config, Host, ModelCfg, PipelineRepo, SessionApp,
                               Slack, Watchdog)
 from inspector.model import Finding, Limits, Project
@@ -480,7 +480,7 @@ class ProposalTests(DailyCase):
         self.assertEqual(sess["input"]["public"], False)
         self.assertEqual(sess["add_dirs"], [sess["input"]["code_dir"]])
         self.assertTrue(sess["input"]["code_dir"].endswith("/alpha/src/alpha-main"))
-        self.assertFalse(daily._inside(sess["guard_path"], sess["cwd"]))
+        self.assertFalse(proposal_flow.inside(sess["guard_path"], sess["cwd"]))
         mint = [c for c in self.world.calls if c["argv"][0] == "bash"]
         self.assertEqual(len(mint), 1)
         self.assertEqual(mint[0]["argv"][-4:-1], ["/keys/app.pem", "example-org", "alpha"])
@@ -602,7 +602,7 @@ class ProposalTests(DailyCase):
     def test_guard_config_inside_a_write_directory_is_refused(self):
         cfg = self.make_cfg(extra_write_dirs=[self.state_dir])
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
-        with self.assertLogs("inspector.daily", "ERROR") as logs:
+        with self.assertLogs("inspector.proposal_flow", "ERROR") as logs:
             self.assertEqual(self.run_daily(cfg=cfg), 0)
         self.assertIn("the guard config must be outside", "\n".join(logs.output))
         self.assertEqual(self.world.count("cc"), 0)
