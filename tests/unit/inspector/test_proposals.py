@@ -265,6 +265,12 @@ def timeless(login, body):
             {"user": {"login": login}, "body": body, "created_at": None}]
 
 
+def unreadable(login, body):
+    """Two comments whose time cannot be read (P23): text that is no time, and a number."""
+    return [{"user": {"login": login}, "body": body, "created_at": "not a time"},
+            {"user": {"login": login}, "body": body, "created_at": 20261210}]
+
+
 class FakeGh:
     def __init__(self, numbers=None, statuses=None, comments=None):
         self.numbers = numbers or {}
@@ -421,6 +427,15 @@ class RereviewTests(unittest.TestCase):
                                 {8: [bare]})
                     self.assertEqual([a.issue_no for a in self.rereviews(gh)], [8])
 
+    def test_a_marker_whose_time_cannot_be_read_is_skipped(self):
+        # P23: parse_time raises ValueError on such a time, and the callers
+        # catch only GhError. Counted, the round-2 marker would end the review.
+        for bad in unreadable(BOT, marker(2, "fail", "fail")):
+            with self.subTest(bad=bad):
+                gh = FakeGh({KEY: [8]}, {8: status(0)},
+                            {8: [comment(BOT, marker(1, "fail", "pass"), 60), bad]})
+                self.assertEqual([a.issue_no for a in self.rereviews(gh)], [8])
+
 
 class LastReviewAtTests(unittest.TestCase):
     def test_latest_marker_time_of_the_app(self):
@@ -444,6 +459,15 @@ class LastReviewAtTests(unittest.TestCase):
                                  datetime.datetime(2026, 12, 10, 13, 0, tzinfo=UTC))
                 gh = FakeGh(comments={5: [bare]})
                 self.assertIsNone(proposals.last_review_at(gh, REPO, 5, BOT))
+
+    def test_a_marker_whose_time_cannot_be_read_is_skipped(self):
+        # P23: the timed marker decides, and nothing is logged about the other.
+        for bad in unreadable(BOT, marker(2, "pass", "pass")):
+            with self.subTest(bad=bad):
+                gh = FakeGh(comments={5: [comment(BOT, marker(1, "fail", "pass"), 60), bad]})
+                with self.assertNoLogs("inspector", level="DEBUG"):
+                    when = proposals.last_review_at(gh, REPO, 5, BOT)
+                self.assertEqual(when, datetime.datetime(2026, 12, 10, 13, 0, tzinfo=UTC))
 
 
 class ApplyReviewTests(unittest.TestCase):
@@ -490,6 +514,14 @@ class ApplyReviewTests(unittest.TestCase):
                     gh = FakeGh(comments={3: markers})
                     self.assertEqual(proposals.apply_review(gh, REPO, 3, BOT), "pending")
                     self.assertEqual(gh.label_calls, [])
+
+    def test_a_marker_whose_time_cannot_be_read_is_skipped(self):
+        # P23. Counted, the passing marker would swap the labels.
+        for bad in unreadable(BOT, marker(1, "pass", "pass")):
+            with self.subTest(bad=bad):
+                gh = FakeGh(comments={3: [comment(BOT, marker(1, "fail", "pass"), 5), bad]})
+                self.assertEqual(proposals.apply_review(gh, REPO, 3, BOT), "pending")
+                self.assertEqual(gh.label_calls, [])
 
     def test_marker_format_is_strict(self):
         gh = FakeGh(comments={3: [comment(BOT, "<!-- inspector-review: round=3 "

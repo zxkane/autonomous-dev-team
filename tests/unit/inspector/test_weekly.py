@@ -490,6 +490,14 @@ class ExpireTests(WeeklyCase):
         self.assertEqual(state.findings["cveissue:%s" % ALPHA].status, "expired")
         self.assertEqual(state.findings["ci:%s:K21" % ALPHA].status, "active")
 
+    def test_a_marker_whose_time_cannot_be_read_is_skipped(self):
+        # P23: the timed marker decides, and nothing raises.
+        self.proposal(20, marker_days=15)  # closed: its 15-day-old marker decides
+        self.proposal(21, marker_days=3)  # kept: its 3-day-old marker decides
+        for number in (20, 21):
+            self.world.comments[(ALPHA, number)].append(bot_comment(PASS2, "not a time"))
+        self.assertEqual(weekly.expire(self.cfg, self.deps(), State(), NOW), ["%s#20" % ALPHA])
+
     def test_comment_names_the_configured_expiry_days(self):
         cfg = self.make_cfg(limits=Limits(lock_wait_seconds=1, proposal_expiry_days=5),
                             projects=self.cfg.projects)

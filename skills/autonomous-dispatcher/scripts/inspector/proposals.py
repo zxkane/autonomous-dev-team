@@ -194,18 +194,27 @@ def plan_actions(propose: List[Finding], state: State,
     return creates[:slots] + updates, deferred, held, stuck
 
 
+def _comment_time(comment) -> Optional[datetime.datetime]:
+    """The comment's `created_at`, or None when it is missing or cannot be read."""
+    raw = comment.get("created_at")
+    try:
+        return parse_time(raw) if isinstance(raw, str) else None
+    except ValueError:
+        return None
+
+
 def _bot_markers(gh, repo: str, n: int, app_login: str):
     """(created_at, round, eng_pass, codex_pass) for every review marker the
-    bot posted on issue n, oldest first. A comment without a `created_at` is
-    skipped: its markers cannot be ordered, and ordering them as the oldest
-    would give weekly.expire a review time long past, closing the proposal
-    at once."""
+    bot posted on issue n, oldest first. A comment without a `created_at`, or
+    with one that cannot be read, is skipped, and nothing about it is logged:
+    its markers cannot be ordered, and ordering them as the oldest would give
+    weekly.expire a review time long past, closing the proposal at once."""
     want = normalize_login(app_login)
     found = []
     for c in gh.comments(repo, n):
         if normalize_login((c.get("user") or {}).get("login", "")) != want:
             continue
-        created = parse_time(c.get("created_at"))
+        created = _comment_time(c)
         if created is None:
             continue
         for m in REVIEW_RE.finditer(c.get("body") or ""):
@@ -217,7 +226,7 @@ def _bot_markers(gh, repo: str, n: int, app_login: str):
 
 def last_review_at(gh, repo: str, n: int, app_login: str) -> Optional[datetime.datetime]:
     """When the app posted its latest review marker on issue n, or None. A
-    marker in a comment without a time is not counted (see _bot_markers)."""
+    marker in a comment without a readable time is not counted (see _bot_markers)."""
     markers = _bot_markers(gh, repo, n, app_login)
     return markers[-1][0] if markers else None
 
