@@ -258,26 +258,13 @@ class _Run:
         todo = list(actions)
         updating = {(a.repo, a.issue_no) for a in actions if a.kind == "update"}
         for project in cfg.projects:
-            try:
-                # An update's review is that issue's review for this run.
-                todo.extend(a for a in proposals.find_rereviews(
-                    self.gh, project.repo, login, state, self.now,
-                    retry_limit=cfg.limits.retry_limit)
-                    if (a.repo, a.issue_no) not in updating)
-            except GhError as exc:
-                logger.warning("%s: cannot look for re-reviews: %s", project.id, error_text(exc))
-                out.failed.append(Item("fetch_failed", project.id, stage="rereview"))
+            # An update's review is that issue's review for this run.
+            todo.extend(self._rereviews(project.repo, project.id, updating))
         # The pipeline repo takes proposals too (the weekly suggestions); an edit
         # to one is reviewed again like any other.
         pipeline = cfg.pipeline_repo.repo
         if pipeline and pipeline not in {p.repo for p in cfg.projects}:
-            try:
-                todo.extend(a for a in proposals.find_rereviews(
-                    self.gh, pipeline, login, state, self.now,
-                    retry_limit=cfg.limits.retry_limit))
-            except GhError as exc:
-                logger.warning("%s: cannot look for re-reviews: %s", pipeline, error_text(exc))
-                out.failed.append(Item("fetch_failed", pipeline, stage="rereview"))
+            todo.extend(self._rereviews(pipeline, pipeline, set()))
         runner = ProposalRunner(cfg, self.deps, self.gh, state, self.now, self.work, out,
                                 self.code_dirs, self.trees)
         # A project repo's source comes from its OSV stage; any other repo needs a download.
@@ -285,6 +272,19 @@ class _Run:
         for repo in runner.fetch_sources(a.repo for a in todo if a.repo not in project_repos):
             out.failed.append(Item("fetch_failed", repo, stage="source"))
         runner.run(todo)
+
+    def _rereviews(self, repo: str, label: str, skip: Set[Tuple[str, int]]) -> list:
+        """Re-review actions for `repo`, minus those on issues in `skip`; a
+        failed lookup is recorded as a fetch failure under `label`."""
+        try:
+            found = proposals.find_rereviews(
+                self.gh, repo, self.cfg.session_app.login, self.state, self.now,
+                retry_limit=self.cfg.limits.retry_limit)
+        except GhError as exc:
+            logger.warning("%s: cannot look for re-reviews: %s", label, error_text(exc))
+            self.outcome.failed.append(Item("fetch_failed", label, stage="rereview"))
+            return []
+        return [a for a in found if (a.repo, a.issue_no) not in skip]
 
     def _cve_labels(self, propose: List[Finding],
                     marked: Dict[str, Dict[str, int]]) -> Dict[str, List[str]]:
