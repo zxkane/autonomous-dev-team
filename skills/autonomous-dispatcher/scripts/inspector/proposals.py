@@ -67,25 +67,43 @@ def _ensure_record(state: State, key: str, kind: str, findings: List[Finding], r
     return rec
 
 
-def _fold(state: State, action: Action, ref: str) -> None:
-    for f in action.findings:
+def in_body(findings: List[Finding], body: str) -> List[Finding]:
+    """The findings with at least one advisory ID in `body`, compared
+    case-blind: the ones an issue with that body proposes."""
+    text = body.lower()
+    return [f for f in findings if any(i.lower() in text for i in f.ids)]
+
+
+def _fold(state: State, findings: List[Finding], ref: str) -> None:
+    for f in findings:
         if f.kind == "cve" and f.key in state.findings:
             state.set_issue(f.key, ref)
 
 
 def record_created(state: State, action: Action, issue_ref: str,
-                   now: datetime.datetime, tz_name: str) -> None:
+                   now: datetime.datetime, tz_name: str, *,
+                   body: Optional[str] = None) -> None:
+    """Record a verified new issue. A CVE batch issue claims only the findings
+    with at least one advisory ID in its `body`, and none when the body could
+    not be read (None): the others stay unattached, and the next daily run's
+    update adds them to the same issue."""
     kind = "cveissue" if action.key.startswith(CVE_PREFIX) else (
         action.findings[0].kind if action.findings else "ci")
     _ensure_record(state, action.key, kind, action.findings, action.repo, now)
     state.set_issue(action.key, issue_ref)
-    _fold(state, action, issue_ref)
+    if kind == "cveissue":
+        claimed = in_body(action.findings, body or "")
+        if len(claimed) < len(action.findings):
+            logger.warning("%s: %d of %d advisories not found in the body; left for an "
+                           "update", issue_ref, len(action.findings) - len(claimed),
+                           len(action.findings))
+        _fold(state, claimed, issue_ref)
     state.add_created(now, tz_name)
     state.attempts.pop(action.key, None)
 
 
 def record_updated(state: State, action: Action, issue_ref: str) -> None:
-    _fold(state, action, issue_ref)
+    _fold(state, action.findings, issue_ref)
 
 
 def record_failure(state: State, key: str, retry_limit: int) -> bool:

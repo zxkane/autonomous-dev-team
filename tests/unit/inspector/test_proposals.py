@@ -165,13 +165,49 @@ class BookkeepingTests(unittest.TestCase):
         st = state_with(a, b)
         st.attempts = {"cveissue:" + REPO: 1}
         act = Action("create", REPO, "cveissue:" + REPO, [a, b], None)
-        proposals.record_created(st, act, REPO + "#12", NOW, "UTC")
+        proposals.record_created(st, act, REPO + "#12", NOW, "UTC",
+                                 body="Upgrade for ghsa-1 and GHSA-2.")
         self.assertEqual(st.findings["cveissue:" + REPO].issue, REPO + "#12")
         self.assertEqual(st.findings["cveissue:" + REPO].kind, "cveissue")
         self.assertEqual(st.findings[a.key].issue, REPO + "#12")
         self.assertEqual(st.findings[b.key].issue, REPO + "#12")
         self.assertEqual(st.created_today(NOW, "UTC"), 1)
         self.assertNotIn("cveissue:" + REPO, st.attempts)
+
+    def test_cve_batch_issue_claims_only_the_advisories_its_body_names(self):
+        # P9: the omitted advisory stays unattached, so the next plan makes it
+        # an update of the same issue.
+        a, b = cve(REPO, 1), cve(REPO, 2)
+        st = state_with(a, b)
+        act = Action("create", REPO, "cveissue:" + REPO, [a, b], None)
+        with self.assertLogs("inspector.proposals", level="WARNING") as logs:
+            proposals.record_created(st, act, REPO + "#12", NOW, "UTC",
+                                     body="Upgrade for GHSA-2.")
+        self.assertIn("1 of 2 advisories not found in the body", "\n".join(logs.output))
+        self.assertEqual(st.findings["cveissue:" + REPO].issue, REPO + "#12")
+        self.assertIsNone(st.findings[a.key].issue)
+        self.assertEqual(st.findings[b.key].issue, REPO + "#12")
+        self.assertEqual(st.created_today(NOW, "UTC"), 1)
+        actions, deferred, held = plan([a], st, labels={REPO: ["proposal"]})
+        self.assertEqual([(x.kind, x.issue_no, [f.key for f in x.findings]) for x in actions],
+                         [("update", 12, [a.key])])
+        self.assertEqual((deferred, held), ([], []))
+
+    def test_cve_batch_issue_with_an_unread_body_claims_no_advisory(self):
+        a, b = cve(REPO, 1), cve(REPO, 2)
+        st = state_with(a, b)
+        act = Action("create", REPO, "cveissue:" + REPO, [a, b], None)
+        with self.assertLogs("inspector.proposals", level="WARNING") as logs:
+            proposals.record_created(st, act, REPO + "#12", NOW, "UTC", body=None)
+        self.assertIn("2 of 2 advisories not found in the body", "\n".join(logs.output))
+        self.assertEqual(st.findings["cveissue:" + REPO].issue, REPO + "#12")
+        self.assertEqual([st.findings[f.key].issue for f in (a, b)], [None, None])
+        self.assertEqual(st.created_today(NOW, "UTC"), 1)
+
+    def test_in_body_finds_the_findings_an_issue_names(self):
+        a, b, c = cve(REPO, 1), cve(REPO, 2, ids=["GHSA-x", "CVE-2099-7"]), cve(REPO, 3)
+        self.assertEqual(proposals.in_body([a, b, c], "Fixes cve-2099-7 and GHSA-3"), [b, c])
+        self.assertEqual(proposals.in_body([a, b], ""), [])
 
     def test_record_created_for_ci_action(self):
         f = ci(REPO)

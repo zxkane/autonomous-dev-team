@@ -111,6 +111,17 @@ class LineTests(unittest.TestCase):
         self.assertEqual(lines[2], "• b 依赖有 1 个高危/严重漏洞")
         self.assertEqual(lines[3], FOOT)
 
+    def test_cve_line_takes_its_link_from_a_linked_member(self):
+        # A batch proposal may leave an advisory to tomorrow's update (P9): the
+        # project's line still links the proposal, whichever item comes first.
+        def cve(i, **kw):
+            return m.Item("cve", "a", fnd("cve:%s:CVE-%d" % (REPO, i), "cve"), state="reviewed",
+                          **kw)
+        items = [cve(1), cve(2, issue_url=URL, issue_no=12)]
+        root, _ = m.daily("12-11", items, None, 10)
+        self.assertEqual(root.split("\n")[1],
+                         "• a 依赖有 2 个高危/严重漏洞 → 提案 <%s|#12>（评审通过）" % URL)
+
     def test_cve_held(self):
         items = [m.Item("cve_held", "a", None, issue_no=9), m.Item("cve_held", "a", None, issue_no=9)]
         self.assertEqual(line(items[0]), "• a 又发现 1 个高危/严重漏洞，等 #9 关闭后再提")

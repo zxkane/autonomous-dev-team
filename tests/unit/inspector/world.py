@@ -259,12 +259,17 @@ class World(Runner):
         return sum(1 for c in self.calls if c["argv"][0] == head)
 
 
-def creates_issue(number=77, marker=PASS2):
+def creates_issue(number=77, marker=PASS2, ids=None):
+    """A session that files issue `number` with a review marker. Its body
+    names the advisory IDs of every finding in the input, or only `ids`."""
     def hook(world, sess):
         repo, key = sess["input"]["repo"], sess["input"]["key"]
+        named = ids if ids is not None else [
+            i for f in sess["input"]["findings"] for i in f["ids"]]
+        body = "body %s\n<!-- inspector-key: %s -->" % (" ".join(named), key)
         world.marked.setdefault(repo, []).append({
-            "number": number, "author": {"login": "app/example-app"},
-            "body": "body\n<!-- inspector-key: %s -->" % key})
+            "number": number, "author": {"login": "app/example-app"}, "body": body})
+        world.bodies[(repo, number)] = body
         world.status[(repo, number)] = status()
         world.comments[(repo, number)] = [bot_comment(marker)]
     return hook

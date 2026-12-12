@@ -23,6 +23,18 @@ class DailyCase(JobCase):
         return daily.run_daily(cfg or self.cfg, deps, now, dry_run)
 
 
+def two_advisories():
+    """An osv-scanner report with two critical advisories, in this order:
+    CVE-2099-0011 (lib-one), then CVE-2099-0012 (lib-two)."""
+    def package(name, ghsa, cve):
+        return {"package": {"name": name, "version": "1.0.0", "ecosystem": "npm"},
+                "vulnerabilities": [{"id": ghsa, "aliases": [cve]}],
+                "groups": [{"ids": [ghsa], "aliases": [cve], "max_severity": "9.8"}]}
+    return {"results": [{"source": {"path": "package-lock.json"}, "packages": [
+        package("lib-one", "GHSA-1111-2222-3333", "CVE-2099-0011"),
+        package("lib-two", "GHSA-4444-5555-6666", "CVE-2099-0012")]}]}
+
+
 class BasicRunTests(DailyCase):
     def test_first_run_posts_stalled_with_reason(self):
         self.world.issues[ALPHA] = [stalled_issue(ALPHA)]
@@ -401,6 +413,35 @@ class ProposalTests(DailyCase):
         self.assertIn("alpha 依赖有 1 个高危/严重漏洞 → 提案 <https://github.com/%s/issues/77|#77>"
                       % ALPHA, self.posts[0]["text"])
         self.assertEqual(self.state().findings["cveissue:" + ALPHA].issue, "%s#77" % ALPHA)
+
+    def test_batch_proposal_claims_only_the_advisories_its_body_names(self):
+        # P9: the session left CVE-2099-0011 out of the body; it stays unattached
+        # and the next run's update adds it to the same issue.
+        first, second = ("cve:%s:CVE-2099-0011" % ALPHA, "cve:%s:CVE-2099-0012" % ALPHA)
+        self.world.osv_reports["alpha"] = two_advisories()
+        self.world.on_session = creates_issue(ids=["GHSA-4444-5555-6666"])
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual([f["key"] for f in self.world.sessions[0]["input"]["findings"]],
+                         [first, second])
+        state = self.state()
+        self.assertEqual(state.findings["cveissue:" + ALPHA].issue, "%s#77" % ALPHA)
+        self.assertIsNone(state.findings[first].issue)
+        self.assertEqual(state.findings[second].issue, "%s#77" % ALPHA)
+        self.assertEqual(state.created_today(NOW, "UTC"), 1)
+        # the new proposal is linked although the first advisory is not in it
+        self.assertIn("• alpha 依赖有 2 个高危/严重漏洞 → 提案 <https://github.com/%s/issues/77|#77>"
+                      "（评审通过）" % ALPHA, self.posts[0]["text"])
+
+        def adds_the_rest(world, sess):
+            world.bodies[(ALPHA, 77)] += "\nAlso GHSA-1111-2222-3333."
+
+        self.world.on_session = adds_the_rest
+        self.assertEqual(self.run_daily(), 0)
+        sess = self.world.sessions[1]
+        self.assertEqual((sess["input"]["action"], sess["input"]["issue"]), ("update", 77))
+        self.assertEqual([f["key"] for f in sess["input"]["findings"]], [first])
+        self.assertEqual(self.state().findings[first].issue, "%s#77" % ALPHA)
+        self.assertEqual(self.state().created_today(NOW, "UTC"), 1)
 
     def test_advisory_summaries_reach_neither_the_session_nor_the_saved_advisories(self):
         # An advisory's summary is free text from strangers (F5); its IDs,

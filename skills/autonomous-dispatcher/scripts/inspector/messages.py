@@ -165,7 +165,10 @@ def _daily_lines(items: List[Item]) -> List[Tuple[str, bool]]:
             for project, members in by_project.items():
                 p, k = clean(project), len(members)
                 if kind == "cve":
-                    suffix, linked = _proposal(members[0])
+                    # Linked from any linked member: a batch proposal may leave
+                    # an advisory to the next update, unlinked until then.
+                    head = next((i for i in members if i.issue_url), members[0])
+                    suffix, linked = _proposal(head)
                     out.append(("• %s 依赖有 %d 个高危/严重漏洞%s" % (p, k, suffix), linked))
                 else:
                     m = clean(members[0].issue_no)

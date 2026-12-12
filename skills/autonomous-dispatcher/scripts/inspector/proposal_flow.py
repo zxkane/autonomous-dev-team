@@ -257,16 +257,20 @@ class ProposalRunner:
                            action.key, result.timed_out)
         self._after_session(action)
 
+    def _body(self, repo: str, number: int) -> Optional[str]:
+        """The body of issue `number`, or None when it cannot be read."""
+        try:
+            return self.gh.issue_body(repo, number)
+        except GhError as exc:
+            logger.warning("cannot read the body of %s#%d: %s", repo, number, error_text(exc))
+            return None
+
     def _update_verified(self, action: proposals.Action) -> bool:
         """True when every finding of the update has an advisory ID in the
         issue body now; the body decides, not the session's exit code."""
-        try:
-            body = self.gh.issue_body(action.repo, action.issue_no).lower()
-        except GhError as exc:
-            logger.warning("cannot read the body of %s#%d: %s", action.repo, action.issue_no,
-                           error_text(exc))
-            return False
-        return all(any(i.lower() in body for i in f.ids) for f in action.findings)
+        body = self._body(action.repo, action.issue_no)
+        return body is not None and (
+            len(proposals.in_body(action.findings, body)) == len(action.findings))
 
     def _after_session(self, action: proposals.Action) -> None:
         out, state, cfg = self.outcome, self.state, self.cfg
@@ -284,7 +288,10 @@ class ProposalRunner:
                 out.states[action.key] = "create-stuck" if stuck else "create-retry"
                 return
             ref = "%s#%d" % (action.repo, number)
-            proposals.record_created(state, action, ref, self.now, cfg.timezone)
+            # A CVE batch issue claims only the advisories its body names.
+            body = (self._body(action.repo, number)
+                    if action.key.startswith(proposals.CVE_PREFIX) else None)
+            proposals.record_created(state, action, ref, self.now, cfg.timezone, body=body)
             out.created_refs.append(ref)
         elif action.kind == "update":
             out.acted.extend(action.findings)
