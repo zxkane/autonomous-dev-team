@@ -160,7 +160,7 @@ class ConfigTests(unittest.TestCase):
     def test_job_commands_are_stubs_until_implemented(self):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = cli.main(["daily", "--config", EXAMPLE, "--dry-run"])
+            rc = cli.main(["weekly", "--config", EXAMPLE, "--dry-run"])
         self.assertEqual(rc, 1)
         self.assertIn("not implemented", err.getvalue())
         data = _example()

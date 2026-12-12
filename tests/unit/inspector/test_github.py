@@ -148,6 +148,22 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(gh.marked_issue_numbers(REPO, "example-bot[bot]"),
                          {"ci:x:CI": [3, 5, 9], "cve:y": [3]})
 
+    def test_dependabot_prs_command_and_fields(self):
+        prs = [{"number": 4, "title": "Bump x", "url": "https://example.test/pr/4",
+                "author": {"login": "app/dependabot"}}]
+        r = FakeRunner({("gh", "pr", "list"): ok(prs)})
+        self.assertEqual(GitHub(r).dependabot_prs(REPO),
+                         [{"number": 4, "title": "Bump x", "url": "https://example.test/pr/4"}])
+        self.assertEqual(r.calls[0]["argv"], [
+            "gh", "pr", "list", "-R", REPO, "--state", "open", "--author", "app/dependabot",
+            "--json", "number,title,url", "--limit", "100"])
+
+    def test_dependabot_prs_failure_is_gh_error(self):
+        r = FakeRunner({("gh", "pr", "list"): Result(1, "", "HTTP 502\n")})
+        with self.assertRaises(GhError) as cm:
+            GitHub(r).dependabot_prs(REPO)
+        self.assertEqual(cm.exception.stage, "dependabot_prs")
+
     def test_normalize_login(self):
         self.assertEqual(github.normalize_login("app/example-bot"), "example-bot[bot]")
         self.assertEqual(github.normalize_login("example-bot[bot]"), "example-bot[bot]")

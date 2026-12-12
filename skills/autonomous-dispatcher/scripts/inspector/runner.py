@@ -1,10 +1,11 @@
 """Subprocess seam: every external command goes through a Runner."""
 import dataclasses
+import datetime
 import os
 import signal
 import subprocess
 import sys
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 TIMEOUT_RC = 124
 NOT_FOUND_RC = 127
@@ -25,6 +26,15 @@ class Runner:
             env: Optional[Dict[str, str]] = None, cwd: Optional[str] = None,
             stdout_path: Optional[str] = None) -> Result:
         raise NotImplementedError
+
+
+@dataclasses.dataclass(frozen=True)
+class Deps:
+    """What a job needs from the outside: the subprocess seam, the HTTP post
+    function for Slack, and a clock returning a tz-aware time."""
+    runner: Runner
+    http_post: Callable
+    clock: Callable[[], datetime.datetime]
 
 
 class SubprocessRunner(Runner):

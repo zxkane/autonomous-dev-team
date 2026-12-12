@@ -76,6 +76,17 @@ class GitHub:
             "pr", "list", "-R", repo, "--state", "open", "--limit", "200",
             "--json", _JSON_PRS])
 
+    def dependabot_prs(self, repo) -> List[dict]:
+        """Open Dependabot PRs: dicts with number, title and url."""
+        prs = self._json("dependabot_prs", [
+            "pr", "list", "-R", repo, "--state", "open", "--author", "app/dependabot",
+            "--json", "number,title,url", "--limit", "100"])
+        try:
+            return [{"number": p["number"], "title": p["title"], "url": p["url"]}
+                    for p in prs]
+        except (KeyError, TypeError):
+            raise GhError("dependabot_prs", "unexpected gh output")
+
     def comments(self, repo, n):
         pages = self._json("comments", [
             "api", "--paginate", "--slurp", "repos/%s/issues/%d/comments" % (repo, n)])

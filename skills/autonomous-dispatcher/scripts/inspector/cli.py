@@ -1,5 +1,6 @@
 """Command line: config-check, daily, weekly, watchdog."""
 import argparse
+import datetime
 import sys
 from typing import Callable, Dict, List, Optional
 
@@ -10,9 +11,24 @@ EXIT_FAILURE = 1
 EXIT_CONFIG = 2
 EXIT_LOCK_TIMEOUT = 75
 
-# job name -> handler(cfg, args) -> exit code. Tasks 9-11 register daily,
-# weekly and watchdog here; until then the stub below answers.
-HANDLERS: Dict[str, Callable[[config_mod.Config, argparse.Namespace], int]] = {}
+def _daily(cfg: config_mod.Config, args: argparse.Namespace) -> int:
+    from . import daily, slack
+    from .runner import Deps, SubprocessRunner
+
+    daily.configure_logging(cfg, args.dry_run)
+
+    def clock() -> datetime.datetime:
+        return datetime.datetime.now(datetime.timezone.utc)
+
+    deps = Deps(SubprocessRunner(), slack.urllib_post, clock)
+    return daily.run_daily(cfg, deps, clock(), args.dry_run)
+
+
+# job name -> handler(cfg, args) -> exit code. Tasks 10-11 register weekly and
+# watchdog here; until then the stub below answers.
+HANDLERS: Dict[str, Callable[[config_mod.Config, argparse.Namespace], int]] = {
+    "daily": _daily,
+}
 
 
 def _parser() -> argparse.ArgumentParser:
