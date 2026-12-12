@@ -6,6 +6,10 @@
 
 set -uo pipefail
 
+# A curl function exported by the calling shell would win over the fake curl
+# on PATH, in this shell and in every child bash, and could reach the network.
+unset -f curl
+
 PASS=0
 FAIL=0
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -58,11 +62,13 @@ d2="$TMPDIR_T/d2/nested"
   # shellcheck source=/dev/null
   source "$INSTALLER"
   _osv_expected_sha256() { echo "$FAKE_SHA"; }
+  command -v curl > "$TMPDIR_T/curl_resolves"
   main --dest "$d2" >/dev/null 2>&1
   echo "$?" > "$TMPDIR_T/rc1"
   main --dest "$d2" >/dev/null 2>&1
   echo "$?" > "$TMPDIR_T/rc2"
-) 
+)
+assert_eq "curl resolves to the fixture" "$TMPDIR_T/bin/curl" "$(cat "$TMPDIR_T/curl_resolves")"
 assert_eq "first run exit" "0" "$(cat "$TMPDIR_T/rc1")"
 assert_eq "second run exit" "0" "$(cat "$TMPDIR_T/rc2")"
 assert_eq "mode" "755" "$(stat -c %a "$d2/osv-scanner")"
