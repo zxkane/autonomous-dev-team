@@ -87,6 +87,12 @@ class GitHub:
         except (KeyError, TypeError):
             raise GhError("dependabot_prs", "unexpected gh output")
 
+    def issue_body(self, repo, n) -> str:
+        data = self._json("issue_body", [
+            "issue", "view", str(n), "-R", repo, "--json", "body"])
+        body = data.get("body") if isinstance(data, dict) else None
+        return body if isinstance(body, str) else ""
+
     def comments(self, repo, n):
         pages = self._json("comments", [
             "api", "--paginate", "--slurp", "repos/%s/issues/%d/comments" % (repo, n)])

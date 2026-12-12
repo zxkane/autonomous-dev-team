@@ -83,6 +83,10 @@ class LineTests(unittest.TestCase):
         self.assertTrue(line(it).endswith(" → 提案未建成，明天重试"))
         it = m.Item("ci", "demo", base, state="create-stuck")
         self.assertTrue(line(it).endswith(" → 提案两次没建成，需要你看日志"))
+        it = m.Item("ci", "demo", base, state="update-retry")
+        self.assertTrue(line(it).endswith(" → 提案未更新，明天重试"))
+        it = m.Item("ci", "demo", base, state="update-stuck")
+        self.assertTrue(line(it).endswith(" → 提案两次没更新成，需要你看日志"))
         it = m.Item("ci", "demo", base, issue_url=URL, issue_no=12)
         self.assertTrue(line(it).endswith(" → 提案 <%s|#12>" % URL))
         it = m.Item("ci", "demo", base)
@@ -115,7 +119,17 @@ class LineTests(unittest.TestCase):
 
     def test_fetch_failed(self):
         self.assertEqual(line(m.Item("fetch_failed", "demo", stage="issues <x>")),
-                         "• demo 数据读取失败：issues &lt;x&gt;（详见日志）")
+                         "• demo 数据读取失败：issues &lt;x&gt;（详见日志）")  # unknown: as is
+        for code, label in (("ci", "CI 运行记录"), ("issues", "issue 列表"),
+                            ("dispatcher", "调度器"), ("osv", "CVE 扫描"),
+                            ("proposals", "提案"), ("rereview", "复评")):
+            self.assertEqual(line(m.Item("fetch_failed", "demo", stage=code)),
+                             "• demo 数据读取失败：%s（详见日志）" % label)
+
+    def test_every_stage_code_has_a_label(self):
+        for code in ("start", "token", "state", "collect", "reconcile", "proposals", "post",
+                     "save"):
+            self.assertNotEqual(m.stage_label(code), code, code)
 
     def test_unknown_kind(self):
         with self.assertRaises(ValueError):
@@ -199,7 +213,10 @@ class DailyTests(unittest.TestCase):
 class OtherMessageTests(unittest.TestCase):
     def test_simple_messages(self):
         self.assertEqual(m.failure("collect", "bad <x>", "/tmp/l.log"),
-                         "巡检失败（collect）：bad &lt;x&gt;。日志：/tmp/l.log")
+                         "巡检失败（采集）：bad &lt;x&gt;。日志：/tmp/l.log")
+        self.assertEqual(m.failure("later-stage", "e", "/l"), "巡检失败（later-stage）：e。日志：/l")
+        self.assertEqual(m.sessions_stopped("token_mint_failed <x>"),
+                         "提案会话没有运行：token_mint_failed &lt;x&gt;")
         self.assertEqual(m.rereview(12, "reviewed"), "#12 复评：评审通过")
         self.assertEqual(m.rereview(12, "needs-decision"), "#12 复评：评审未通过，需要你决定")
         with self.assertRaises(ValueError):

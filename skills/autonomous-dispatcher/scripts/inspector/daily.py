@@ -70,7 +70,7 @@ def make_item(finding: Finding, ref: Optional[str], code: Optional[str]) -> Opti
     if kind not in ("ci", "cve"):
         return Item(kind, finding.project, finding)
     number = _issue_number(ref)
-    if number is None or code in ("create-retry", "create-stuck"):
+    if number is None or code in ("create-retry", "create-stuck", "update-retry", "update-stuck"):
         return Item(kind, finding.project, finding, state=code)
     return Item(kind, finding.project, finding,
                 issue_url="https://github.com/%s/issues/%d" % (finding.repo, number),
@@ -269,10 +269,10 @@ class _Run:
         observed: List[Finding] = []
         collected: Set[Tuple[str, str]] = set()
         for project in self.cfg.projects:
-            stages = (("CI", self._ci, ("ci",)),
+            stages = (("ci", self._ci, ("ci",)),
                       ("issues", self._issues, ("stalled", "idle")),
                       ("dispatcher", self._dispatcher, ("dispatcher",)),
-                      ("OSV", self._osv, ("cve",)))
+                      ("osv", self._osv, ("cve",)))
             for name, collect, kinds in stages:
                 try:
                     observed.extend(collect(project))
@@ -352,11 +352,14 @@ class _Run:
         out.held = {f.key for f in held}
         out.stuck = list(dict.fromkeys(_action_key(f) for f in stuck))
         todo = list(actions)
+        updating = {(a.repo, a.issue_no) for a in actions if a.kind == "update"}
         for project in cfg.projects:
             try:
-                todo.extend(proposals.find_rereviews(
+                # An update's review is that issue's review for this run.
+                todo.extend(a for a in proposals.find_rereviews(
                     self.gh, project.repo, login, state, self.now,
-                    retry_limit=cfg.limits.retry_limit))
+                    retry_limit=cfg.limits.retry_limit)
+                    if (a.repo, a.issue_no) not in updating)
             except GhError as exc:
                 logger.warning("%s: cannot look for re-reviews: %s", project.id, _error_text(exc))
                 out.failed.append(Item("fetch_failed", project.id, stage="rereview"))
@@ -443,15 +446,6 @@ class _Run:
             logger.warning("no source for %s this run; %s %s skipped, no failure counted",
                            action.repo, action.kind, action.key)
             return
-        if action.kind == "update":
-            try:
-                if not proposals.begin_update(self.gh, action.repo, action.issue_no):
-                    logger.info("%s is no longer open for an update; held", action.key)
-                    out.held.update(f.key for f in action.findings)
-                    return
-            except GhError as exc:
-                logger.warning("cannot start the update of %s: %s", action.key, _error_text(exc))
-                return
         public = action.repo in self._public_repos()
         workdir = os.path.join(self.work, "session-%d" % index)
         os.makedirs(workdir, mode=0o700, exist_ok=True)
@@ -474,21 +468,44 @@ class _Run:
                     raise ValueError("the guard config must be outside the session's directories")
             prompt = proposals.render_prompt(action, workdir=workdir, code_dir=code_dir,
                                              public=public)
+            if action.kind == "update":
+                # Last step before the session: a setup failure changes no label.
+                try:
+                    if not proposals.begin_update(self.gh, action.repo, action.issue_no):
+                        logger.info("%s is no longer open for an update; held", action.key)
+                        out.held.update(f.key for f in action.findings)
+                        return
+                except GhError as exc:
+                    logger.warning("cannot start the update of %s: %s", action.key,
+                                   _error_text(exc))
+                    return
             result = session.run_session(
                 self.deps.runner, cfg, prompt=prompt, workdir=workdir,
                 tools=session.PROPOSAL_TOOLS, gh_token=token, guard_cfg_path=guard_path,
                 add_dirs=[code_dir])
         except session.SessionError as exc:
             raise _RunWide(str(exc)) from None
-        except ValueError:
+        except ValueError as exc:
+            logger.error("session setup refused for %s: %s", action.key, _error_text(exc))
             raise _RunWide("config") from None
         out.sessions += 1
         if not result.ok:
             logger.warning("session for %s %s ended rc!=0 (timed out: %s)", action.kind,
                            action.key, result.timed_out)
-        self._after_session(action, result.ok)
+        self._after_session(action)
 
-    def _after_session(self, action: proposals.Action, ok: bool) -> None:
+    def _update_verified(self, action: proposals.Action) -> bool:
+        """True when every finding of the update has an advisory ID in the
+        issue body now; the body decides, not the session's exit code."""
+        try:
+            body = self.gh.issue_body(action.repo, action.issue_no).lower()
+        except GhError as exc:
+            logger.warning("cannot read the body of %s#%d: %s", action.repo, action.issue_no,
+                           _error_text(exc))
+            return False
+        return all(any(i.lower() in body for i in f.ids) for f in action.findings)
+
+    def _after_session(self, action: proposals.Action) -> None:
         out, state, cfg = self.outcome, self.state, self.cfg
         limit, login = cfg.limits.retry_limit, cfg.session_app.login
         number = action.issue_no
@@ -508,9 +525,20 @@ class _Run:
             out.created_refs.append(ref)
         elif action.kind == "update":
             out.acted.extend(action.findings)
-            if ok:
+            if self._update_verified(action):
                 proposals.record_updated(state, action, "%s#%d" % (action.repo, number))
                 out.updated += 1
+            else:
+                # Nothing was folded. Still let apply_review restore the label,
+                # but its outcome does not count.
+                stuck = proposals.record_failure(state, action.key, limit)
+                out.states[action.key] = "update-stuck" if stuck else "update-retry"
+                try:
+                    proposals.apply_review(self.gh, action.repo, number, login)
+                except GhError as exc:
+                    logger.warning("cannot restore the label of %s#%d: %s", action.repo,
+                                   number, _error_text(exc))
+                return
         try:
             review = proposals.apply_review(self.gh, action.repo, number, login)
         except GhError as exc:
@@ -533,12 +561,16 @@ class _Run:
         out, items = self.outcome, []
         for f in shown:
             key = _action_key(f)
-            rec: Optional[Record] = self.state.findings.get(key)
-            ref = rec.issue if rec else None
-            if f.kind == "cve" and f.key in out.held and _issue_number(ref):
-                items.append(Item("cve_held", f.project, f, issue_no=_issue_number(ref)))
-                continue
-            item = make_item(f, ref, out.states.get(key))
+            if f.kind == "cve" and f.key in out.held:
+                shared = self.state.findings.get(key)
+                if shared and _issue_number(shared.issue):
+                    items.append(Item("cve_held", f.project, f,
+                                      issue_no=_issue_number(shared.issue)))
+                    continue
+            # Link only what was folded: the finding's own record holds the
+            # issue ref once the proposal covers it.
+            own: Optional[Record] = self.state.findings.get(f.key)
+            item = make_item(f, own.issue if own else None, out.states.get(key))
             if item is None:
                 logger.warning("no message line for %s", f.key)
             else:
@@ -562,7 +594,7 @@ class _Run:
         self.posted_items = len(items)
         extra, threaded = [], []
         if out.session_error:
-            extra.append("提案会话没有运行：%s" % messages.clean(out.session_error))
+            extra.append(messages.sessions_stopped(out.session_error))
         for ref, number, review in out.rereviews:
             line = messages.rereview(number, review)
             ts = self.state.threads.get(ref)

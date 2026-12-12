@@ -86,6 +86,8 @@ class World(Runner):
         self.crontab = ""
         self.runs, self.issues, self.prs, self.dependabot = {}, {}, {}, {}
         self.comments, self.marked, self.status = {}, {}, {}
+        self.bodies = {}  # (repo, n) -> issue body
+        self.session_rc = 0
         self.fail = set()  # (repo, kind)
         self.osv_reports = {}  # project name -> osv-scanner JSON
         self.on_session = None
@@ -119,6 +121,8 @@ class World(Runner):
             if "--author" in argv:
                 return guarded("dependabot", self.dependabot.get(repo, []))
             return guarded("pr list", self.prs.get(repo, []))
+        if sub == ("issue", "view"):
+            return guarded("issue_body", {"body": self.bodies.get((repo, int(argv[3])), "")})
         if sub == ("issue", "edit"):
             number = int(argv[3])
             add = [argv[i + 1] for i, a in enumerate(argv) if a == "--add-label"]
@@ -186,7 +190,7 @@ class World(Runner):
             self._session(list(argv), env, cwd)
             with open(stdout_path, "w", encoding="utf-8") as fh:
                 fh.write("done\n")
-            return Result(0, "", "")
+            return Result(self.session_rc, "", "")
         return Result(127, "", "unexpected command %r" % (argv,))
 
     def count(self, head):
@@ -325,7 +329,7 @@ class BasicRunTests(DailyCase):
         self.assertEqual(self.run_daily(), 0)
         self.assertEqual(len(self.posts), 1)
         text = self.posts[0]["text"]
-        self.assertIn("alpha 数据读取失败：issues", text)
+        self.assertIn("alpha 数据读取失败：issue 列表", text)
         self.assertIn("beta #6", text)
         rec = self.state().findings["stalled:%s#5" % ALPHA]
         self.assertEqual(rec.status, "active")
@@ -440,7 +444,7 @@ class CollectionTests(DailyCase):
     def test_osv_stage_failure_is_reported_for_that_project_only(self):
         self.world.fail.add((ALPHA, "tarball"))
         self.run_daily()
-        self.assertIn("alpha 数据读取失败：OSV", self.posts[0]["text"])
+        self.assertIn("alpha 数据读取失败：CVE 扫描", self.posts[0]["text"])
         self.assertNotIn("beta", self.posts[0]["text"])
 
     def test_medium_advisories_are_saved_for_the_weekly_report(self):
@@ -598,7 +602,9 @@ class ProposalTests(DailyCase):
     def test_guard_config_inside_a_write_directory_is_refused(self):
         cfg = self.make_cfg(extra_write_dirs=[self.state_dir])
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
-        self.assertEqual(self.run_daily(cfg=cfg), 0)
+        with self.assertLogs("inspector.daily", "ERROR") as logs:
+            self.assertEqual(self.run_daily(cfg=cfg), 0)
+        self.assertIn("the guard config must be outside", "\n".join(logs.output))
         self.assertEqual(self.world.count("cc"), 0)
         self.assertIn("提案会话没有运行：config", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {})
@@ -610,7 +616,7 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.world.count("bash"), 0)
         self.assertEqual(self.world.count("cc"), 0)
         self.assertEqual(self.state().attempts, {})
-        self.assertIn("alpha 数据读取失败：OSV", self.posts[0]["text"])
+        self.assertIn("alpha 数据读取失败：CVE 扫描", self.posts[0]["text"])
 
     def test_unreadable_marked_issues_hold_the_repos_proposals(self):
         self.world.fail.add((ALPHA, "marked"))
@@ -618,7 +624,7 @@ class ProposalTests(DailyCase):
         self.run_daily()
         self.assertEqual(self.world.count("cc"), 0)
         self.assertEqual(self.state().attempts, {})
-        self.assertIn("alpha 数据读取失败：proposals", self.posts[0]["text"])
+        self.assertIn("alpha 数据读取失败：提案", self.posts[0]["text"])
 
     def test_daily_cap_defers_the_rest_with_a_note(self):
         cfg = self.make_cfg(limits=Limits(lock_wait_seconds=1, new_proposals_per_day=1))
@@ -653,10 +659,19 @@ class ProposalTests(DailyCase):
             last_seen=ts, status_changed=ts, issue="%s#30" % ALPHA)}))
         self.world.status[(ALPHA, 30)] = labels
 
+    @staticmethod
+    def _edits_body(world, sess):
+        """An update session that folds the advisories in: new body and review."""
+        world.bodies[(ALPHA, 30)] = "Advisories: cve-2099-0001, GHSA-aaaa-bbbb-cccc"
+        world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-12T00:59:00Z")]
+
+    @staticmethod
+    def _only_comments(world, sess):
+        world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-12T00:59:00Z")]
+
     def test_update_starts_from_proposal_then_runs_one_session(self):
-        self._seed_cve_issue([status(("proposal-reviewed",))])
-        self.world.on_session = lambda w, s: w.comments.__setitem__(
-            (ALPHA, 30), [bot_comment(PASS2)])
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.on_session = self._edits_body
         self.run_daily()
         self.assertEqual(self.world.sessions[0]["input"]["action"], "update")
         self.assertEqual(self.world.sessions[0]["input"]["issue"], 30)
@@ -664,11 +679,69 @@ class ProposalTests(DailyCase):
         self.assertEqual(first[1:], (ALPHA, 30, ["proposal"], ["proposal-reviewed"]))
         self.assertEqual(second[1:], (ALPHA, 30, ["proposal-reviewed"], ["proposal"]))
         session_at = next(i for i, c in enumerate(self.world.calls) if c["argv"][0] == "cc")
-        self.assertLess(first[0], session_at)
+        self.assertEqual(first[0], session_at)  # right before the session (len after append)
         self.assertLess(session_at, second[0])
         self.assertEqual(self.state().created_today(NOW, "UTC"), 0)  # updates are not creates
         self.assertEqual(self.state().findings["cve:%s:CVE-2099-0001" % ALPHA].issue,
                          "%s#30" % ALPHA)
+        self.assertIn("→ 提案 <https://github.com/%s/issues/30|#30>（评审通过）" % ALPHA,
+                      self.posts[0]["text"])
+
+    def test_update_that_folds_the_advisories_counts_even_when_the_session_exits_nonzero(self):
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.on_session = self._edits_body
+        self.world.session_rc = 1
+        self.run_daily()
+        self.assertEqual(self.state().findings["cve:%s:CVE-2099-0001" % ALPHA].issue,
+                         "%s#30" % ALPHA)
+        self.assertEqual(self.state().attempts, {})
+
+    def test_update_that_only_comments_folds_nothing_and_is_retried(self):
+        key = "cveissue:" + ALPHA
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-12T00:10:00Z")]
+        self.world.on_session = self._only_comments
+        self.run_daily()
+        self.assertIsNone(self.state().findings["cve:%s:CVE-2099-0001" % ALPHA].issue)
+        self.assertEqual(self.state().attempts, {key: 1})
+        text = self.posts[0]["text"]
+        self.assertIn("alpha 依赖有 1 个高危/严重漏洞 → 提案未更新，明天重试", text)
+        self.assertNotIn("评审通过", text)
+        self.assertNotIn("<https://github.com", text)
+        # begin_update's swap, then apply_review put the label back
+        self.assertEqual([e[3:] for e in self.world.edits],
+                         [(["proposal"], ["proposal-reviewed"]),
+                          (["proposal-reviewed"], ["proposal"])])
+
+    def test_update_that_never_folds_gets_stuck_then_stops(self):
+        key = "cveissue:" + ALPHA
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-12T00:10:00Z")]
+        self.world.on_session = self._only_comments
+        self.run_daily()
+        self.run_daily()
+        self.assertIn("提案两次没更新成，需要你看日志", self.posts[1]["text"])
+        self.assertEqual(self.state().attempts, {key: 2})
+        self.assertEqual(self.world.count("cc"), 2)
+        self.run_daily()
+        self.assertEqual(self.world.count("cc"), 2)
+        self.assertEqual(self.runs()[-1]["stuck"], [key])
+
+    def test_update_target_is_not_also_re_reviewed(self):
+        self._seed_cve_issue(status(("proposal",), edited="2026-12-12T00:58:00Z"))
+        self.world.marked[ALPHA] = [{"number": 30, "author": {"login": "app/example-app"},
+                                     "body": "b\n<!-- inspector-key: cveissue:%s -->" % ALPHA}]
+        self.world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-12T00:55:00Z")]
+        self.world.on_session = self._edits_body
+        self.run_daily()
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
+
+    def test_mint_failure_before_an_update_changes_no_label(self):
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.mint_ok = False
+        self.run_daily()
+        self.assertEqual(self.world.edits, [])
+        self.assertIn("提案会话没有运行：token_mint_failed", self.posts[0]["text"])
 
     def test_update_is_skipped_when_the_issue_changed_after_planning(self):
         self._seed_cve_issue([status(("proposal-reviewed",)),  # sync

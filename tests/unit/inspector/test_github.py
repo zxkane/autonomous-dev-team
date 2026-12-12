@@ -158,6 +158,18 @@ class GitHubTests(unittest.TestCase):
             "gh", "pr", "list", "-R", REPO, "--state", "open", "--author", "app/dependabot",
             "--json", "number,title,url", "--limit", "100"])
 
+    def test_issue_body_command_and_result(self):
+        r = FakeRunner({("gh", "issue", "view"): ok({"body": "text"})})
+        self.assertEqual(GitHub(r).issue_body(REPO, 7), "text")
+        self.assertEqual(r.calls[0]["argv"], [
+            "gh", "issue", "view", "7", "-R", REPO, "--json", "body"])
+        r = FakeRunner({("gh", "issue", "view"): ok({"body": None})})
+        self.assertEqual(GitHub(r).issue_body(REPO, 7), "")
+        r = FakeRunner({("gh", "issue", "view"): Result(1, "", "gone\n")})
+        with self.assertRaises(GhError) as cm:
+            GitHub(r).issue_body(REPO, 7)
+        self.assertEqual(cm.exception.stage, "issue_body")
+
     def test_dependabot_prs_failure_is_gh_error(self):
         r = FakeRunner({("gh", "pr", "list"): Result(1, "", "HTTP 502\n")})
         with self.assertRaises(GhError) as cm:

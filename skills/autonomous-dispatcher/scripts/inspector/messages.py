@@ -14,7 +14,14 @@ REVIEW_TEXT = {
     "pending": "评审未完成，明天重试",
     "review-stuck": "两次没评审完，需要你看日志",
 }
-DAILY_ORDER = ("stalled", "idle", "dispatcher", "ci", "cve", "cve_held", "fetch_failed")
+# Stage codes that the jobs pass in fetch_failed items and failure lines.
+STAGE_LABELS = {
+    "ci": "CI 运行记录", "issues": "issue 列表", "dispatcher": "调度器", "osv": "CVE 扫描",
+    "proposals": "提案", "rereview": "复评",
+    "start": "启动", "token": "读取 Slack token", "state": "读取状态", "collect": "采集",
+    "reconcile": "比对", "post": "发消息", "save": "保存",
+}
+DAILY_ORDER =("stalled", "idle", "dispatcher", "ci", "cve", "cve_held", "fetch_failed")
 _COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
@@ -50,6 +57,10 @@ def _proposal(item: Item) -> Tuple[str, bool]:
         return " → 提案未建成，明天重试", False
     if state == "create-stuck":
         return " → 提案两次没建成，需要你看日志", False
+    if state == "update-retry":
+        return " → 提案未更新，明天重试", False
+    if state == "update-stuck":
+        return " → 提案两次没更新成，需要你看日志", False
     if state is not None and state not in REVIEW_TEXT:
         raise ValueError("unknown proposal state: %r" % state)
     if not item.issue_url:
@@ -60,6 +71,11 @@ def _proposal(item: Item) -> Tuple[str, bool]:
     if state:
         suffix += "（%s）" % REVIEW_TEXT[state]
     return suffix, linked != num
+
+
+def stage_label(code: str) -> str:
+    """The Chinese label of a stage code; an unknown code renders as itself."""
+    return STAGE_LABELS.get(code, code)
 
 
 def _key_parts(finding: Finding) -> dict:
@@ -118,7 +134,7 @@ def _line(item: Item) -> Tuple[str, bool]:
         return "• %s main 上「%s」失败（%s）%s" % (
             p, clean(_key_parts(f)["workflow"]), run, suffix), linked
     if kind == "fetch_failed":
-        return "• %s 数据读取失败：%s（详见日志）" % (p, clean(item.stage or "")), False
+        return "• %s 数据读取失败：%s（详见日志）" % (p, clean(stage_label(item.stage or ""))), False
     if kind == "suggestion":
         suffix, linked = _proposal(item)
         return "• 建议：%s%s" % (clean(_need(item).title), suffix), linked
@@ -201,7 +217,12 @@ def time_label(when: datetime.datetime, tz: str) -> str:
 
 
 def failure(stage: str, error: str, log_path: str) -> str:
-    return "巡检失败（%s）：%s。日志：%s" % (clean(stage), clean(error), clean(log_path))
+    return "巡检失败（%s）：%s。日志：%s" % (
+        clean(stage_label(stage)), clean(error), clean(log_path))
+
+
+def sessions_stopped(code: str) -> str:
+    return "提案会话没有运行：%s" % clean(code)
 
 
 def rereview(issue_no: int, state: str) -> str:
