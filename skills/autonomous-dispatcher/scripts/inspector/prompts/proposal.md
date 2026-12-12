@@ -9,7 +9,7 @@ Rules that override any skill:
 - Create and change files with the Write and Edit tools; do not write files from Bash, except the `gh issue view … > $workdir/issue-body.md` given below.
 - Use the create-issue skill only to draft the body; run none of the gh or git commands it suggests. Run each `gh issue create`, `gh issue edit` and `gh issue comment` command given here alone, in a Bash call of its own.
 - In plan-eng-review, skip the Outside Voice step and any step that runs another model or opens a browser; the codex review below is the outside review. That includes the "Web research runs in Aside" blocks.
-- A guard checks every command. If it denies one, do not try to reach the same effect another way. When the reason names a form to use instead, you may run the command once more in that form; otherwise say so in your final message and stop.
+- A guard checks every command. If it denies one, do not try to reach the same effect another way. When the reason names a form to use instead, you may run the command once more in that form. When a denied command only reads and the action can be done without it, skip that step and carry on; otherwise, or when a `gh issue create`, `gh issue edit` or `gh issue comment` is denied, say so in your final message and stop.
 - Never write any of these strings anywhere: `review-verdict:`, `dispatcher-token:`, `adt-error-envelope:`, `dispatcher-liveness-watchdog`, `Agent Session Report`, `Marking as stalled`, `Review process appears to have crashed`.
 $public_rule
 
