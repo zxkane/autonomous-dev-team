@@ -1,0 +1,173 @@
+# Pipeline Inspector
+
+The inspector is a small stdlib-only Python program (`skills/autonomous-dispatcher/scripts/inspector/`, entry point `run.py`) that watches the projects an autonomous pipeline serves, reports to a Slack channel and, where it finds something worth doing, files a reviewed proposal as a GitHub issue. It does not change the pipeline. The dispatcher never reads the labels the inspector uses (see [Label flow](#label-flow)).
+
+It has three jobs:
+
+| Job | Runs on | What it does |
+|---|---|---|
+| `daily` | the inspector host | Collects CI failures, stalled issues, idle projects, dispatcher health and known vulnerabilities (OSV scan); reconciles them with its ledger; posts one Slack report; asks a model session to open a `proposal` issue for each finding that deserves one. |
+| `weekly` | the inspector host | Closes proposals nobody answered for `limits.proposal_expiry_days`, collects a week of pipeline metrics, has a model session write the report from them, posts it, and files up to `limits.weekly_suggestions` suggestions through the same proposal flow. |
+| `watchdog` | a second host | Checks over AWS SSM that the daily job's `last-success` file on the inspector host is fresh, and alerts the Slack channel when it is stale, missing or unreachable. |
+
+A model session only ever runs inside a proposal session or the weekly report session. Everything else is collected deterministically.
+
+## Install
+
+Run on the inspector host, from the checkout that cron should use (see [Updating](#updating)):
+
+```bash
+# Pinned OSV-Scanner, checksum-verified (default destination: ~/.local/bin).
+bash skills/autonomous-dispatcher/scripts/install-osv-scanner.sh
+
+cp skills/autonomous-dispatcher/scripts/inspector/inspector.example.json ~/.config/adt-inspector/inspector.json
+# edit it: see the configuration table below
+
+bash skills/autonomous-dispatcher/scripts/install-inspector-timer.sh \
+  --job daily  --schedule "0 1 * * *"  --config ~/.config/adt-inspector/inspector.json
+bash skills/autonomous-dispatcher/scripts/install-inspector-timer.sh \
+  --job weekly --schedule "30 1 * * 1" --config ~/.config/adt-inspector/inspector.json
+```
+
+On the second host (a checkout and a config that carries the `slack` and `watchdog` keys; the other keys may be left out):
+
+```bash
+bash skills/autonomous-dispatcher/scripts/install-inspector-timer.sh \
+  --job watchdog --schedule "0 * * * *" --config ~/.config/adt-inspector/inspector.json
+```
+
+`install-inspector-timer.sh` adds or replaces one line in the current user's crontab, marked `# adt-inspector:<job>`:
+
+```
+<schedule> PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin '<python3>' -I '<run.py>' <job> --config '<config>' >> '<state_dir>/logs/cron.log' 2>&1 # adt-inspector:<job>
+```
+
+- **Time zone.** cron reads the schedule in the host's local time zone. The inspector host runs in UTC, so the schedules above are 01:00 UTC daily and 01:30 UTC on Mondays. A host in another zone needs its schedule converted.
+- **Validation.** The schedule must be exactly five fields of digits, `*`, `/`, `,` and `-` (so `@daily` is refused). The job must be one of the three. The config must exist and pass `run.py config-check --job <job>`; its output is the state directory, whose `logs` directory the installer creates with mode 700. Paths containing a newline, `%` or a single quote are refused. Any failure exits 1 and leaves the crontab unchanged.
+- **Other lines are never touched.** The installer replaces only a line ending in exactly ` # adt-inspector:<job>`. If `crontab -l` fails for any reason other than "no crontab", it stops: treating that as an empty table would overwrite the user's other entries.
+- **Uninstall.** `install-inspector-timer.sh --job <job> --uninstall` removes that job's line only.
+- **Not rotated.** `cron.log` and the job logs (see [Logs and state](#logs-and-state)) are not rotated. Every job also logs to stderr, so `cron.log` repeats the job log lines and also keeps any crash output from before logging starts.
+
+## Configuration
+
+A JSON file; `~` is expanded in every path key. Unknown keys are rejected. `inspector.example.json` is the template. "Needed by" lists the jobs that refuse to start without the key (`run.py config-check --job <job>` reports what is missing; "all" means daily, weekly and watchdog).
+
+| Key | Type | Default | Needed by |
+|---|---|---|---|
+| `timezone` | string | `UTC` | none (zone name for the dates in reports and for the daily proposal count) |
+| `state_dir` | path | `~/.local/state/pa-inspector` | daily, weekly |
+| `osv_binary` | path | empty | daily |
+| `slack.channel` | string | empty | all |
+| `slack.token_ssm_parameter` | string | empty | all (SSM SecureString holding the bot token) |
+| `slack.token_ssm_region` | string | empty | all |
+| `model.launcher` | list of strings | empty | daily, weekly (argv prefix that starts Claude Code) |
+| `model.model` | string | empty | daily, weekly |
+| `model.cc_project` | string | empty | none (exported to the launcher as `CC_PROJECT`) |
+| `session_app.app_id` | string | empty | daily, weekly |
+| `session_app.pem_path` | path | empty | daily, weekly |
+| `session_app.login` | string | empty | daily, weekly (the app's bot login) |
+| `session_app.token_script` | path | empty | daily, weekly (mints per-repo installation tokens) |
+| `trusted_authors` | list of strings | empty | daily, weekly (only text from these logins is read) |
+| `deny_patterns` | list of strings | empty | none (regexes the guard refuses in writes to public repos) |
+| `extra_write_dirs` | list of paths | empty | none (extra directories a session may write) |
+| `pipeline_repo.repo` | string | empty | daily, weekly |
+| `pipeline_repo.public` | bool | `true` | none |
+| `projects` | list of objects | empty | daily, weekly (at least one) |
+| `host.disk_paths` | list of paths | empty | none (weekly: disk usage numbers) |
+| `host.state_glob` | path glob | empty | none (weekly: count of pipeline state directories) |
+| `watchdog.target_instance_id` | string | empty | watchdog |
+| `watchdog.target_region` | string | empty | watchdog |
+| `watchdog.last_success_path` | absolute path | empty | watchdog (on the inspector host; never expanded locally) |
+| `watchdog.target_label` | string | empty | watchdog (name shown in the alert) |
+| `watchdog.stale_hours` | int | `26` | none (`run.py watchdog --stale-hours` overrides it) |
+| `watchdog.realert_hours` | int | `72` | none |
+
+Each entry of `projects`:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `id` | string | required | Short name; unique. |
+| `repo` | string | required | `owner/name`; unique. |
+| `public` | bool | required | A public repo's issues and comments never name private projects. |
+| `local_dir` | path | required | Local checkout of the project; the weekly job lists its git worktrees. |
+| `tick_log` | path | required | The project's dispatcher tick log, read by the daily dispatcher check. |
+| `cron_marker` | string | required | Text that must appear in an active line of the host's crontab for the project's dispatcher; if none does, the daily report flags a missing dispatcher cron entry. |
+| `metrics_path` | path | none | The project's pipeline metrics log, read by the weekly job. |
+| `exclude_head_prefixes` | list of strings | empty | Merged pull requests whose head branch starts with one of these are not counted as development work in the weekly numbers. |
+
+`limits` (every key optional; the file may hold `{}`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `new_proposals_per_day` | `3` | Cap on proposals created per local day; the rest are deferred. |
+| `idle_hours` | `6` | An open issue in a pipeline state with no issue or linked pull request activity for this long is reported idle. |
+| `tick_fresh_minutes` | `15` | A dispatcher tick log whose last write or last completed tick is older than this is reported stale. |
+| `proposal_expiry_days` | `14` | The weekly job closes an unanswered proposal after this long. |
+| `cve_reraise_days` | `30` | A declined or expired vulnerability finding is raised again after this long. |
+| `root_message_lines` | `10` | Longest Slack root message; the rest goes to the thread. |
+| `weekly_suggestions` | `3` | Most suggestions the weekly report may make. |
+| `weekly_window_days` | `7` | Days of metrics the weekly report covers. |
+| `session_timeout_seconds` | `1800` | Time limit of one model session. |
+| `lock_wait_seconds` | `7200` | How long a job waits for the state lock before exiting with 75. |
+| `retry_limit` | `2` | Failed attempts at one proposal before it is reported stuck. |
+
+## Label flow
+
+Two labels are used before the pipeline sees an issue. The dispatcher reads neither; only an issue labeled `autonomous` enters the pipeline ([`state-machine.md`](state-machine.md#pre-pipeline-proposal-labels-inspector)).
+
+1. A model session opens the issue with `proposal`, under the session App's identity. The body ends with a hidden `inspector-key` marker that ties it to the finding.
+2. The session reviews its own plan (plan review and a second opinion) and records the result in an `inspector-review` marker comment. After a passing review, the inspector itself, using the host's `gh`, swaps `proposal` for `proposal-reviewed`. Two failed rounds are reported as "needs a decision" and the label stays.
+3. The Slack report links the issue. The owner answers there. **OK**: the owner replaces `proposal-reviewed` with `autonomous` in one edit; this is the existing `maintainer-apply` transition, and the pipeline takes over. **Change request**: the issue goes back to `proposal` (the next daily run also folds new findings into an open proposal this way), and the next run reviews the new body again. **不做 (decline)**: the owner closes the issue as "not planned"; the finding is recorded as declined.
+4. A proposal nobody answers for `limits.proposal_expiry_days` (14) is closed by the weekly job with an explanatory comment. Reopening it and relabeling `proposal` revives it.
+
+Closing as completed releases the ledger entry; a declined or expired vulnerability finding is raised again after `limits.cve_reraise_days`.
+
+## Security boundary
+
+- **Not a sandbox.** The guard (`guard.py`, a PreToolUse hook passed to every session through `--settings`) stops model mistakes. A session can read whatever the inspector's operating system user can read. The real boundary is trusted input plus a per-repository, issues-only token.
+- **Tokens.** A session gets a GitHub App installation token for the single repository it works on, limited to issues write and metadata read. That token cannot read repository contents (HTTP 403), so a session can only file and edit issues and comments. The weekly report session gets no GitHub token.
+- **Guard rules.** The guard refuses file writes outside the session's work directory and `extra_write_dirs`. A `gh issue create`, `comment` or `edit` call is checked against the session's own repository and the allowed label (`proposal`), may run only a few other commands in the same call, and may post no GitHub token or other credential shape. Any text written to GitHub is refused if it contains a marker the dispatcher reads as its own record (`review-verdict:`, `dispatcher-token:`, `adt-error-envelope:` and similar). In writes to public repositories it also refuses private project names, `deny_patterns` and the usual identifier shapes (account, instance and channel IDs, e-mail addresses). What the guard cannot judge statically it denies.
+- **Private sources.** Private repositories are processed first, and before the first public session the inspector deletes their source, the earlier sessions' work directories and their guard configs. If it cannot, the run stops.
+- **Input.** Only text written by `trusted_authors` is read, and the weekly job reads it only as tokens (verdict values, causes, error codes).
+
+## Identities
+
+- **Sessions** act as the GitHub App (`session_app`), with a token minted per repository.
+- **The inspector program** uses the host's own authenticated `gh` for everything it does itself: reading CI and issues, swapping `proposal` for `proposal-reviewed`, closing expired proposals, downloading source.
+- Slack posts use the bot token read from the SSM SecureString named by `slack.token_ssm_parameter`; the host's AWS identity needs `ssm:GetParameter` on it. The watchdog's host also needs permission to run a shell command on the target instance through SSM. Tokens are masked in every log line.
+
+## GitHub only
+
+The inspector calls `gh` directly. It does not go through the issue-tracker or code-host provider seam ([`provider-spec.md`](provider-spec.md)), and does not support GitLab or Asana projects.
+
+## Logs and state
+
+Everything lives under `state_dir` (mode 700):
+
+| Path | Content |
+|---|---|
+| `logs/daily.log`, `logs/weekly.log`, `logs/watchdog.log` | Each job's log. Not written by `--dry-run`. |
+| `logs/cron.log` | cron's stdout and stderr (written by the crontab line). |
+| `state.json` | The findings ledger, counters and per-key attempt counts. |
+| `runs.jsonl` | One line per run: job, outcome and counts. |
+| `last-success` | Written when a daily run completes; its modification time is what the watchdog reads. |
+| `lock` | Held for the whole of a daily or weekly run; a second run waits `limits.lock_wait_seconds`. |
+| `watchdog.json` | The watchdog's alert state (second host), so one situation is alerted once. |
+| `work/<stamp>/` | Per-run scratch (session directories, guard configs, downloaded source); pruned after 7 days. |
+
+`--dry-run` collects and prints what the job would do. It posts nothing, writes no state or log file and starts no model session.
+
+## Updating
+
+Pull the checkout that the cron line points at. The line stores absolute paths and the code is read on every run, so nothing needs reinstalling unless a path changes (moved checkout, new config path, new python3), in which case run the installer again; it replaces the line.
+
+## Verified host prerequisites
+
+Checked on the session host before the design was fixed:
+
+- The model launcher must work from cron's minimal environment: only `HOME`, `USER`, `LOGNAME`, `SHELL` and `PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin`.
+- Claude Code enforces PreToolUse hooks given with `--settings` even under `--permission-mode bypassPermissions`; the deny reason reaches the model.
+- `codex exec` needs `--skip-git-repo-check` when the session's working directory is not a git repository.
+- The create-issue and plan-eng-review skills complete unattended in `-p` mode when the prompt says nobody can answer and to take each recommended option (about 1 and 5 minutes).
+- GitHub App installation tokens requested with `{"issues":"write","metadata":"read"}` cannot read repository contents, so a session holding one can only file and edit issues and comments.
+- Verified with `gh` 2.101.0 and Python 3.14 on the session host; the code targets Python 3.10+.
