@@ -209,6 +209,25 @@ class BookkeepingTests(unittest.TestCase):
         self.assertEqual(proposals.in_body([a, b, c], "Fixes cve-2099-7 and GHSA-3"), [b, c])
         self.assertEqual(proposals.in_body([a, b], ""), [])
 
+    def test_in_body_matches_whole_ids_only(self):
+        # P24: as a substring, CVE-2026-1000 is in a body that names only
+        # CVE-2026-10001; that advisory would be attached and never added.
+        short = cve(REPO, 1, ids=["CVE-2026-1000"])
+        for body in ("Fixes CVE-2026-10001.", "cve-2026-10001", "XCVE-2026-1000",
+                     "CVE-2026-1000a", "CVE-2026-10009 and 1CVE-2026-1000"):
+            with self.subTest(body=body):
+                self.assertEqual(proposals.in_body([short], body), [])
+        for body in ("Fixes (CVE-2026-1000).", "CVE-2026-1000, CVE-2026-10001",
+                     "Fixes:\nCVE-2026-1000\nand more", "Fixes CVE-2026-1000",
+                     "_CVE-2026-1000_", "（CVE-2026-1000）"):
+            with self.subTest(body=body):
+                self.assertEqual(proposals.in_body([short], body), [short])
+        ghsa = cve(REPO, 2, ids=["GHSA-ABCD-efgh-1234"])
+        self.assertEqual(proposals.in_body([ghsa], "see ghsa-abcd-efgh-1234 here"), [ghsa])
+        self.assertEqual(proposals.in_body([ghsa], "see GHSA-ABCD-EFGH-12345"), [])
+        # an empty ID names nothing, even where a boundary is
+        self.assertEqual(proposals.in_body([cve(REPO, 3, ids=[""])], "Fixes nothing."), [])
+
     def test_record_created_for_ci_action(self):
         f = ci(REPO)
         st = state_with(f)

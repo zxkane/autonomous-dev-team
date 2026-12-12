@@ -67,11 +67,20 @@ def _ensure_record(state: State, key: str, kind: str, findings: List[Finding], r
     return rec
 
 
+def _names(body: str, advisory_id: str) -> bool:
+    """True when `body` names `advisory_id` as a whole token: in any case, with
+    no ASCII letter or digit right before or after it. An empty ID names nothing."""
+    if not advisory_id:
+        return False
+    pattern = r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(advisory_id)
+    return re.search(pattern, body, re.IGNORECASE | re.ASCII) is not None
+
+
 def in_body(findings: List[Finding], body: str) -> List[Finding]:
-    """The findings with at least one advisory ID in `body`, compared
-    case-blind: the ones an issue with that body proposes."""
-    text = body.lower()
-    return [f for f in findings if any(i.lower() in text for i in f.ids)]
+    """The findings with at least one advisory ID in `body` (see _names), so
+    that CVE-2026-10001 does not name CVE-2026-1000: the ones an issue with
+    that body proposes."""
+    return [f for f in findings if any(_names(body, i) for i in f.ids)]
 
 
 def _fold(state: State, findings: List[Finding], ref: str) -> None:
