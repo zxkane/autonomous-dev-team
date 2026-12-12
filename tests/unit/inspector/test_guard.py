@@ -1653,13 +1653,13 @@ class RunTimeWordTests(GuardCase):
             "a=(x)$(%s)" % MERGE,
             "declare a=(x)y %s" % MERGE,
         ])
-        # After coproc NAME and function NAME, bash reads reserved words among
-        # the elements and rejects them; elsewhere the guard reads no array.
+        # After coproc NAME and function NAME the guard reads no array, as
+        # anywhere else where the word is no assignment of the command.
         self.denied_for("may only start a command", [
-            "coproc c a=(if)" + heredoc,
-            "coproc declare a=(then)" + heredoc,
+            "coproc c a=(x)" + heredoc,
+            "coproc declare a=(x)" + heredoc,
             "coproc c x=1 a=(x)",
-            "function f a=(fi)" + heredoc,
+            "function f a=(x)" + heredoc,
             "echo a=(x)",
             "builtin declare a=(x)",
             "command declare a=(x)",
@@ -1677,6 +1677,112 @@ class RunTimeWordTests(GuardCase):
             ("echo $(a=(x\ny))", True),
             ("declare -A m=([0]=x [1]=y)", True),
             ("a[0]=x; a+=(y)", True),
+        ])
+
+    def test_array_elements_are_no_reserved_words(self):
+        # R32.1: bash reads the elements of NAME=(...) with its normal lexer,
+        # and the tokens before the assignment decide which unquoted reserved
+        # words it reads as such there. The array reader rejects such a word,
+        # discards the rest of the line and runs the next line, in bash -c and
+        # in eval. So an unquoted reserved word is no element, wherever the
+        # array is. Each command of the first three lists ran the stub in bash
+        # 5.1.16 or 5.3.9 (round-3 re-review and the probes of fix round 4).
+        heredoc = " <<EOF\n%s\nEOF" % MERGE
+        quote = " '\n%s\n'" % MERGE
+        reason = "as an unquoted element of an array assignment NAME=(...) can make bash discard"
+        # { as the first element read after a function header: both versions.
+        self.denied_for(reason, [
+            "f() a=({)" + heredoc,
+            "f ()\na=({)" + heredoc,
+            "f()\na=({)" + heredoc,
+            "f() #c\na=({)" + heredoc,
+            "function f\na=({)" + quote,
+            "function f #c\na=({)" + heredoc,
+            "function f() a=({)" + heredoc,
+            "function f ()\na=({)" + heredoc,
+            "x() a=({)" + heredoc,
+            "a.b() a=({)" + heredoc,
+            "f() a+=({) <<EOF\ngit push\nEOF",
+            "f() a[0]=({)" + heredoc,
+            "f() a=({ x\n%s\n)" % MERGE,
+            "f() a=(\n{)" + heredoc,
+            "f() a=(#c\n{)" + heredoc,
+            "bash -c 'f() a=({) <<EOF\n%s\nEOF'" % MERGE,
+            "eval 'f() a=({) <<EOF\n%s\nEOF'" % MERGE,
+            "if :; then f() a=({)" + heredoc,
+            "g() { f() a=({)" + heredoc,
+            # a header whose body holds no word leaves bash waiting for the {
+            "f() ((1)); a=({)" + heredoc,
+            "f() ((1))\na=({)" + heredoc,
+            "f() ( a=({) )" + heredoc,
+            "f() ((1)); g() ((1)); a=({)" + heredoc,
+            "function f ( a=({) )" + heredoc,
+            # in a UTF-8 locale an element that ends in a multibyte character
+            # (here e with an acute accent) does not end that wait either
+            "f() a=(%s {)" % chr(233) + heredoc,
+            # inside a substitution: bash 5.3.9 only
+            "echo $(f() a=({))" + heredoc,
+            "cat <(f() a=({))" + heredoc,
+            "echo \"$(f() a=({))\"" + quote,
+            ": >(f() a=({))" + heredoc,
+        ])
+        # in while a for, select or case header waits for it: bash 5.1.16 only.
+        self.denied_for(reason, [
+            "for x; a=(in)" + heredoc,
+            "for x\na=(in)" + heredoc,
+            "for x #c\na=(in)" + heredoc,
+            "select x; a=(in)" + heredoc,
+            "select x\na=(in)" + quote,
+            "case x\na=(in)" + heredoc,
+            "for x; a=(x in y\n%s\n)" % MERGE,
+            "if :; then for x; a=(in)" + heredoc,
+            "f() { for x; a=(in)" + heredoc,
+            "for x; a=(x in)" + heredoc,
+            "for x; a+=(in)" + heredoc,
+            "for x; a[0]=(in)" + heredoc,
+            "for x; a=(in) <<-EOF\n%s\nEOF" % MERGE,
+            "for x; a=(in) \"\n%s\n\"" % MERGE,
+            # after a brace group as the loop's body, bash 5.1.16 still waits
+            "for x; { :; }; a=(in)" + heredoc,
+            "for x; { :; }\na=(x in)" + heredoc,
+            "for x; { :; }; declare a=(in)" + heredoc,
+            "select x; { :; }; echo; a=(in)" + heredoc,
+        ])
+        # Any reserved word two tokens after coproc or function: both versions
+        # (the last one bash 5.3.9 only).
+        self.denied_for(reason, [
+            "coproc ( a=(if) )" + heredoc,
+            "coproc ( a=(x done) )" + quote,
+            "time coproc ( a=(then) )" + heredoc,
+            "coproc c a=(if)" + heredoc,
+            "coproc declare a=(then)" + heredoc,
+            "function f a=(fi)" + heredoc,
+            "coproc ((1)) a=(fi)" + heredoc,
+        ])
+        words = ("!", "[[", "]]", "{", "}", "case", "coproc", "do", "done", "elif", "else",
+                 "esac", "fi", "for", "function", "if", "in", "select", "then", "time",
+                 "until", "while")
+        forms = ("a=(%s)", "a=(x %s)", "a=(%s x)", "a+=(x %s y)", "a[0]=(%s)", "a=(\n%s\n)",
+                 "a=(#c\n%s)", "a=(x\\\n %s)", "a=(\\\n%s)", "a=(x %s\\\n )",
+                 "declare -a a=(x %s)", "export a=(%s)", "f() { local a=(x %s); }",
+                 "readonly a=(%s x)", "time a=(%s)", "! a=(x %s)", "x=1 a=(%s)",
+                 "if a=(%s); then :; fi", "{ a=(x %s); }", "a=(x) b=(%s)",
+                 "echo $(a=(%s))", "cat <(a=(x %s))", "echo \"$(a=(%s x))\"", ": >(a=(%s))",
+                 "echo `a=(x %s)`", "bash -c 'a=(%s)'", "eval 'a=(x %s)'")
+        for word in words:
+            self.denied_for("the reserved word %s as an unquoted element" % word,
+                            [form % word for form in forms])
+        # Quoted, the word is a plain element, and so is a longer word.
+        self.check([
+            ("f() a=('{')" + heredoc, True),  # the re-review's controls: nothing ran
+            ("for x; a=('in')" + heredoc, True),
+            ("a=('{' \"}\" \\! 'in' \"do\" i\\f '[[' \\]\\] \"\"fi)", True),
+            ("a=({} {x} x{ }x !x x! in.txt out/in done1 un-do {a,b} if=1 [0]=in in= $in)", True),
+            ("a=(-p -- x); time a=(-p --); time -p a=(--)", True),
+            ("for x in in out; do a=(x \"$x\" 'in'); done", True),
+            ("case x in in) a=(x 'in');; esac", True),
+            ("dirs=('in' out); echo \"${dirs[@]}\"", True),
+            ("a=(x #in\n y) # a=(in)", True),
         ])
 
     def test_export_a_reads_values_as_lists(self):

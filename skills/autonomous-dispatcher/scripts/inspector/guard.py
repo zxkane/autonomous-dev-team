@@ -7,14 +7,16 @@ variable's value runs when bash evaluates the value as a number (`$((x))`,
 `[[ $x -eq 0 ]]`, with x holding `a[$(...)]`): as with scripts, the guard
 judged the assignment as data. Aliases and functions that the session host's
 `~/.bashrc` defines reach the session through Claude Code's shell snapshot;
-the guard judges the names as written. So it does where a PATH entry or a
-symbolic link that the session creates makes a name run another program. Git
-is not followed either, like an interpreter: a repository that the session
-writes carries its own configuration and hooks, so the guard judges git by its
-subcommand and by the options and variables that configure it, not by the
-programs that its configuration, hooks or options such as `--upload-pack`,
-`grep -O` and `rebase --exec` run (R30.1). The real boundary is trusted input
-plus a per-repository, issues-only token.
+the guard judges the names as written, also where bash expands an alias among
+the elements of NAME=(...) (while the command holds only redirections, and
+two tokens after coproc, as in `coproc ( a=(...) )`). So it does where a PATH
+entry or a symbolic link that the session creates makes a name run another
+program. Git is not followed either, like an interpreter: a repository that
+the session writes carries its own configuration and hooks, so the guard
+judges git by its subcommand and by the options and variables that configure
+it, not by the programs that its configuration, hooks or options such as
+`--upload-pack`, `grep -O` and `rebase --exec` run (R30.1). The real boundary
+is trusted input plus a per-repository, issues-only token.
 Whatever the guard cannot judge statically it denies, with a reason the model
 can act on.
 
@@ -49,6 +51,10 @@ A Bash command is judged in four steps:
    assignment NAME=(...) it accepts only words, blanks, newlines (as blanks)
    and comments, and a blank or an operator right after the `)`: at any other
    token bash discards the rest of the line and runs the next line (R31.1).
+   An unquoted reserved word (`{`, `in`, `if`, ...) is such a token wherever
+   the tokens before the assignment make bash read it as one (after a
+   function header, a for, select or case header, or coproc), so it is no
+   element at any place (R32.1).
 2. `shlex` splits the flattened text into words and operators.
 3. `_segments` cuts the words into simple commands at the separators and sets
    redirections aside with their targets. It marks the words that bash reads
@@ -217,6 +223,17 @@ _ARRAY_FOLLOW = frozenset(("", " ", "\t", "\n", ";", "&", "|", ")", "<", ">"))
 # A backslash before one of these inside NAME=(...) is read differently by
 # bash 5.1 and 5.3 inside $(...), <(...) and >(...) (R31.1).
 _ARRAY_ESCAPED = frozenset(" \t;&|<>()")
+# bash's reserved words (word_token_alist in parse.y). bash reads the elements
+# of NAME=(...) with its normal lexer, and the tokens before the assignment
+# decide which of these words it reads as reserved there; its array reader
+# rejects such a word (R32.1). A word is one of them only unquoted and whole:
+# it ends at a blank, an operator or the end, after any line continuations;
+# <( and >( go on with the word.
+_RESERVED_WORDS = ("!", "[[", "]]", "{", "}", "case", "coproc", "do", "done", "elif", "else",
+                   "esac", "fi", "for", "function", "if", "in", "select", "then", "time",
+                   "until", "while")
+_RESERVED_ELEMENT = re.compile("(%s)" % "|".join(re.escape(word) for word in _RESERVED_WORDS)
+                               + r"(?:\\\n)*(?=[ \t\n;&|()]|[<>](?!\()|\Z)")
 _TILDE_WORD = re.compile(r"~[^/]*")  # ~, ~+, ~- or ~USER: a directory known at run time
 _ENVIRON = re.compile(r"environb?(?![a-z])", re.IGNORECASE)
 _GLOB = re.compile(r"[*?\[]")
@@ -396,6 +413,10 @@ _QUOTED_COMPOUND = ("%s reads a quoted value that starts with ( again as a list,
 _ARRAY_TOKEN = ("the %s inside an array assignment NAME=(...) makes bash discard the rest of "
                 "the line and run the next line; write the elements as plain words (quote an "
                 "operator character), or assign them one at a time, as in a[0]=x")
+_ARRAY_RESERVED = ("the reserved word %s as an unquoted element of an array assignment "
+                   "NAME=(...) can make bash discard the rest of the line and run the next "
+                   "line; quote it, as in '%s', or assign the elements one at a time, as in "
+                   "a[0]=x")
 _ARRAY_ESCAPE = ("a backslash before a blank or one of ; & | < > ( ) inside an array "
                  "assignment NAME=(...) is read differently by bash 5.1 and 5.3; write the "
                  "elements as plain words in single quotes, or assign them one at a time")
@@ -730,6 +751,7 @@ class _Scanner:
     Inside an array assignment NAME=(...) (`array`) bash reads only words,
     blanks, newlines and comments; `_array_char` denies anything else, since
     bash discards the rest of the line there and runs the next one (R31.1).
+    That includes an unquoted reserved word as an element (R32.1).
     """
 
     def __init__(self, text, start=0, in_subst=False, memo=None):
@@ -851,9 +873,17 @@ class _Scanner:
         reads differently there inside $(...). A newline is a blank there, not
         a `;`. A ) ends the elements; a word that goes on right after it makes
         the whole word a plain string assignment, which runs the next words as
-        a command. Returns True when c was read here."""
+        a command. An element that is an unquoted reserved word is denied too:
+        the tokens before the assignment decide whether bash reads it as one
+        (`{` after a function header, `in` in bash 5.1 while a for, select or
+        case header waits for it, nearly all of them two tokens after coproc
+        or function), and the reader rejects a reserved word like any other
+        token (R32.1). Returns True when c was read here."""
         s, i = self.s, self.i
         nxt = s[i + 1:i + 2]
+        reserved = self._word_start(_WORD_ENDS) and _RESERVED_ELEMENT.match(s, i)
+        if reserved:
+            raise _Deny(_ARRAY_RESERVED % (reserved.group(1), reserved.group(1)))
         if c == ")":
             if nxt not in _ARRAY_FOLLOW or (nxt in ("<", ">") and s.startswith("(", i + 2)):
                 raise _Deny(_ARRAY_END)
@@ -1381,7 +1411,7 @@ def _segments(tokens):
             if is_op and text == ")":
                 outer.arrays.append(current)
                 current, outer = outer, None
-            elif not is_op or text in ("{", "}", "!"):
+            elif not is_op or text in ("{", "}", "!"):  # only with an empty quote, as in {""
                 current.subscript = current.subscript or _code_subscript(text, token)
                 current.words.append(text)
                 current.reserved.append(False)
@@ -1438,13 +1468,18 @@ def _segments(tokens):
 
 def _assignment_position(words):
     """True when NAME=( after these words of a simple command is read as an
-    array assignment whose elements are plain words: after keywords, other
-    assignments, time, time -p and coproc, and among the operands of export,
-    declare, typeset, local and readonly (R31.1). Where bash reads no array,
-    the ( is a syntax error, or after `function NAME=` a function. After
-    `coproc NAME` and `function NAME`, bash reads reserved words among the
-    elements and rejects them, so False is returned there too, as for
-    `builtin declare`, eval, alias and let, which the guard does not follow."""
+    array assignment of that command: after keywords, other assignments,
+    time, time -p and coproc, and among the operands of export, declare,
+    typeset, local and readonly (R31.1). Where bash reads no array, the ( is
+    a syntax error, or after `function NAME=` a function. After `coproc NAME`
+    and `function NAME` the word is an argument or a syntax error, so False
+    is returned there too, as for `builtin declare`, eval, alias and let,
+    which the guard does not follow. True does not say that bash reads every
+    element as a plain word: the tokens before the assignment, also those of
+    earlier commands (a function header, a for, select or case header,
+    coproc), decide which reserved words it reads among the elements, so the
+    scanner refuses every unquoted reserved word there (`_array_char`,
+    R32.1)."""
     k = 0
     while k < len(words):
         word = words[k]
