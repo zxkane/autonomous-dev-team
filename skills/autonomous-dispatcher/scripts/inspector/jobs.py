@@ -1,13 +1,42 @@
-"""What the daily and the weekly job share: run logs and work directories."""
+"""What the jobs share: run logs, work directories, error text, JSON files."""
+import contextlib
 import datetime
+import json
 import logging
 import os
 import shutil
+import tempfile
 
 from . import slack
 
 WORK_KEEP = datetime.timedelta(days=7)
 WORK_STAMP = "%Y%m%dT%H%M%SZ"
+ERROR_MAX = 200
+
+
+def short_text(text: str) -> str:
+    """`text` with registered secrets masked, cut to ERROR_MAX characters."""
+    return slack.redact(text)[:ERROR_MAX]
+
+
+def error_text(exc: BaseException) -> str:
+    return short_text(str(exc) or type(exc).__name__)
+
+
+def write_json(path: str, data) -> None:
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=os.path.basename(path) + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            json.dump(data, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def log_path(cfg, log_file: str) -> str:

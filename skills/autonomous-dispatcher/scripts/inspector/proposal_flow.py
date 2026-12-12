@@ -6,7 +6,6 @@ record the outcome. The flow also keeps the order that protects private
 source (private repos first, then a purge before the first public session),
 so the two jobs cannot drift apart on those rules.
 """
-import contextlib
 import dataclasses
 import datetime
 import json
@@ -17,8 +16,9 @@ import shutil
 import tempfile
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import osv, proposals, session, slack
+from . import osv, proposals, session
 from .github import GhError, GitHub
+from .jobs import error_text, write_json
 from .messages import Item
 from .model import Finding
 from .runner import Deps
@@ -26,36 +26,15 @@ from .state import State
 
 logger = logging.getLogger("inspector.proposal_flow")
 
-ERROR_MAX = 200
 SESSION_LABELS = ["proposal"]
 # R5 states that have no proposal to link
 NO_LINK_CODES = ("create-retry", "create-stuck", "create-failed", "update-retry",
                  "update-stuck", "deferred")
 
 
-def error_text(exc: BaseException) -> str:
-    return slack.redact(str(exc) or type(exc).__name__)[:ERROR_MAX]
-
-
 def inside(path: str, directory: str) -> bool:
     path, directory = os.path.realpath(path), os.path.realpath(directory)
     return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)
-
-
-def write_json(path: str, data) -> None:
-    directory = os.path.dirname(path)
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=os.path.basename(path) + ".")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            os.fchmod(fh.fileno(), 0o600)
-            json.dump(data, fh, indent=1, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
 
 
 def issue_number(ref: Optional[str]) -> Optional[int]:

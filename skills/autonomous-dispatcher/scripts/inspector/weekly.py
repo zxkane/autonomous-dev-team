@@ -27,8 +27,9 @@ from .cli import EXIT_FAILURE, EXIT_LOCK_TIMEOUT, EXIT_OK
 from .github import GhError, GitHub, normalize_login, parse_time
 from .messages import Item
 from .model import LEDGER_KINDS, Finding
-from .proposal_flow import (Outcome, ProposalRunner, error_text, issue_number, make_item,
-                            private_patterns, write_json)
+from .jobs import error_text, write_json
+from .proposal_flow import (Outcome, ProposalRunner, issue_number, make_item,
+                            private_patterns)
 from .runner import Deps
 from .state import RUNS_FILE, LockTimeout, State, StateStore
 

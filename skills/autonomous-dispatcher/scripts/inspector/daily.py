@@ -19,8 +19,8 @@ from .cli import EXIT_FAILURE, EXIT_LOCK_TIMEOUT, EXIT_OK
 from .github import GhError, GitHub
 from .messages import Item
 from .model import Finding, Project
-from .proposal_flow import (Outcome, ProposalRunner, error_text, issue_number, make_item,
-                            write_json)
+from .jobs import error_text, write_json
+from .proposal_flow import Outcome, ProposalRunner, issue_number, make_item
 from .runner import Deps
 from .state import LockTimeout, Record, State, StateStore
 
