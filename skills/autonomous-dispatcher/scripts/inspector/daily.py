@@ -360,13 +360,27 @@ class _Run:
             except GhError as exc:
                 logger.warning("%s: cannot look for re-reviews: %s", project.id, _error_text(exc))
                 out.failed.append(Item("fetch_failed", project.id, stage="rereview"))
+        # Private repos first; before the first public session starts, the
+        # private source trees are deleted, so a public session cannot read them.
+        public = set(self._public_repos())
+        todo.sort(key=lambda a: a.repo in public)  # stable within each group
+        purged = False
         for index, action in enumerate(todo):
+            if action.repo in public and not purged:
+                purged = True
+                self._purge_private_sources(public)
             try:
                 self._act(action, index)
             except _RunWide as exc:
                 out.session_error = str(exc)
                 logger.error("proposal sessions stopped: %s", exc)
                 break
+
+    def _purge_private_sources(self, public: Set[str]) -> None:
+        for project in self.cfg.projects:
+            if project.repo not in public:
+                shutil.rmtree(os.path.join(self.work, project.id), ignore_errors=True)
+                self.code_dirs.pop(project.repo, None)
 
     def _cve_labels(self, propose: List[Finding],
                     marked: Dict[str, Dict[str, int]]) -> Dict[str, List[str]]:

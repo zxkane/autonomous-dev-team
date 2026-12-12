@@ -491,6 +491,24 @@ class ProposalTests(DailyCase):
                          [(ALPHA, 77, ["proposal-reviewed"], ["proposal"])])
         self.assertEqual(self.runs()[0]["created"], 1)
 
+    def test_private_sessions_run_first_and_private_source_is_gone_before_public_ones(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]  # alpha is private, beta is public
+        self.world.runs[BETA] = [ci_run(BETA)]
+        self.cfg = self.make_cfg()
+        self.cfg = dataclasses.replace(self.cfg, projects=list(reversed(self.cfg.projects)))
+        seen = []
+
+        def hook(world, sess):
+            work = os.path.dirname(sess["cwd"])
+            seen.append((sess["input"]["repo"],
+                         os.path.isdir(os.path.join(work, "alpha")),
+                         os.path.isdir(os.path.join(work, "beta"))))
+            creates_issue()(world, sess)
+
+        self.world.on_session = hook
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(seen, [(ALPHA, True, True), (BETA, False, True)])
+
     def test_reviewed_proposal_is_not_announced_again(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
         self.world.on_session = creates_issue()
