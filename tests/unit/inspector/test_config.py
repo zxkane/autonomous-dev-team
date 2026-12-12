@@ -153,6 +153,32 @@ class ConfigTests(unittest.TestCase):
             config.load_config(self._write(data))
         self.assertIn("duplicate repo", str(cm.exception))
 
+    def test_project_id_must_be_one_safe_path_component(self):
+        # P6: the id names the project's directory in the run directory, which
+        # the private-source purge deletes; an absolute or `..` id would point
+        # outside it.
+        for bad in (os.path.join(self.tmp.name, "checkout"), "../x", "a/b", ".", "..", "",
+                    "a" * 65, "a b", "-x", "x\n"):
+            with self.subTest(id=bad):
+                data = _example()
+                data["projects"][0]["id"] = bad
+                with self.assertRaises(config.ConfigError) as ctx:
+                    config.load_config(self._write(data))
+                self.assertIn("projects[0].id", str(ctx.exception))
+        for good in ("example-project", "example_1.2", "a" * 64, "7"):
+            with self.subTest(id=good):
+                data = _example()
+                data["projects"][0]["id"] = good
+                self.assertEqual(config.load_config(self._write(data)).projects[0].id, good)
+        data = _example()
+        other = dict(data["projects"][0], id="../x", repo="example-org/other")
+        data["projects"].append(other)
+        with self.assertRaises(config.ConfigError) as ctx:
+            config.load_config(self._write(data))
+        self.assertEqual(str(ctx.exception),
+                         "projects[1].id must be one path component: a letter or digit, "
+                         "then up to 63 letters, digits, '.', '_' or '-'")
+
     def test_duplicate_project_id_rejected(self):
         data = _example()
         data["projects"].append(dict(data["projects"][0]))

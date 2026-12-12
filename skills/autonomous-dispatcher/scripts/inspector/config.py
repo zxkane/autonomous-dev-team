@@ -2,11 +2,15 @@
 import dataclasses
 import json
 import os
+import re
 from typing import Any, Dict, List
 
 from .model import Limits, Project
 
 JOBS = ("daily", "weekly", "watchdog")
+# A project id names the project's directory in the run directory, which the
+# private-source purge deletes: one path component, never `.` or `..`.
+_PROJECT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 class ConfigError(Exception):
@@ -173,8 +177,12 @@ def _project(raw: Any, index: int) -> Project:
     raw = dict(raw)
     if raw.get("metrics_path") is None:
         raw.pop("metrics_path", None)
-    return _fields(Project, raw, name, path_fields=("local_dir", "tick_log", "metrics_path"),
-                   list_fields=("exclude_head_prefixes",))
+    project = _fields(Project, raw, name, path_fields=("local_dir", "tick_log", "metrics_path"),
+                      list_fields=("exclude_head_prefixes",))
+    if not _PROJECT_ID.fullmatch(project.id):
+        raise ConfigError("%s.id must be one path component: a letter or digit, then up to "
+                          "63 letters, digits, '.', '_' or '-'" % name)
+    return project
 
 
 def load_config(path: str) -> Config:

@@ -97,7 +97,7 @@ Each entry of `projects`:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `id` | string | required | Short name; unique. |
+| `id` | string | required | Short name; unique. One path component, because it names the project's directory in each run's work directory: a letter or digit, then up to 63 letters, digits, `.`, `_` or `-`. Any other id fails `config-check`. |
 | `repo` | string | required | `owner/name`; unique. The inspector reads its `main` branch, whatever the repository's default branch is: CI runs, and the source it scans for vulnerabilities and gives to proposal sessions. |
 | `public` | bool | required | A public repo's issues and comments never name private projects. |
 | `local_dir` | path | required | Local checkout of the project; the weekly job lists its git worktrees. |
