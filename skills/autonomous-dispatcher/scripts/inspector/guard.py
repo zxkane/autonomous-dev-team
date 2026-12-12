@@ -32,10 +32,11 @@ A Bash command is judged in four steps:
    characters inside quotes are protected from shlex; every expansion whose
    value is only known at run time becomes the marker `_DYN`, and a word that
    bash may turn into several words or other words (an unquoted expansion,
-   `"$@"`, a glob pattern, a brace expansion) also gets `_SPLIT`. The bodies
-   of `$(...)` and backticks are judged as commands too, wherever bash runs
-   them: unquoted, inside double quotes and in unquoted here-documents; so are
-   the bodies of `<(...)` and `>(...)` outside quotes. A backtick body first
+   `"$@"`, a quoted `${...}` that holds `$@` or `NAME[@]` at any depth, a glob
+   pattern, a brace expansion) also gets `_SPLIT`. The bodies of `$(...)` and
+   backticks are judged as commands too, wherever bash runs them: unquoted,
+   inside double quotes and in unquoted here-documents; so are the bodies of
+   `<(...)` and `>(...)` outside quotes. A backtick body first
    loses the backslashes that bash removes at its place (`_BQ_PLAIN`). `${...}`
    and arithmetic (`$((...))`, `((...))`) hold no code: the scanner accepts
    the few forms of R26 there and denies anything else, as it denies `$[...]`
@@ -44,7 +45,10 @@ A Bash command is judged in four steps:
    pattern, and a `#` right after `|`; it reads a `[[` so wherever it is a word
    of its own, also where bash does not, which only denies more. Text that
    becomes no word must not name GH_TOKEN; a word may name it only as a literal
-   argument of grep, egrep, fgrep, rg or git grep (R25).
+   argument of grep, egrep, fgrep, rg or git grep (R25). Inside an array
+   assignment NAME=(...) it accepts only words, blanks, newlines (as blanks)
+   and comments, and a blank or an operator right after the `)`: at any other
+   token bash discards the rest of the line and runs the next line (R31.1).
 2. `shlex` splits the flattened text into words and operators.
 3. `_segments` cuts the words into simple commands at the separators and sets
    redirections aside with their targets. It marks the words that bash reads
@@ -52,9 +56,10 @@ A Bash command is judged in four steps:
    or `)` right after `;;`, `;&` or `;;&`, after an unquoted `case WORD in`
    (the scanner marks reserved words), or after such a pattern and `|`. The
    elements of an array assignment NAME=(...) (the scanner marks the `(`) are
-   a segment of their own, where a glob is no command name either. A
-   subscript there or in an assignment word that may hold code is refused,
-   also one that bash reads up to its matching ] across blanks and operators
+   a segment of their own, where a glob is no command name either; NAME=( at
+   a place where bash reads no such array is refused (R31.1). A subscript
+   there or in an assignment word that may hold code is refused, also one
+   that bash reads up to its matching ] across blanks and operators
    (`a[ y ]=1`; R27.1).
 4. `_judge_command` skips keywords and the wrappers (command, builtin, exec,
    env, nohup, timeout, time, nice, xargs), refuses the assignment words and
@@ -62,12 +67,13 @@ A Bash command is judged in four steps:
    (`_check_assignment`, `_check_name`, `_check_conditionals`; R27), and
    judges the command word: nested shells (bash only), eval, gh, git, find's
    -exec commands, launchers and privilege tools, the options and aliases that
-   change how bash reads text (R28.5), the values that declare, typeset, local
-   and readonly may read again as a list (R29.1), what makes a name run
-   another program (hash -p, enable -f, BASH_CMDS; R29.2), and the forms that
-   print the environment. In the argument lists it reads as options, values or
-   code, and among a wrapper's options, a word marked `_SPLIT` is refused, and
-   a word known only at run time is judged as each option it could be (R29.3).
+   change how bash reads text (R28.5), the values that declare, typeset, local,
+   readonly and export -a or -A may read again as a list (R29.1, R31.3), what
+   makes a name run another program (hash -p, enable -f, BASH_CMDS; R29.2),
+   and the forms that print the environment. In the argument lists it reads as
+   options, values or code, and among a wrapper's options, a word marked
+   `_SPLIT` is refused, and a word known only at run time is judged as each
+   option it could be (R29.3).
    A word right after a closing `]]` is refused (bash 5.3 reads keywords
    there, bash 5.1 does not).
 
@@ -172,9 +178,10 @@ _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=")
 _SUBSCRIPTED = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\[")
 # A name whose subscript, if any, holds no code (R27.1).
 _PLAIN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[0-9]+|[@*])\])?")
-# The text before the `(` of an array assignment NAME=(...) or NAME+=(...), and
-# the start of an element [SUBSCRIPT]=VALUE that holds no code (R27.1).
-_COMPOUND_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+# The text before the `(` of an array assignment NAME=(...), NAME+=(...) or
+# NAME[SUBSCRIPT]=(...), and the start of an element [SUBSCRIPT]=VALUE that
+# holds no code (R27.1).
+_COMPOUND_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[.*\])?\+?=", re.S)
 _PLAIN_ELEMENT = re.compile(r"\[(?:[0-9]+|[@*])\]\+?=")
 _ELEMENT_SUBSCRIPT = re.compile(r"\]\+?=")
 _DIGITS = re.compile(r"[0-9]*")
@@ -199,8 +206,17 @@ _WORD_ENDS = " \t\n" + _META  # what a word ends at, for _Scanner.word
 _COND_FOLLOW = frozenset(("", " ", "\t", "\n") + tuple(_META))  # what may follow [[ or ]]
 _HOME_PREFIX = re.compile("^" + _DYN + r"\$(?:HOME|\{HOME\})(?=/)")  # a quoted "$HOME"/...
 _BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
-# $@ and NAME[@] become several words even when quoted (R29.3).
+# $@ and NAME[@] become several words even when quoted (R29.3), and so does a
+# ${...} that holds them at any depth, as in "${x:-$@}" (R31.4). ${#P} is a number.
 _ALL_ELEMENTS = re.compile(r"\$\{?(?:@|[A-Za-z_][A-Za-z0-9_]*\[@\])")
+_HOLDS_ELEMENTS = re.compile(r"\$@|\$\{@|\[@\]|\$\{![A-Za-z_][A-Za-z0-9_]*@")
+_LENGTH = re.compile(r"\$\{#" + _P + r"\}")
+# What may follow the ) of an array assignment: anything else continues the
+# word, which makes it a plain string assignment (R31.1).
+_ARRAY_FOLLOW = frozenset(("", " ", "\t", "\n", ";", "&", "|", ")", "<", ">"))
+# A backslash before one of these inside NAME=(...) is read differently by
+# bash 5.1 and 5.3 inside $(...), <(...) and >(...) (R31.1).
+_ARRAY_ESCAPED = frozenset(" \t;&|<>()")
 _TILDE_WORD = re.compile(r"~[^/]*")  # ~, ~+, ~- or ~USER: a directory known at run time
 _ENVIRON = re.compile(r"environb?(?![a-z])", re.IGNORECASE)
 _GLOB = re.compile(r"[*?\[]")
@@ -377,6 +393,20 @@ _INTEGER_TARGET = ("%s is evaluated as a number, which can run commands; read in
                    "variable")
 _QUOTED_COMPOUND = ("%s reads a quoted value that starts with ( again as a list, which can "
                     "run commands; write the list unquoted, as in %s -a a=(x y)")
+_ARRAY_TOKEN = ("the %s inside an array assignment NAME=(...) makes bash discard the rest of "
+                "the line and run the next line; write the elements as plain words (quote an "
+                "operator character), or assign them one at a time, as in a[0]=x")
+_ARRAY_ESCAPE = ("a backslash before a blank or one of ; & | < > ( ) inside an array "
+                 "assignment NAME=(...) is read differently by bash 5.1 and 5.3; write the "
+                 "elements as plain words in single quotes, or assign them one at a time")
+_ARRAY_END = ("a word goes on right after the ) of an array assignment NAME=(...), which "
+              "makes it a plain string; put a blank or ; after the )")
+_ARRAY_HEREDOC = ("a here-document cannot start on the line where a multi-line array "
+                  "assignment NAME=(...) starts; end the array first, or write it on one line")
+_ARRAY_POSITION = ("an array assignment NAME=(...) may only start a command, follow other "
+                   "assignments, a keyword, time or coproc, or be an operand of export, "
+                   "declare, typeset, local or readonly; write it there, or assign the "
+                   "elements one at a time, as in a[0]=x")
 _MAPFILE_CALLBACK = ("mapfile -C and readarray -C run a command the guard cannot follow; read "
                      "the lines first, then loop over them")
 _READING = ("%s changes how bash reads commands, which the guard cannot follow; run the "
@@ -697,6 +727,9 @@ class _Scanner:
     bash reads parentheses as part of a pattern, where `<<` means nothing, and
     a `|#` in a regular expression is text but a comment after a pipe
     (`_cond_bracket`). Unquoted expansions get _SPLIT, and so does `"$@"`.
+    Inside an array assignment NAME=(...) (`array`) bash reads only words,
+    blanks, newlines and comments; `_array_char` denies anything else, since
+    bash discards the rest of the line there and runs the next one (R31.1).
     """
 
     def __init__(self, text, start=0, in_subst=False, memo=None):
@@ -709,6 +742,7 @@ class _Scanner:
         self.heredocs: List[Tuple[str, bool, bool]] = []  # (word, strip tabs, quoted)
         self.parens = 0
         self.cond = False  # inside [[ ... ]]
+        self.array = False  # inside the elements of NAME=(...)
         self.word = (start, 0)  # where the current word began: in the text and in out
 
     def scan(self):
@@ -727,12 +761,17 @@ class _Scanner:
         s = self.s
         while self.i < len(s):
             c = s[self.i]
+            if self.array and self._array_char(c):
+                continue
             if self._word_start(_WORD_ENDS):
                 self.word = (self.i, len(self.out))
             elif c in "<>" and not s.startswith("(", self.i + 1):
                 self._redirect_word()
-            elif c == "(" and _COMPOUND_WORD.fullmatch(s, self.word[0], self.i):
-                self.out.append(_COMPOUND)  # NAME=( may start an array's elements
+            elif (c == "(" and not self.cond
+                  and _COMPOUND_WORD.fullmatch(s, self.word[0], self.i)):
+                self._put(_COMPOUND + c, 1)  # NAME=( starts an array's elements
+                self.array = True
+                continue
             if c == "\\":
                 self._escape()
             elif c == "'":
@@ -787,18 +826,50 @@ class _Scanner:
                 self._put(c, 1)
             elif self.in_subst and self._at_word("case"):
                 raise _Deny("case ... esac inside $(...) cannot be checked; use if/elif instead")
-            elif c in "[]" and self._cond_bracket():
+            elif c in "[]" and not self.array and self._cond_bracket():
                 pass
-            elif c in "cdeituw" and not (self.in_subst or self.cond) and self._reserved():
+            elif (c in "cdeituw" and not (self.in_subst or self.cond or self.array)
+                  and self._reserved()):
                 pass
             else:
                 self._put(c, 1)
+        if self.array:
+            raise _Deny(_PARSE % "an array assignment NAME=( has no closing )")
         if self.in_subst:
             raise _Deny(_PARSE % "a $(, <( or >( has no closing )")
         if self.heredocs:
             raise _Deny(_NO_TERMINATOR % self.heredocs[0][0])
         if self.cond:
             raise _Deny(_COND_UNCLOSED)
+
+    def _array_char(self, c):
+        """Read c inside the elements of NAME=(...), where bash's reader takes
+        only words, blanks, newlines and comments (R31.1). At any other token
+        bash reports an error, discards the rest of the line and goes on with
+        the next line, so a here-document or a quote later on that line never
+        takes effect: such a token is denied, as is a backslash that bash 5.3
+        reads differently there inside $(...). A newline is a blank there, not
+        a `;`. A ) ends the elements; a word that goes on right after it makes
+        the whole word a plain string assignment, which runs the next words as
+        a command. Returns True when c was read here."""
+        s, i = self.s, self.i
+        nxt = s[i + 1:i + 2]
+        if c == ")":
+            if nxt not in _ARRAY_FOLLOW or (nxt in ("<", ">") and s.startswith("(", i + 2)):
+                raise _Deny(_ARRAY_END)
+            self.array = False
+            self._put(c, 1)
+            return True
+        if c in ";&|(" or (c in "<>" and nxt != "("):
+            raise _Deny(_ARRAY_TOKEN % c)
+        if c == "\\" and nxt in _ARRAY_ESCAPED:
+            raise _Deny(_ARRAY_ESCAPE)
+        if c == "\n":
+            if self.heredocs:  # its body would start inside the elements
+                raise _Deny(_ARRAY_HEREDOC)
+            self._put(" ", 1)
+            return True
+        return False
 
     def _word_start(self, breaks=_BREAKS):
         """True when the next character starts a word: at the start or after one
@@ -949,6 +1020,7 @@ class _Scanner:
         nxt = s[i + 1:i + 2]
         if s.startswith("\\\n", i + 1) or (nxt == "(" and _CONTINUED_PAREN.match(s, i + 2)):
             raise _Deny(_CONTINUATION)  # bash joins the lines before it reads the $
+        elements = _ALL_ELEMENTS.match(s, i)
         if s.startswith("$((", i):
             self._arithmetic(i + 3)
         elif nxt == "(":
@@ -962,6 +1034,8 @@ class _Scanner:
             _check_dropped(raw)
             self.out.append(_DYN + raw if _SIMPLE_PARAM.fullmatch(raw) else _DYN)
             self.i = end
+            # "${x:-$@}" and "${x:-${a[@]}}" become several words too (R31.4)
+            elements = _HOLDS_ELEMENTS.search(raw) and not _LENGTH.fullmatch(raw)
         elif nxt in ("'", '"') and not quoted:
             if nxt == "'":
                 self._ansi_c()
@@ -975,7 +1049,7 @@ class _Scanner:
         else:
             self._put("$", 1)
             return
-        if not quoted or _ALL_ELEMENTS.match(s, i):
+        if not quoted or elements:
             self.out.append(_SPLIT)  # word splitting and globbing, or "$@" (R29.3)
 
     def _substitution(self):
@@ -1293,14 +1367,17 @@ def _segments(tokens):
     is a syntax error, and bash runs nothing after one. The elements of an
     array assignment NAME=(...) are a segment of their own, marked as elements,
     which follows the simple command that the assignment is in; that command
-    goes on after the `)`."""
+    goes on after the `)`. The scanner read the elements (it marks the `(`),
+    with newlines as blanks, so NAME=( where bash reads no array, such as in a
+    redirection's target or after a command name, is refused, not read as a
+    subshell (R31.1)."""
     segments, current, pending = [], _Segment(), None
     pattern_next = keep = False  # keep: newlines and ( may come before the pattern
     outer = None  # while the elements of NAME=(...) are read: the command it is in
     compound = False  # the last item was a NAME= right before a ( (_COMPOUND)
     for is_op, text, token in _items(tokens):
         after_name, compound = compound, False
-        if outer is not None:  # an element, a newline or the closing )
+        if outer is not None:  # an element or the closing )
             if is_op and text == ")":
                 outer.arrays.append(current)
                 current, outer = outer, None
@@ -1308,15 +1385,19 @@ def _segments(tokens):
                 current.subscript = current.subscript or _code_subscript(text, token)
                 current.words.append(text)
                 current.reserved.append(False)
-            elif text != ";":  # bash reports any other operator as a syntax error
-                raise _Deny(_PARSE % ("%s inside an array assignment NAME=(...)" % text))
+            else:  # the scanner refuses every other operator there
+                raise _Deny(_ARRAY_TOKEN % text)
             continue
-        if after_name and is_op and text == "(" and _assignment_position(current.words[:-1]):
+        if after_name and is_op and text == "(":
+            if not _assignment_position(current.words[:-1]):
+                raise _Deny(_ARRAY_POSITION)
             outer, current = current, _Segment(elements=True)
             continue
         if pending:
             if is_op:
                 raise _Deny(_PARSE % ("%s has no target" % pending))
+            if _COMPOUND in token:  # > a=( ... ): bash reads no array there
+                raise _Deny(_ARRAY_POSITION)
             current.redirects.append((pending, text))
             pending = None
         elif is_op and text in _REDIRECTS:
@@ -1356,16 +1437,30 @@ def _segments(tokens):
 
 
 def _assignment_position(words):
-    """True when bash reads NAME=( after these words of a simple command as the
-    start of an array assignment: after keywords and other assignments, and
-    among the operands of export, declare, typeset, local and readonly.
-    Elsewhere the ( is a syntax error, or after `function NAME=` a function."""
-    for word in words:
+    """True when NAME=( after these words of a simple command is read as an
+    array assignment whose elements are plain words: after keywords, other
+    assignments, time, time -p and coproc, and among the operands of export,
+    declare, typeset, local and readonly (R31.1). Where bash reads no array,
+    the ( is a syntax error, or after `function NAME=` a function. After
+    `coproc NAME` and `function NAME`, bash reads reserved words among the
+    elements and rejects them, so False is returned there too, as for
+    `builtin declare`, eval, alias and let, which the guard does not follow."""
+    k = 0
+    while k < len(words):
+        word = words[k]
         if word in _ASSIGNERS:
             return True
+        if word == "coproc":
+            return k == len(words) - 1
+        if word == "time":
+            k += 1
+            k += words[k:k + 1] == ["-p"]
+            k += words[k:k + 1] == ["--"]
+            continue
         if not (word in _KEYWORDS or _ASSIGNMENT.match(word)
                 or (_SUBSCRIPTED.match(word) and "=" in word)):
             return False
+        k += 1
     return True
 
 
@@ -1506,8 +1601,8 @@ def _check_assignment(word, builtin=None):
     """Refuse an assignment word, or a name that export or declare takes, that
     bash would run code from or that configures git (_check_name; the R23
     addendum, like git -c; the pagers only as cat or empty). builtin is the
-    declare, typeset, local or readonly that takes the word: it reads a quoted
-    value that starts with ( again as a list."""
+    declare, typeset, local or readonly (or export -a or -A; R31.3) that takes
+    the word: it reads a quoted value that starts with ( again as a list."""
     name = _check_name(word)
     _, eq, value = word.partition("=")
     append = word.split("=", 1)[0].endswith("+")
@@ -1946,16 +2041,19 @@ def _judge_trap(args, ctx, depth):
 def _judge_declaration(name, args):
     """export, declare, typeset, local and readonly: every operand is checked
     as an assignment word or a name; declare, typeset and local may not give
-    the integer or nameref attribute (R27.3), which export -n does not. Except
-    in export, a value may hold no $, substitution, backtick or tilde (R29.1):
-    bash reads the value again as a list when the name is, or becomes, an
-    array, which the guard cannot know."""
+    the integer or nameref attribute (R27.3), which export -n does not. A
+    value may hold no $, substitution, backtick or tilde (R29.1), and may not
+    start with a quoted ( (_check_assignment): bash reads the value again as a
+    list when the name is, or becomes, an array, which the guard cannot know.
+    export is exempt from both unless an option of it holds a or A (export -a
+    or -A, also in a cluster such as -na; R31.3), which make it assign arrays."""
+    lists = name != "export" or any(
+        arg[:1] in ("-", "+") and ("a" in arg[1:] or "A" in arg[1:]) for arg in args)
     for arg in args:
         if not arg.startswith(("-", "+")):
-            _check_assignment(arg, None if name == "export" else name)
+            _check_assignment(arg, name if lists else None)
             _, eq, value = arg.partition("=")
-            if eq and name != "export" and (_DYN in value or value.startswith("~")
-                                            or ":~" in value):
+            if eq and lists and (_DYN in value or value.startswith("~") or ":~" in value):
                 raise _Deny(_RUN_TIME_VALUE % (name, name))
         elif _DYN in arg:
             raise _Deny(_RUN_TIME_OPTIONS % name)

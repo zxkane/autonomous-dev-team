@@ -1476,7 +1476,7 @@ class RunTimeWordTests(GuardCase):
             "d='. -c core.sshCommand=x'; git -C $d status",
             "git add *.py",
             "x='1 %s'; env A=$x 1" % MERGE,
-            "a=(-exec %s \\;); find . -maxdepth 0 \"${a[@]}\"" % MERGE,
+            "a=(-exec %s ';'); find . -maxdepth 0 \"${a[@]}\"" % MERGE,
             "a=(5 %s); timeout \"${a[@]}\"" % MERGE,
             "export D=$((now + 300))",
             "export PATH=$PATH:/x",
@@ -1595,6 +1595,139 @@ class RunTimeWordTests(GuardCase):
             ("echo a=(%s)" % MERGE, False),
             ("a=(x | y)", False),
             ("a=(x", False),
+        ])
+
+    def test_array_assignments_hold_only_words(self):
+        # R31.1: inside NAME=(...) bash's reader takes only words, blanks,
+        # newlines and comments. At any other token it reports an error,
+        # discards the rest of the line and runs the next line, in bash -c and
+        # in eval, so a here-document operator or an opening quote later on
+        # that line never takes effect. Each of these ran the stub in bash
+        # 5.1.16 or 5.3.9, most in both (fix round 3 probes and re-review).
+        heredoc = " <<EOF\n%s\nEOF" % MERGE
+        quote = " '\n%s\n'" % MERGE
+        self.denied_for("inside an array assignment NAME=(...) makes bash discard", [
+            "a=(x;\n%s\n)" % MERGE,  # the re-review's Critical, seen
+            "a=(x;\ngit push\n)",  # seen
+            "declare a=(x;\n%s\n)" % MERGE,  # seen
+            "export a=(x;\n%s\n)" % MERGE,
+            "a+=(x;\n%s\n)" % MERGE,
+            "a=([0]=x;\n%s\n)" % MERGE,
+            "f() { a=(x;\n%s\n); }" % MERGE,
+            "if :; then a=(x;\n%s\n); fi" % MERGE,
+            "echo $(a=(x;\n%s\n))" % MERGE,  # 5.3.9 only, seen
+            "a=(x;)" + heredoc,  # allowed at both commits, seen
+            "a=(x;) b='\n%s\n'" % MERGE,
+            "a=(x;);echo '\n%s\n'" % MERGE,
+            "! a=(x;)" + heredoc,
+            "x=1 declare a=(x;)" + heredoc,
+            "time a=(x|)" + heredoc,  # positions the guard missed, seen
+            "coproc a=(x&)" + heredoc,
+            "time -p a=(x>y)" + quote,
+            "echo $(a=(x;))" + heredoc,  # item 9, seen
+            "cat <(a=(x;))" + heredoc,
+            "echo \"$(a=(x;))\"" + quote,
+            "a[0]=(x;)" + heredoc,  # a list for an element: still read as one
+            "a=(x\n;)" + heredoc,
+            "a=(x #c\n;)" + heredoc,
+        ] + ["a=(x %s y)%s" % (token, heredoc) for token in (
+            ";", "&", "|", "&&", "||", ";;", ";&", ";;&", "|&", "<", ">", ">>", "<<<", "<>",
+            ">&", "<&", "&>", "&>>", ">|", "(", "((", "2>", "<<", "<<-", "{x}>")])
+        self.denied_for("is read differently by bash 5.1 and 5.3", [
+            "echo $(a=(\\;))" + heredoc,  # bash 5.3.9 discards the line, 5.1 does not
+            "echo $(a=(x\\;y))" + heredoc,
+            "cat <(a=(\\&))" + heredoc,
+            "echo \"$(a=([0]=\\|))\"" + heredoc,
+            "a=(-exec %s \\;); find . -maxdepth 0 \"${a[@]}\"" % MERGE,
+            "a=(\\ )", "a=(x\\<y)", "a=(\\()", "a=(\\))", "a=(x=\\>)",
+        ])
+        # After the ), a word that goes on makes the whole word a plain string,
+        # and bash runs the next words: a=(x)true gh ... ran in both versions.
+        self.denied_for("a word goes on right after the ) of an array assignment", [
+            "a=(x)true %s" % MERGE,
+            "a=(x)# %s" % MERGE,
+            "a=(x)\"y\" %s" % MERGE,
+            "a=(x)'' %s" % MERGE,
+            "a=(x)=1 %s" % MERGE,
+            "a=(x)<(:) %s" % MERGE,
+            "a=(x)$(%s)" % MERGE,
+            "declare a=(x)y %s" % MERGE,
+        ])
+        # After coproc NAME and function NAME, bash reads reserved words among
+        # the elements and rejects them; elsewhere the guard reads no array.
+        self.denied_for("may only start a command", [
+            "coproc c a=(if)" + heredoc,
+            "coproc declare a=(then)" + heredoc,
+            "coproc c x=1 a=(x)",
+            "function f a=(fi)" + heredoc,
+            "echo a=(x)",
+            "builtin declare a=(x)",
+            "command declare a=(x)",
+            "eval a=(x)",
+            "> a=(x)",
+            "cat <<< a=(x)",
+        ])
+        self.check([
+            ("a=(x\ny\n) && echo \"${a[@]}\"", True),
+            ("a=(x $(ls) \"$(pwd)\" <(ls))", True),
+            ("a=(';' '&' \"|\" '<' x\\y \\[0\\]=x)", True),
+            ("time a=(x y); time -p a=(x); time -- a=(x)", True),
+            ("! a=(x); x=1 declare -a a=(x)", True),
+            ("a=(x);a=(y)&&a=(z)||a=()", True),
+            ("echo $(a=(x\ny))", True),
+            ("declare -A m=([0]=x [1]=y)", True),
+            ("a[0]=x; a+=(y)", True),
+        ])
+
+    def test_export_a_reads_values_as_lists(self):
+        # R31.3: export -a and -A assign arrays the way declare -a and -A do,
+        # so an export with an option that holds a or A is judged as declare.
+        # The re-review's commands ran the stub in both versions.
+        self.denied_for("export reads a value with $", [
+            "a='($(%s))'; export -a b=\"$a\"" % MERGE,  # seen
+            "a='($(%s))'; export -na b=$a" % MERGE,
+            "a='($(%s))'; export -A b=\"$a\"" % MERGE,
+            "export -a b=~",
+        ])
+        self.denied_for("export reads a quoted value that starts with (", [
+            "export -a b='($(%s))'" % MERGE,  # seen
+            "export -A m='([k]=$(%s))'" % MERGE,  # seen
+            "export -na b='($(%s))'" % MERGE,
+            "export -aA b='($(%s))'" % MERGE,
+            "export -a -- b='($(%s))'" % MERGE,
+            "builtin export -a b='($(%s))'" % MERGE,
+            "command export -a b='($(%s))'" % MERGE,
+            "f() { export -a b='($(%s))'; }; f" % MERGE,
+        ])
+        self.check([
+            ("export X=\"$y\" PATH=\"$HOME/bin:$PATH\"", True),
+            ("export -n X=\"$y\"; export -- Y=~", True),
+            ("export -a b=(x y)", True),
+        ])
+
+    def test_quoted_expansions_that_split_denied(self):
+        # R31.4: a quoted ${...} that holds $@, ${@, [@] or ${!P@} at any depth,
+        # as in "${x:-$@}", expands to one word per element in both versions,
+        # so it counts as several words in a judged argument list. The
+        # re-review's commands ran the stub in both versions.
+        self.denied_for("can become several words or other words at run time", [
+            "set -- -exec %s \\;; find . -maxdepth 0 \"${x:-$@}\"" % MERGE,  # seen
+            "set -- 5 %s; timeout \"${x:-$@}\"" % MERGE,  # seen
+            "set -- X %s; env -u \"${x:-$@}\" ls" % MERGE,  # seen
+            "set -- 5 %s; nice -n \"${x:-$@}\"" % MERGE,
+            "set -- x %s; exec -a \"${x:-$@}\"" % MERGE,
+            "set -- f %s; xargs -a \"${x:-$@}\"" % MERGE,
+            "a=(-exec %s ';'); find . -maxdepth 0 \"${x:-${a[@]}}\"" % MERGE,
+            "f() { git -C \"${x:-$@}\" m; }; f . -c 'alias.m=!%s'" % MERGE,  # seen
+            "find . \"${x-$@}\"", "find . \"${y:+$@}\"", "find . \"${y+$@}\"",
+            "find . \"${x:=$@}\"", "find . \"${x/a/$@}\"", "find . \"${x#${@}}\"",
+            "find . \"${x%${a[@]}}\"", "find . \"${x:-${@}}\"", "find . x\"${x:-$@}\"y",
+        ])
+        self.check([
+            ("echo \"${x:-$@}\"", True),  # echo's arguments are not judged
+            ("find . -name \"${#a[@]}\" -o -name \"${#@}\"", True),  # numbers
+            ("find . -name \"${x:-$*}\" -o -name \"${a[*]}\"", True),  # one word
+            ("find . -name \"${x/@/at}\"", True),
         ])
 
     def test_subscripts_across_blanks_and_operators_denied(self):
