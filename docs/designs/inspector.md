@@ -192,8 +192,9 @@ that bypasses review; the owner can add the label on GitHub directly.
   rejects merging, deleting, pushing, label changes outside the proposal
   labels, and any write that contains the pipeline's reserved marker text
   (the pipeline reads those markers from its own app's comments). It judges
-  command substitutions recursively and unwraps `env`, `sudo`, `timeout` and
-  similar wrappers. The guard stops model mistakes, not a determined
+  command substitutions recursively, unwraps `env`, `timeout` and similar
+  wrappers, and denies `sudo`, `su`, `doas` and the other launchers it does
+  not follow. The guard stops model mistakes, not a determined
   adversary: host credentials stay readable by the user running the job. The
   boundary is trusted input plus the per-repository issues-only token.
 - Retries: a session that fails is retried on the next run, up to a limit; the

@@ -6,7 +6,7 @@ It has three jobs:
 
 | Job | Runs on | What it does |
 |---|---|---|
-| `daily` | the inspector host | Collects CI failures, stalled issues, idle projects, dispatcher health and known vulnerabilities (OSV scan); reconciles them with its ledger; posts one Slack report; asks a model session to open a `proposal` issue for each finding that deserves one. |
+| `daily` | the inspector host | Collects CI failures, stalled issues, idle pipeline issues, dispatcher health and known vulnerabilities (OSV scan); reconciles them with its ledger; posts one Slack report; asks a model session to open a `proposal` issue for each finding that deserves one. |
 | `weekly` | the inspector host | Closes proposals nobody answered for `limits.proposal_expiry_days`, collects a week of pipeline metrics, has a model session write the report from them, posts it, and files up to `limits.weekly_suggestions` suggestions through the same proposal flow. |
 | `watchdog` | a second host | Checks over AWS SSM that the daily job's `last-success` file on the inspector host is fresh, and alerts the Slack channel when it is stale, missing or unreachable. |
 
@@ -20,8 +20,17 @@ Run on the inspector host, from the checkout that cron should use (see [Updating
 # Pinned OSV-Scanner, checksum-verified (default destination: ~/.local/bin).
 bash skills/autonomous-dispatcher/scripts/install-osv-scanner.sh
 
+mkdir -p ~/.config/adt-inspector
 cp skills/autonomous-dispatcher/scripts/inspector/inspector.example.json ~/.config/adt-inspector/inspector.json
 # edit it: see the configuration table below
+
+# The two proposal labels, in every repository of the config (each projects[].repo
+# and pipeline_repo.repo). Without them, filing a proposal and the label swap fail.
+# --force updates a label that already exists.
+gh label create proposal --force --repo owner/name --color ededed \
+  --description "Inspector proposal, not reviewed yet"
+gh label create proposal-reviewed --force --repo owner/name --color ededed \
+  --description "Inspector proposal, reviewed; waiting for the owner"
 
 bash skills/autonomous-dispatcher/scripts/install-inspector-timer.sh \
   --job daily  --schedule "0 1 * * *"  --config ~/.config/adt-inspector/inspector.json
@@ -43,7 +52,7 @@ bash skills/autonomous-dispatcher/scripts/install-inspector-timer.sh \
 ```
 
 - **Time zone.** cron reads the schedule in the host's local time zone. The inspector host runs in UTC, so the schedules above are 01:00 UTC daily and 01:30 UTC on Mondays. A host in another zone needs its schedule converted.
-- **Validation.** The schedule must be exactly five fields of digits, `*`, `/`, `,` and `-` (so `@daily` is refused). The job must be one of the three. The config must exist and pass `run.py config-check --job <job>`; its output is the state directory, whose `logs` directory the installer creates with mode 700. Paths containing a newline, `%` or a single quote are refused. Any failure exits 1 and leaves the crontab unchanged.
+- **Validation.** The schedule must be exactly five fields of digits, `*`, `/`, `,` and `-` (so `@daily` is refused). The job must be one of the three. The config must exist and pass `run.py config-check --job <job>`; its output is the state directory, which the installer refuses unless it is an absolute path. The installer creates a missing state directory and its missing parents with mode 700 and leaves existing ones as they are; it sets the `logs` directory inside it to mode 700 even when that exists. Paths containing a newline, `%` or a single quote are refused. A failure before the new table is written exits 1 and leaves the crontab unchanged. If the read-back after the write fails (the table cannot be read, or the job's line is not exactly the intended one), the installer exits 1 with the new table already installed, so the job's line may be in place: check `crontab -l`, or run the installer again, which replaces that line.
 - **Other lines are never touched.** The installer replaces only a line ending in exactly ` # adt-inspector:<job>`. If `crontab -l` fails for any reason other than "no crontab", it stops: treating that as an empty table would overwrite the user's other entries.
 - **Uninstall.** `install-inspector-timer.sh --job <job> --uninstall` removes that job's line only.
 - **Not rotated.** `cron.log` and the job logs (see [Logs and state](#logs-and-state)) are not rotated. Every job also logs to stderr, so `cron.log` repeats the job log lines and also keeps any crash output from before logging starts.
@@ -80,7 +89,7 @@ A JSON file; `~` is expanded in every path key. Unknown keys are rejected at eve
 | `watchdog.last_success_path` | absolute path | empty | watchdog (on the inspector host; never expanded locally) |
 | `watchdog.target_label` | string | empty | watchdog (name shown in the alert) |
 | `watchdog.stale_hours` | int | `26` | none (`run.py watchdog --stale-hours` overrides it) |
-| `watchdog.realert_hours` | int | `72` | none |
+| `watchdog.realert_hours` | int | `72` | none (while one situation lasts, it is alerted again after this many hours) |
 
 Each entry of `projects`:
 
@@ -117,7 +126,7 @@ Two labels are used before the pipeline sees an issue. The dispatcher reads neit
 
 1. A model session opens the issue with `proposal`, under the session App's identity. The body ends with a hidden `inspector-key` marker that ties it to the finding.
 2. The session reviews its own plan (plan review and a second opinion) and records the result in an `inspector-review` marker comment. After a passing review, the inspector itself, using the host's `gh`, swaps `proposal` for `proposal-reviewed`. Two failed rounds are reported as "needs a decision" and the label stays.
-3. The Slack report links the issue. The owner answers there. **OK**: the owner replaces `proposal-reviewed` with `autonomous` in one edit; this is the existing `maintainer-apply` transition, and the pipeline takes over. **Change request**: the issue goes back to `proposal` (the next daily run also folds new findings into an open proposal this way), and the next run reviews the new body again. **不做 (decline)**: the owner closes the issue as "not planned"; the finding is recorded as declined.
+3. The Slack report links the issue. The owner answers there. **OK**: the owner replaces `proposal-reviewed` with `autonomous` in one edit; this is the existing `maintainer-apply` transition, and the pipeline takes over. **Change request**: the issue goes back to `proposal` (the next daily run also folds new findings into an open proposal this way), and the next run reviews the new body again. A change request must edit the issue body. A review runs again only when the body changed after the latest review marker, and sessions do not read comments, so a relabel plus a comment alone is never reviewed again. **不做 (decline)**: the owner closes the issue as "not planned"; the finding is recorded as declined.
 4. A proposal nobody answers for `limits.proposal_expiry_days` (14) is closed by the weekly job with an explanatory comment. To go ahead anyway, reopen it and replace its `proposal` or `proposal-reviewed` label with `autonomous`; the comment says so. A reopened issue that keeps its proposal label is closed again by the next weekly run, because expiry counts from the latest review marker, not from the reopening.
 
 Closing as completed releases the ledger entry; a declined or expired vulnerability finding is raised again after `limits.cve_reraise_days`.
@@ -125,9 +134,9 @@ Closing as completed releases the ledger entry; a declined or expired vulnerabil
 ## Security boundary
 
 - **Not a sandbox.** The guard (`guard.py`, a PreToolUse hook passed to every session through `--settings`) stops model mistakes. A session can read whatever the inspector's operating system user can read. The real boundary is trusted input plus a per-repository, issues-only token.
-- **Tokens.** A session gets a GitHub App installation token for the single repository it works on, limited to issues write and metadata read. That token cannot read repository contents (HTTP 403), so a session can only file and edit issues and comments. The weekly report session gets no GitHub token.
-- **Guard rules.** The guard refuses file writes outside the session's work directory and `extra_write_dirs`. A `gh issue create`, `comment` or `edit` call is checked against the session's own repository and the allowed label (`proposal`), may run only a few other commands in the same call, and may post no GitHub token or other credential shape. Any text written to GitHub is refused if it contains a marker the dispatcher reads as its own record (`review-verdict:`, `dispatcher-token:`, `adt-error-envelope:` and similar). In writes to public repositories it also refuses private project names, `deny_patterns` and the usual identifier shapes (account, instance and channel IDs, e-mail addresses). What the guard cannot judge statically it denies.
-- **Private sources.** Private repositories are processed first, and before the first public session the inspector deletes their source, the earlier sessions' work directories and their guard configs. If it cannot, the run stops.
+- **Tokens.** A session gets a GitHub App installation token for the single repository it works on, limited to issues write and metadata read. That token cannot read repository contents (HTTP 403), so a session can only file and edit issues and comments with that token. The weekly report session gets no GitHub token.
+- **Guard rules.** The guard refuses writes by the Write and Edit tools outside the session's work directory and `extra_write_dirs`. Bash redirections are outside this rule. A `gh issue create`, `comment` or `edit` call is checked against the session's own repository and the allowed label (`proposal`), may run only a few other commands in the same call, and may post no GitHub token or other credential shape. Any text written to GitHub is refused if it contains a marker the dispatcher reads as its own record (`review-verdict:`, `dispatcher-token:`, `adt-error-envelope:` and similar). In writes to public repositories it also refuses private project names, `deny_patterns` and the usual identifier shapes (account, instance and channel IDs, e-mail addresses). What the guard cannot judge statically it denies.
+- **Private sources.** Private repositories are processed first, and before the first public session the inspector deletes their source, the earlier sessions' work directories and their guard configs. If it cannot, the remaining proposal sessions do not run; the report still posts, with a line saying that the proposal sessions did not run. A run that completes deletes its work directory (`work/<stamp>/`); a run that fails keeps it, private source included, and a later run prunes it after 7 days.
 - **Input.** Only text written by `trusted_authors` is read, and the weekly job reads it only as tokens (verdict values, causes, error codes).
 
 ## Identities
@@ -152,8 +161,8 @@ Everything lives under `state_dir` (mode 700):
 | `runs.jsonl` | One line per run: job, outcome and counts. |
 | `last-success` | Written when a daily run completes; its modification time is what the watchdog reads. |
 | `lock` | Held for the whole of a daily or weekly run; a second run waits `limits.lock_wait_seconds`. |
-| `watchdog.json` | The watchdog's alert state (second host), so one situation is alerted once. |
-| `work/<stamp>/` | Per-run scratch (session directories, guard configs, downloaded source); pruned after 7 days. |
+| `watchdog.json` | The watchdog's alert state (second host): the situation last alerted and when. The same situation is alerted again every `watchdog.realert_hours` while it lasts, and a new one at once; the file is removed when the last success is fresh again (no message is posted then). |
+| `work/<stamp>/` | Per-run scratch (session directories, guard configs, downloaded source). A run that completes deletes it; a failed run's is kept, private source included, and pruned after 7 days. |
 
 `--dry-run` collects and prints what the job would do. It posts nothing, writes no state or log file and starts no model session.
 
@@ -169,5 +178,5 @@ Checked on the session host before the design was fixed:
 - Claude Code enforces PreToolUse hooks given with `--settings` even under `--permission-mode bypassPermissions`; the deny reason reaches the model.
 - `codex exec` needs `--skip-git-repo-check` when the session's working directory is not a git repository.
 - The create-issue and plan-eng-review skills complete unattended in `-p` mode when the prompt says nobody can answer and to take each recommended option (about 1 and 5 minutes).
-- GitHub App installation tokens requested with `{"issues":"write","metadata":"read"}` cannot read repository contents, so a session holding one can only file and edit issues and comments.
+- GitHub App installation tokens requested with `{"issues":"write","metadata":"read"}` cannot read repository contents, so a session holding one can only file and edit issues and comments with it.
 - Verified with `gh` 2.101.0 and Python 3.14 on the session host; the code targets Python 3.10+.

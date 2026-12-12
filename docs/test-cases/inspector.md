@@ -18,7 +18,7 @@ test channel); not part of CI.
 | TC-INS-004 | `test_config.test_tilde_paths_expand` | Every path key has `~` expanded |
 | TC-INS-005 | `test_config.test_bad_values_rejected` | Wrong types, unknown keys and unreadable files raise `ConfigError` |
 | TC-INS-006 | `test_config.test_config_check_prints_state_dir` | `config-check` prints the expanded state dir and exits 0; bad JSON exits 2 |
-| TC-INS-007 | `test_config.test_job_commands_are_stubs_until_implemented` | Unimplemented job prints "not implemented" and exits 1; config errors exit 2 |
+| TC-INS-007 | `test_config.test_every_job_has_a_handler` | Every job in `config.JOBS` has a CLI handler; a config error (weekly with no projects) exits 2 before any job runs |
 | TC-INS-008 | `test_config.test_subprocess_runner_timeout_kills_group` | Timeout terminates the process group and returns rc 124 |
 | TC-INS-009 | `test_config.test_fake_runner_prefix_match_and_records` | Fake runner matches the longest argv prefix and records calls |
 
@@ -43,4 +43,5 @@ test channel); not part of CI.
 | ID | Test | Expected |
 |---|---|---|
 | TC-INS-030 | `test_command_substitution_is_checked` | Commands inside `$(...)`, backticks and process substitution are judged |
-| TC-INS-031 | `test_wrappers_and_paths_are_unwrapped` | `env`, `sudo`, `timeout` and path-qualified commands are judged by the real command |
+| TC-INS-031 | `test_wrappers_and_paths_are_unwrapped` | `env`, `timeout`, `nohup` and similar wrappers and path-qualified commands are judged by the real command |
+| TC-INS-032 | `test_sudo_denied` | `sudo`, `su` and `doas` are denied, also behind `env` or as a path; the word `sudo` as an argument passes |
