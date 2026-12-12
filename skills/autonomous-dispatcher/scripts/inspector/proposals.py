@@ -101,17 +101,27 @@ def _rank(action: Action) -> int:
     return 2
 
 
+def _holds(labels) -> bool:
+    """True when an open CVE proposal with these labels must not be updated:
+    it is in the pipeline, or it is not a proposal we own."""
+    labels = set(labels)
+    return bool(labels & set(PIPELINE_LABELS)) or not labels & set(OPEN_PROPOSAL_LABELS)
+
+
 def plan_actions(propose: List[Finding], state: State,
                  marked: Dict[str, Dict[str, int]],
                  cve_issue_labels: Dict[str, List[str]], created_today: int, cap: int,
                  *, retry_limit: int = 2, now: Optional[datetime.datetime] = None
-                 ) -> Tuple[List[Action], List[Finding], List[Finding]]:
-    """Returns (actions, deferred findings, held findings). Adopting a marked
-    issue records its number in `state`; `now` stamps a record created then."""
+                 ) -> Tuple[List[Action], List[Finding], List[Finding], List[Finding]]:
+    """Returns (actions, deferred, held, stuck) findings. stuck holds the
+    candidates skipped because their key reached retry_limit, in input order
+    (all of a repo's CVE findings for a CVE key). Adopting a marked issue
+    records its number in `state`; `now` stamps a record created then."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     updates: List[Action] = []
     creates: List[Action] = []
     held: List[Finding] = []
+    stuck_keys = set()
     cve_by_repo = {}  # type: Dict[str, List[Finding]]
     other = []  # type: List[Finding]
     for f in propose:
@@ -123,6 +133,7 @@ def plan_actions(propose: List[Finding], state: State,
     for repo, findings in cve_by_repo.items():
         key = cve_issue_key(repo)
         if state.attempts.get(key, 0) >= retry_limit:
+            stuck_keys.update(f.key for f in findings)
             continue
         rec = state.findings.get(key)
         issue_no = _number(rec.issue) if rec else None
@@ -134,15 +145,14 @@ def plan_actions(propose: List[Finding], state: State,
         if issue_no is None:
             creates.append(Action("create", repo, key, findings, None))
             continue
-        labels = cve_issue_labels.get(repo, [])
-        if (set(labels) & set(PIPELINE_LABELS)
-                or not set(labels) & set(OPEN_PROPOSAL_LABELS)):
+        if _holds(cve_issue_labels.get(repo, [])):
             held.extend(findings)
         else:
             updates.append(Action("update", repo, key, findings, issue_no))
 
     for f in other:
         if state.attempts.get(f.key, 0) >= retry_limit:
+            stuck_keys.add(f.key)
             continue
         adopted = marked.get(f.repo, {}).get(f.key)
         if adopted is not None:
@@ -154,7 +164,8 @@ def plan_actions(propose: List[Finding], state: State,
     creates.sort(key=_rank)  # stable: input order within a class
     slots = max(0, cap - created_today)
     deferred = [f for a in creates[slots:] for f in a.findings]
-    return creates[:slots] + updates, deferred, held
+    stuck = [f for f in propose if f.key in stuck_keys]
+    return creates[:slots] + updates, deferred, held, stuck
 
 
 def _bot_markers(gh, repo: str, n: int, app_login: str):
@@ -200,11 +211,26 @@ def apply_review(gh, repo: str, n: int, app_login: str) -> str:
     markers = _bot_markers(gh, repo, n, app_login)
     if not markers:
         return "pending"
-    _, round_, eng, codex = markers[-1]
+    created, round_, eng, codex = markers[-1]
+    edited = gh.issue_status(repo, n).last_edited_at
+    if edited is not None and edited > created:
+        return "pending"  # the marker reviewed an older body
     if eng and codex:
         gh.edit_labels(repo, n, add=["proposal-reviewed"], remove=["proposal"])
         return "reviewed"
     return "needs-decision" if round_ == 2 else "pending"
+
+
+def begin_update(gh, repo: str, n: int) -> bool:
+    """Right before an update session: False when the issue is closed or in a
+    state plan_actions would hold; otherwise make sure it carries `proposal`,
+    not `proposal-reviewed`, so no label claims a review the new body lacks."""
+    st = gh.issue_status(repo, n)
+    if st.state != "OPEN" or _holds(st.labels):
+        return False
+    if "proposal-reviewed" in st.labels:
+        gh.edit_labels(repo, n, add=["proposal"], remove=["proposal-reviewed"])
+    return True
 
 
 def verify_created(gh, repo: str, key: str, app_login: str) -> Optional[int]:

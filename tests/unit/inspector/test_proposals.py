@@ -37,9 +37,14 @@ def state_with(*findings):
     return State(findings={f.key: record_for(f) for f in findings})
 
 
-def plan(propose, state=None, marked=None, labels=None, created_today=0, cap=3, **kw):
+def plan4(propose, state=None, marked=None, labels=None, created_today=0, cap=3, **kw):
     return proposals.plan_actions(propose, state or State(), marked or {}, labels or {},
                                   created_today, cap, now=NOW, **kw)
+
+
+def plan(*args, **kw):
+    """(actions, deferred, held); plan4 also returns the stuck list."""
+    return plan4(*args, **kw)[:3]
 
 
 class PlanActionsTests(unittest.TestCase):
@@ -137,11 +142,13 @@ class PlanActionsTests(unittest.TestCase):
         a, f = cve(REPO, 1), ci(OTHER)
         st = state_with(a, f)
         st.attempts = {"cveissue:" + REPO: 2, f.key: 1}
-        actions, deferred, held = plan([a, f], st)
+        actions, deferred, held, stuck = plan4([a, f], st)
         self.assertEqual([x.key for x in actions], [f.key])
         self.assertEqual((deferred, held), ([], []))
-        actions, _, _ = plan([a, f], st, retry_limit=1)
+        self.assertEqual([x.key for x in stuck], [a.key])
+        actions, _, _, stuck = plan4([a, f], st, retry_limit=1)
         self.assertEqual(actions, [])
+        self.assertEqual([x.key for x in stuck], [a.key, f.key])
         # a counted-out key is also not adopted
         st2 = state_with(f)
         st2.attempts = {f.key: 2}
@@ -213,7 +220,7 @@ class FakeGh:
         return self.numbers
 
     def issue_status(self, repo, n):
-        return self.statuses[n]
+        return self.statuses[n] if n in self.statuses else status(0)
 
     def comments(self, repo, n):
         return self.comments_by.get(n, [])
@@ -315,12 +322,52 @@ class ApplyReviewTests(unittest.TestCase):
         self.assertEqual(proposals.apply_review(gh, REPO, 4, BOT), "pending")
         self.assertEqual(gh.label_calls, [])
 
+    def test_apply_review_ignores_a_marker_older_than_the_last_edit(self):
+        gh = FakeGh({}, {3: status(0, edited_minutes=40)},
+                    {3: [comment(BOT, marker(1, "pass", "pass"), 5)]})
+        self.assertEqual(proposals.apply_review(gh, REPO, 3, BOT), "pending")
+        self.assertEqual(gh.label_calls, [])
+
+    def test_apply_review_marker_in_the_edit_second_counts(self):
+        gh = FakeGh({}, {3: status(0, edited_minutes=5)},
+                    {3: [comment(BOT, marker(1, "pass", "pass"), 5)]})
+        self.assertEqual(proposals.apply_review(gh, REPO, 3, BOT), "reviewed")
+        self.assertEqual(len(gh.label_calls), 1)
+
+    def test_apply_review_without_edit_time_counts(self):
+        gh = FakeGh({}, {3: status(0, edited_minutes=None)},
+                    {3: [comment(BOT, marker(2, "pass", "pass"), 5)]})
+        self.assertEqual(proposals.apply_review(gh, REPO, 3, BOT), "reviewed")
+
     def test_marker_format_is_strict(self):
         gh = FakeGh(comments={3: [comment(BOT, "<!-- inspector-review: round=3 "
                                                "plan-eng-review=pass codex=pass -->", 5),
                                   comment(BOT, "<!-- inspector-review: round=1 "
                                                "plan-eng-review=ok codex=pass -->", 6)]})
         self.assertEqual(proposals.apply_review(gh, REPO, 3, BOT), "pending")
+
+
+class BeginUpdateTests(unittest.TestCase):
+    def begin(self, labels, state="OPEN"):
+        gh = FakeGh(statuses={6: IssueStatus(state=state, state_reason=None,
+                                             labels=tuple(labels))})
+        return proposals.begin_update(gh, REPO, 6), gh.label_calls
+
+    def test_reviewed_issue_goes_back_to_proposal(self):
+        self.assertEqual(self.begin(["proposal-reviewed", "dependencies"]),
+                         (True, [(REPO, 6, ["proposal"], ["proposal-reviewed"])]))
+
+    def test_proposal_label_needs_no_change(self):
+        self.assertEqual(self.begin(["proposal"]), (True, []))
+
+    def test_pipeline_labels_refuse_without_label_calls(self):
+        for labels in (["autonomous", "proposal-reviewed"], ["pending-dev", "proposal"],
+                       ["proposal", "stalled"], ["other"], []):
+            with self.subTest(labels=labels):
+                self.assertEqual(self.begin(labels), (False, []))
+
+    def test_closed_issue_refuses(self):
+        self.assertEqual(self.begin(["proposal-reviewed"], state="CLOSED"), (False, []))
 
 
 class VerifyCreatedTests(unittest.TestCase):
