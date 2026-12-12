@@ -8,8 +8,13 @@ variable's value runs when bash evaluates the value as a number (`$((x))`,
 judged the assignment as data. Aliases and functions that the session host's
 `~/.bashrc` defines reach the session through Claude Code's shell snapshot;
 the guard judges the names as written. So it does where a PATH entry or a
-symbolic link that the session creates makes a name run another program. The
-real boundary is trusted input plus a per-repository, issues-only token.
+symbolic link that the session creates makes a name run another program. Git
+is not followed either, like an interpreter: a repository that the session
+writes carries its own configuration and hooks, so the guard judges git by its
+subcommand and by the options and variables that configure it, not by the
+programs that its configuration, hooks or options such as `--upload-pack`,
+`grep -O` and `rebase --exec` run (R30.1). The real boundary is trusted input
+plus a per-repository, issues-only token.
 Whatever the guard cannot judge statically it denies, with a reason the model
 can act on.
 
@@ -1593,6 +1598,16 @@ def _run_time(word):
     return _DYN in word or _SPLIT in word or bool(_TILDE_WORD.fullmatch(word))
 
 
+def _may_be_option(word):
+    """True when bash may read a word known only at run time as one of its
+    options (R30.2): the word does not start with a literal character other
+    than - and +, as "./$name.sh" does. An expansion, a tilde word, a brace
+    expansion and a glob (which may match a file named -s) start no literal."""
+    if not word or word[0] in ("-", "+", _DYN, _SPLIT) or _TILDE_WORD.fullmatch(word):
+        return True
+    return word[0] in "*?[" and _SPLIT in word
+
+
 def _check_arguments(name, words):
     """R29.3: in words that the guard reads as name's options, values or code,
     refuse a word that bash may turn into several words or other words, and an
@@ -1787,14 +1802,17 @@ def _unwrap_xargs(words, i):
 
 def _judge_nested_shell(name, args, ctx, depth):
     """bash -c TEXT: TEXT is judged. A shell reading standard input cannot be.
-    Among the options, a word known only at run time may be one (R29.3): it
-    is refused unless it is the last word, a script name (bash "$script")."""
+    Among the options, a word known only at run time may be one, such as -s
+    or -c, also as the last word (R29.3, R30.2): it is refused unless a literal
+    -- or - comes before it (bash -- "$script") or it starts with a literal
+    character that no option starts with (bash "./$name.sh"); it is then the
+    script name."""
     command_mode = read_stdin = False
     i = 0
     while i < len(args):
         arg = args[i]
         if _run_time(arg):
-            if i + 1 < len(args):
+            if _may_be_option(arg):
                 raise _Deny(_RUN_TIME_SHELL_OPTION % name)
             break
         if arg in ("--", "-"):

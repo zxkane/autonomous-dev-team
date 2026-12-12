@@ -1467,24 +1467,17 @@ class RunTimeWordTests(GuardCase):
         # words as options, values or code they are denied.
         ifs = "gh${IFS}pr${IFS}merge${IFS}1"
         self.denied_for("can become several words or other words at run time", [
-            "o='-c %s'; bash $o" % ifs,  # R29, seen
             "o='-exec %s ;'; find . -maxdepth 0 $o" % MERGE,  # R29, seen
             "o='5 %s'; timeout $o" % MERGE,  # R29, seen
-            "bash {-c,'%s'}" % MERGE,  # R29, seen
-            "o='-c %s'; env bash $o" % ifs,
-            "o='-c %s'; timeout 5 bash $o" % ifs,
+            "o='-c %s'; bash -- $o" % ifs,
+            "bash ./$name.sh",
             "x='1 -R o/r'; gh issue view $x",
             "gh issue view $n -R o/pub",
             "d='. -c core.sshCommand=x'; git -C $d status",
             "git add *.py",
             "x='1 %s'; env A=$x 1" % MERGE,
-            "a=(-c '%s'); bash \"${a[@]}\"" % MERGE,
-            "set -- -c '%s'; bash \"$@\"" % MERGE,
-            "f() { bash \"$@\"; }; f -c '%s'" % MERGE,
-            "set -- x -c '%s'; bash \"${@:2}\"" % MERGE,
             "a=(-exec %s \\;); find . -maxdepth 0 \"${a[@]}\"" % MERGE,
             "a=(5 %s); timeout \"${a[@]}\"" % MERGE,
-            ": > -c; : > '%s'; bash *" % MERGE,
             "export D=$((now + 300))",
             "export PATH=$PATH:/x",
             "o='1 GIT_SSH_COMMAND=x'; builtin export a=$o",
@@ -1497,6 +1490,16 @@ class RunTimeWordTests(GuardCase):
             "x=c; bash -\"$x\" '%s'" % MERGE,
             "x=-c; env bash $x '%s'" % MERGE,
             "a=(-c); bash \"${a[@]}\" '%s'" % MERGE,
+            # Also as the last word (R30.2), so these carry this reason now.
+            "o='-c %s'; bash $o" % ifs,  # R29, seen
+            "bash {-c,'%s'}" % MERGE,  # R29, seen
+            "o='-c %s'; env bash $o" % ifs,
+            "o='-c %s'; timeout 5 bash $o" % ifs,
+            "a=(-c '%s'); bash \"${a[@]}\"" % MERGE,
+            "set -- -c '%s'; bash \"$@\"" % MERGE,
+            "f() { bash \"$@\"; }; f -c '%s'" % MERGE,
+            "set -- x -c '%s'; bash \"${@:2}\"" % MERGE,
+            ": > -c; : > '%s'; bash *" % MERGE,
         ])
         self.check([
             ("t=--foreground; timeout \"$t\" 5 %s" % MERGE, False),
@@ -1507,8 +1510,8 @@ class RunTimeWordTests(GuardCase):
             ("x=n; declare -\"$x\" r=1", False),
             ("o='-p /usr/bin/env ls'; hash $o", False),
             ("o=x; xargs -I\"$o\" echo < f", False),
-            # Stay allowed (R29.3).
-            ("bash \"$script\"", True),
+            # Stay allowed (R29.3; R30.2 replaced bash "$script" with this).
+            ("bash -- \"$script\"", True),
             ("find \"$dir\" -name x", True),
             ("timeout \"$t\" true", True),
             ("gh issue view \"$n\" -R o/pub", True),
@@ -1517,6 +1520,41 @@ class RunTimeWordTests(GuardCase):
             ("cp f{,.bak} && ls *.md && echo $x {a,b}", True),
             ("printf '%s\\n' \"$@\"; for a in \"$@\"; do echo \"$a\"; done", True),
             ("command -v \"$x\" && env FOO=\"$x\" true", True),
+        ])
+
+    def test_run_time_words_as_bash_script_names(self):
+        # R30.2: a run-time word in bash's option position may be an option
+        # such as -s, which reads commands from standard input, also as the
+        # last word. After a literal -- or - it is the script name: for o in -,
+        # -s, -c, -i, --, -O, +O, --rcfile, --init-file and '-s -c', bash -- "$o"
+        # and bash - "$o" read nothing from standard input and ran no option in
+        # bash 5.1.16 and 5.3.9. A word with a literal start that no option has
+        # ("./$name.sh") is the script name too.
+        stdin = ["o=-s; bash \"$o\" <<< '%s'" % MERGE, "o=-s; echo '%s' | bash \"$o\"" % MERGE]
+        wrappers = ["%s", "{ %s; }", "if :; then %s; fi", "f() { %s; }; f", "%s | cat",
+                    "(%s)", "true && %s", "x=1; %s"]
+        seen = [wrap % command for command in stdin for wrap in wrappers]  # the R29 grid's 16
+        self.denied_for("could be an option such as -c", seen + [
+            "x=-s; echo '%s' | bash \"$x\"" % MERGE,  # found in round 2
+            "bash \"$script\"",
+            "bash -x \"$script\"",
+            "bash --norc \"$script\"",
+            "bash -o pipefail \"$script\"",
+            "env bash \"$script\"",
+            "rbash \"$script\"",
+            "bash \"$o\"x",
+            "bash -\"$o\"",
+            "bash ~",
+            "bash ~+",
+        ])
+        self.check([
+            ("bash -- \"$script\"", True),
+            ("bash ./x.sh", True),
+            ("bash \"./$name.sh\"", True),
+            ("bash - \"$script\"", True),
+            ("bash -e -- \"$script\" \"$arg\"", True),
+            ("o=-s; bash -- \"$o\" <<< '%s'" % MERGE, True),  # runs the file -s, if any
+            ("bash -c -- \"$o\"", False),  # the command text is known only at run time
         ])
 
     def test_array_assignment_elements(self):
@@ -1724,6 +1762,10 @@ class EnvironmentAndGitTests(GuardCase):
             ("git --exec-path %s status" % self.w, False),
             ("git --exec-path", True),
             ("git -C repo --exec-path", True),
+            # R30.1: like an interpreter, git is not followed into the programs
+            # that its configuration, hooks or options such as grep -O run; this
+            # stays a documented limit.
+            ("git grep -O'%s #' a" % MERGE, True),
         ])
         self.assertIn("-c", self.denied("git -c alias.x=push x"))
 
