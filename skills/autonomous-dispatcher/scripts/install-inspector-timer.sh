@@ -12,8 +12,11 @@
 # the job's own line and no other line is touched. cron reads the schedule in
 # the host's local time zone.
 #
-# Exit codes: 0 success (incl. nothing to do); 1 error. Every failure leaves
-# the crontab unchanged.
+# Exit codes: 0 success (incl. nothing to do); 1 error. A failure before the
+# new table is written leaves the crontab unchanged. A failure of the
+# read-back after it exits 1 with the new table already installed, so the
+# job's line may already be in place: check `crontab -l`, or run the
+# installer again, which replaces that line.
 
 set -uo pipefail
 
@@ -29,7 +32,7 @@ die() {
 }
 
 usage() {
-  echo 'Usage: install-inspector-timer.sh --job daily|weekly|watchdog --schedule "<cron>" --config <path> [--uninstall]' >&2
+  echo 'Usage: install-inspector-timer.sh --job daily|weekly|watchdog --schedule "<cron>" --config <path> [--uninstall] [-h|--help]' >&2
 }
 
 JOB=""
@@ -140,9 +143,10 @@ STATE_DIR="$("$PYTHON3" -I "$RUN_PY" config-check --config "$CONFIG_ABS" --job "
 [[ -n "$STATE_DIR" && "$STATE_DIR" == /* ]] || die "config-check printed no absolute state_dir: ${STATE_DIR}"
 reject_unsafe "state_dir" "$STATE_DIR"
 
-# (mkdir -p -m would set the mode of the deepest directory only; chmod makes
-# the intent explicit and also tightens a logs directory that already exists.)
-# Directories created here are 0700 (umask 077); existing ones are not changed.
+# A missing state dir and its missing parents are created 0700 (umask 077);
+# an existing state dir and its parents are left as they are. logs is set to
+# 0700 even when it already exists (mkdir -p -m would set the mode of the
+# deepest directory only, and only when it creates it).
 (umask 077 && mkdir -p "${STATE_DIR}/logs") || die "cannot create ${STATE_DIR}/logs"
 chmod 700 "${STATE_DIR}/logs" || die "cannot set mode 700 on ${STATE_DIR}/logs"
 

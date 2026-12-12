@@ -32,15 +32,17 @@ trap 'rm -rf "$TMPDIR_T"' EXIT
 export HOME="$TMPDIR_T/home"
 mkdir -p "$HOME" "$TMPDIR_T/bin"
 export FAKE_CRONTAB_FILE="$TMPDIR_T/crontab.table"
-unset FAKE_CRONTAB_FAIL
+unset FAKE_CRONTAB_FAIL FAKE_CRONTAB_FAIL_AFTER_WRITE
 
 # Fake crontab: `-l` prints the table (exit 1 and "no crontab for" when there
-# is none, or a different error when FAKE_CRONTAB_FAIL is set); `crontab FILE`
+# is none, or a different error when FAKE_CRONTAB_FAIL is set, or once a table
+# was written while FAKE_CRONTAB_FAIL_AFTER_WRITE is set); `crontab FILE`
 # installs FILE as the table.
 cat > "$TMPDIR_T/bin/crontab" <<'FAKE'
 #!/bin/bash
 if [[ "${1:-}" == "-l" ]]; then
-  if [[ -n "${FAKE_CRONTAB_FAIL:-}" ]]; then
+  if [[ -n "${FAKE_CRONTAB_FAIL:-}" ]] ||
+     [[ -n "${FAKE_CRONTAB_FAIL_AFTER_WRITE:-}" && -e "$FAKE_CRONTAB_FILE.written" ]]; then
     echo "crontab: cannot read the spool directory: Permission denied" >&2
     exit 1
   fi
@@ -52,6 +54,9 @@ if [[ "${1:-}" == "-l" ]]; then
   exit 0
 fi
 cp "$1" "$FAKE_CRONTAB_FILE"
+if [[ -n "${FAKE_CRONTAB_FAIL_AFTER_WRITE:-}" ]]; then
+  : > "$FAKE_CRONTAB_FILE.written"
+fi
 FAKE
 chmod 755 "$TMPDIR_T/bin/crontab"
 export PATH="$TMPDIR_T/bin:$PATH"
@@ -215,6 +220,35 @@ if table | grep -q -F -- "--config '$CFG' "; then pass "absolute config path"; e
 echo "=== TC-IIT-14: -h prints usage and exits 0 ==="
 run_installer -h
 assert_eq "exit" "0" "$?"
+if grep -q -F -- '[--uninstall] [-h|--help]' "$TMPDIR_T/err"; then
+  pass "usage names -h|--help"
+else
+  fail "usage lacks -h|--help: $(cat "$TMPDIR_T/err")"
+fi
+
+echo "=== TC-IIT-15: an existing state dir keeps its mode; an existing logs dir becomes 700 ==="
+reset_table
+STATE3="$TMPDIR_T/state3/deep"
+mkdir -p "$STATE3/logs"
+chmod 755 "$TMPDIR_T/state3" "$STATE3" "$STATE3/logs"
+CFG3="$TMPDIR_T/inspector3.json"
+mkcfg "$CFG3" "$STATE3"
+run_installer --job watchdog --schedule "0 * * * *" --config "$CFG3"
+assert_eq "exit" "0" "$?"
+assert_eq "existing logs mode" "700" "$(stat -c %a "$STATE3/logs")"
+assert_eq "existing state dir mode" "755" "$(stat -c %a "$STATE3")"
+assert_eq "existing state dir parent mode" "755" "$(stat -c %a "$TMPDIR_T/state3")"
+
+echo "=== TC-IIT-16: a read-back failure exits 1 with the new line already in place ==="
+reset_table
+rm -f "$FAKE_CRONTAB_FILE.written"
+export FAKE_CRONTAB_FAIL_AFTER_WRITE=1
+run_installer --job daily --schedule "0 2 * * *" --config "$CFG"
+assert_eq "exit" "1" "$?"
+unset FAKE_CRONTAB_FAIL_AFTER_WRITE
+rm -f "$FAKE_CRONTAB_FILE.written"
+assert_eq "line in place" "1" "$(marker_count daily)"
+if table | grep -q -F -- "0 2 * * * PATH="; then pass "the new schedule"; else fail "not the new line: $(table)"; fi
 
 echo
 echo "Results: ${PASS} passed, ${FAIL} failed"
