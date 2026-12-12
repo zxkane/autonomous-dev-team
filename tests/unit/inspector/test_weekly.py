@@ -19,8 +19,13 @@ from world import (ALPHA, BETA, GH_TOKEN, NOW, PASS2, PIPELINE, PRIVATE_PATTERNS
 
 UTC = datetime.timezone.utc
 SINCE = NOW - datetime.timedelta(days=7)  # 2026-12-05 01:00 UTC
-EXPIRY_COMMENT = ("No owner response in 14 days; closed by the inspector. "
-                  "Reopen and relabel proposal to revive.")
+def expiry_comment(days=14):
+    return ("No owner response in %d days; closed by the inspector. To go ahead, "
+            "reopen it and replace its proposal or proposal-reviewed label with autonomous."
+            % days)
+
+
+EXPIRY_COMMENT = expiry_comment()
 PORCELAIN = ("worktree /x/main\nHEAD aaa\nbranch refs/heads/main\n\n"
              "worktree /x/wt1\nHEAD bbb\ndetached\n\n"
              "worktree /x/wt2\nHEAD ccc\ndetached\nprunable gitdir file points to nowhere\n\n"
@@ -484,6 +489,16 @@ class ExpireTests(WeeklyCase):
         self.assertEqual(state.findings["ci:%s:K20" % ALPHA].status_changed, NOW)
         self.assertEqual(state.findings["cveissue:%s" % ALPHA].status, "expired")
         self.assertEqual(state.findings["ci:%s:K21" % ALPHA].status, "active")
+
+    def test_comment_names_the_configured_expiry_days(self):
+        cfg = self.make_cfg(limits=Limits(lock_wait_seconds=1, proposal_expiry_days=5),
+                            projects=self.cfg.projects)
+        self.proposal(20, marker_days=6)
+        self.proposal(21, marker_days=4)  # younger than 5 days: kept
+        closed = weekly.expire(cfg, self.deps(), State(), NOW)
+        self.assertEqual(closed, ["%s#20" % ALPHA])
+        self.assertEqual([text for _, _, text in self.world.closes], [expiry_comment(5)])
+        self.assertIn("in 5 days", self.world.closes[0][2])
 
     def test_expire_never_touches_pipeline_labeled_issues(self):
         for n, label in enumerate(("autonomous", "in-progress", "pending-review", "reviewing",

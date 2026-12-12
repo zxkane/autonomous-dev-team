@@ -38,8 +38,12 @@ logger = logging.getLogger("inspector.weekly")
 LOG_FILE = os.path.join("logs", "weekly.log")
 PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "weekly.md")
 SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXPIRY_COMMENT = ("No owner response in 14 days; closed by the inspector. "
-                  "Reopen and relabel proposal to revive.")
+# {days} is limits.proposal_expiry_days. Reopening alone would not help: expiry
+# counts from the latest review marker, so only leaving the proposal labels
+# (for autonomous) keeps the issue out of the next weekly run's expiry.
+EXPIRY_COMMENT = ("No owner response in {days} days; closed by the inspector. "
+                  "To go ahead, reopen it and replace its proposal or proposal-reviewed "
+                  "label with autonomous.")
 REPORT_TOOLS = "Read,Write"
 GIT_TIMEOUT = 30
 METRICS_REPORT_TIMEOUT = 120
@@ -129,7 +133,8 @@ def expire(cfg, deps: Deps, state: State, now: datetime.datetime, *,
                 if reviewed is None or now - reviewed < limit:
                     continue
                 if not dry_run:
-                    gh.close_not_planned(repo, number, EXPIRY_COMMENT)
+                    gh.close_not_planned(repo, number, EXPIRY_COMMENT.format(
+                        days=cfg.limits.proposal_expiry_days))
             except GhError as exc:
                 logger.warning("cannot expire %s: %s", ref, error_text(exc))
                 continue
