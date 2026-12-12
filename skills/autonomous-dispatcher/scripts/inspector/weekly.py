@@ -590,7 +590,7 @@ class _Run:
         self.stage = "start"
         self.outcome = Outcome()
         self.code_dirs: Dict[str, str] = {}
-        self.trees: Dict[str, str] = {}
+        self.trees: List[Tuple[str, str]] = []
         self.expired: List[str] = []
         self.stuck: List[str] = []
         self.suggestion_count = 0

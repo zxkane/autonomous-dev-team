@@ -100,12 +100,12 @@ class Outcome:
 class ProposalRunner:
     """Runs a list of proposal actions in the order that protects private source.
 
-    `code_dirs` maps a repo to its extracted source; `trees` maps a repo to the
-    directory that holds its archive and source (what a purge deletes)."""
+    `code_dirs` maps a repo to its extracted source; `trees` lists (repo, directory) pairs, one per tree made: the
+    directory holds an archive and source (what a purge deletes)."""
 
     def __init__(self, cfg, deps: Deps, gh: GitHub, state: State, now: datetime.datetime,
                  work: str, outcome: Outcome, code_dirs: Dict[str, str],
-                 trees: Dict[str, str]):
+                 trees: List[Tuple[str, str]]):
         self.cfg, self.deps, self.gh, self.state, self.now = cfg, deps, gh, state, now
         self.work, self.outcome = work, outcome
         self.code_dirs, self.trees = code_dirs, trees
@@ -127,7 +127,7 @@ class ProposalRunner:
                 continue
             self._fetched += 1
             base = os.path.join(self.work, "fetched", str(self._fetched))
-            self.trees[repo] = base  # registered first, so a purge also removes a partial one
+            self.trees.append((repo, base))  # registered first, so a purge also removes a partial one
             try:
                 os.makedirs(base, mode=0o700, exist_ok=True)
                 archive = os.path.join(base, "source.tar")
@@ -159,7 +159,7 @@ class ProposalRunner:
         """Delete everything this run made for non-public repos: unpacked
         source, session workdirs and guard configs, plus `extra_private`.
         Fails closed."""
-        paths = [tree for repo, tree in self.trees.items() if repo not in public]
+        paths = [tree for repo, tree in self.trees if repo not in public]
         paths += list(extra_private)
         for i in private_indexes:
             paths += [os.path.join(self.work, "session-%d" % i),

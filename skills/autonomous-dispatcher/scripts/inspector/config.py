@@ -201,6 +201,9 @@ def load_config(path: str) -> Config:
     ids = [p.id for p in projects]
     if len(ids) != len(set(ids)):
         raise ConfigError("projects: duplicate id")
+    repos = [p.repo for p in projects]
+    if len(repos) != len(set(repos)):
+        raise ConfigError("projects: duplicate repo")
     watchdog = _fields(Watchdog, _obj(data, "watchdog"), "watchdog")
     # A path on the remote host: never expanded with the local home.
     if watchdog.last_success_path and not watchdog.last_success_path.startswith("/"):

@@ -70,7 +70,7 @@ class _Run:
         self.root_ts: Optional[str] = None
         self.failures: List[Item] = []
         self.code_dirs: Dict[str, str] = {}
-        self.trees: Dict[str, str] = {}
+        self.trees: List[Tuple[str, str]] = []
         self.outcome = Outcome()
         self.posted_items = 0
         self.crontab_text: Optional[str] = None
@@ -219,7 +219,7 @@ class _Run:
     def _osv(self, project: Project) -> List[Finding]:
         base = os.path.join(self.work, project.id)
         os.makedirs(base, mode=0o700, exist_ok=True)
-        self.trees[project.repo] = base
+        self.trees.append((project.repo, base))
         archive = os.path.join(base, "source.tar")
         self.gh.tarball(project.repo, archive)
         code_dir = osv.extract_tarball(archive, os.path.join(base, "src"))

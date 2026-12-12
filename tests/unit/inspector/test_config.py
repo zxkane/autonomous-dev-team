@@ -124,6 +124,15 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(config.ConfigError, msg="%s=%r" % (key, bad)):
                 config.load_config(self._write(data))
 
+    def test_duplicate_project_repo_rejected(self):
+        data = _example()
+        other = dict(data["projects"][0])
+        other["id"] = other["id"] + "-two"
+        data["projects"].append(other)
+        with self.assertRaises(config.ConfigError) as cm:
+            config.load_config(self._write(data))
+        self.assertIn("duplicate repo", str(cm.exception))
+
     def test_duplicate_project_id_rejected(self):
         data = _example()
         data["projects"].append(dict(data["projects"][0]))
