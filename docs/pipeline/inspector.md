@@ -103,7 +103,7 @@ Each entry of `projects`:
 | `local_dir` | path | required | Local checkout of the project; the weekly job lists its git worktrees. |
 | `tick_log` | path | required | The project's dispatcher tick log, read by the daily dispatcher check. |
 | `cron_marker` | string | required | Text that must appear in an active line of the host's crontab for the project's dispatcher; if none does, the daily report flags a missing dispatcher cron entry. |
-| `metrics_path` | path | none | The project's pipeline metrics log, read by the weekly job. |
+| `metrics_path` | path | none | The project's pipeline metrics log, read by the weekly job. When it is set but the file is missing (or is not a regular file), or the log's report fails, the weekly report lists the metrics file among that project's sources that could not be read; event counts already read are kept. |
 | `exclude_head_prefixes` | list of strings | empty | Merged pull requests whose head branch starts with one of these are not counted as development work in the weekly numbers. |
 
 `limits` (every key optional; the file may hold `{}`):

@@ -373,29 +373,47 @@ class OtherMetricsTests(WeeklyCase):
         with open(self.metrics_file, "w", encoding="utf-8") as fh:
             fh.write("\n".join(json.dumps(x) for x in lines) + "\nnot json\n{\"event\": 1}\n")
         self.world.metrics_report = "R" * 9000
-        metrics = self.project(self.collect())["metrics"]
+        project = self.project(self.collect())
+        metrics = project["metrics"]
         self.assertEqual(metrics["events"], {"dispatch_retry": 2, "agent_drop": 1,
                                              "dispatch_stale": 1})
         self.assertEqual(metrics["report"], "R" * 8000)
         self.assertIsNone(metrics["report_error"])
+        self.assertEqual(project["errors"], [])
         call = next(c for c in self.world.calls if c["argv"][0] == "bash")
         self.assertEqual(call["argv"][0], "bash")
         self.assertTrue(call["argv"][1].endswith("/scripts/metrics-report.sh"))
         self.assertEqual(call["argv"][2:], ["--since", "2026-12-05", "--file", self.metrics_file])
         self.assertEqual(call["timeout"], 120)
 
-    def test_failed_report_keeps_the_event_counts(self):
+    def test_failed_report_keeps_the_event_counts_and_is_an_error(self):
+        with open(self.metrics_file, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": "2026-12-09T00:00:00Z", "event": "agent_drop"}) + "\n")
         self.world.metrics_report = None
-        metrics = self.project(self.collect())["metrics"]
+        project = self.project(self.collect())
+        metrics = project["metrics"]
         self.assertIsNone(metrics["report"])
         self.assertIn("metrics-report", metrics["report_error"])
-        self.assertEqual(metrics["events"], {"dispatch_retry": 0, "agent_drop": 0,
+        self.assertEqual(metrics["events"], {"dispatch_retry": 0, "agent_drop": 1,
                                              "dispatch_stale": 0})
+        self.assertEqual(project["errors"], ["metrics"])
 
-    def test_no_metrics_file_means_null(self):
-        self.assertIsNone(self.project(self.collect(), "beta")["metrics"])  # no metrics_path
+    def test_no_metrics_path_is_null_and_a_missing_configured_file_is_an_error(self):
         os.unlink(self.metrics_file)
-        self.assertIsNone(self.project(self.collect())["metrics"])
+        for case in ("missing", "a directory"):
+            with self.subTest(case):
+                if case == "a directory":
+                    os.mkdir(self.metrics_file)
+                self.world.calls.clear()
+                metrics = self.collect()
+                alpha, beta = self.project(metrics), self.project(metrics, "beta")
+                self.assertIsNone(alpha["metrics"])
+                self.assertEqual(alpha["errors"], ["metrics"])
+                self.assertIsNone(beta["metrics"])  # no metrics_path: nothing to read
+                self.assertEqual(beta["errors"], [])
+                reports = [c for c in self.world.calls if c["argv"][0] == "bash"
+                           and c["argv"][1].endswith("/metrics-report.sh")]
+                self.assertEqual(reports, [])
 
     def test_daily_runs_in_the_window(self):
         store = StateStore(self.state_dir)
@@ -697,6 +715,16 @@ class ReportFlowTests(WeeklyCase):
         self.assertEqual(len(self.posts), 1)  # nothing moved, nothing to detail
         self.assertEqual(self.runs()[0]["report"], "fallback")
         self.assertTrue(self.runs()[0]["ok"])
+
+    def test_a_missing_configured_metrics_file_is_named_in_the_fallback_summary(self):
+        os.unlink(self.metrics_file)
+        self.world.session_rc = 1
+        self.assertEqual(self.run_weekly(), 0)
+        root = self.posts[0]["text"].split("\n")
+        alpha = next(line for line in root if line.startswith("• alpha："))
+        self.assertTrue(alpha.endswith("；数据读取失败：指标文件"), alpha)
+        beta = next(line for line in root if line.startswith("• beta："))
+        self.assertNotIn("数据读取失败", beta)  # beta configures no metrics file
 
     def test_no_summary_section_is_a_model_failure(self):
         for text in ("no sections at all", "## 摘要\n\n\n## 细节\nx\n", "## 细节\nonly details\n"):

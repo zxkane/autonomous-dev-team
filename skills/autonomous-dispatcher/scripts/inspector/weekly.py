@@ -280,9 +280,15 @@ def _trusted(comment: dict, trusted: set) -> bool:
 
 
 def _metrics_file(deps: Deps, project, since: datetime.datetime) -> Optional[dict]:
+    """The event counts and report of the project's metrics log; None when it
+    configures none. A configured log that is not a regular file raises (it is
+    never opened, so a FIFO cannot block the job). A failed report keeps the
+    counts and sets report_error; _project_metrics reports both as an error."""
     path = project.metrics_path
-    if not path or not os.path.isfile(path):
+    if not path:
         return None
+    if not os.path.isfile(path):
+        raise OSError("the configured metrics file is missing or not a regular file")
     events = dict.fromkeys(EVENTS, 0)
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -406,6 +412,11 @@ def _project_metrics(cfg, deps: Deps, gh: GitHub, project, since: datetime.datet
             out["verdicts"], out["envelope_codes"] = _count_reasons(
                 comments, pipeline, trusted, since)
     out["metrics"] = _try(errors, "metrics", lambda: _metrics_file(deps, project, since))
+    if out["metrics"] is not None and out["metrics"]["report_error"] is not None:
+        # The counts were read and stay; only the report failed.
+        logger.warning("weekly metrics report for %s failed: %s",
+                       project.id, out["metrics"]["report_error"])
+        errors.append("metrics")
     out["ci"] = _try(errors, "ci", lambda: _ci(gh, project, since))
     out["dependabot_open"] = _try(errors, "dependabot", lambda: _dependabot(gh, project, now))
     out["cves"] = _cves(cfg, project)
