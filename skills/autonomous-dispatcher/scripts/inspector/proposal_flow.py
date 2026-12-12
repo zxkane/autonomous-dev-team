@@ -12,6 +12,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from typing import Dict, List, Optional, Set, Tuple
@@ -95,6 +96,27 @@ class Outcome:
     session_error: Optional[str] = None
     updated: int = 0
     sessions: int = 0
+
+
+def _bounded(name: str) -> str:
+    return r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])"
+
+
+def private_patterns(cfg) -> List[str]:
+    """cfg.deny_patterns plus, for every non-public project and a non-public
+    pipeline repo, its owner/name, its bounded name and (projects) its bounded
+    id. The guard applies them to writes to public repos only."""
+    out = list(cfg.deny_patterns)
+    named = [(p.repo, p.id) for p in cfg.projects if not p.public]
+    pipeline = cfg.pipeline_repo
+    if pipeline.repo and not pipeline.public:
+        named.append((pipeline.repo, ""))
+    for repo, ident in named:
+        for pattern in (re.escape(repo), _bounded(repo.split("/")[-1]),
+                        _bounded(ident) if ident else ""):
+            if pattern and pattern not in out:
+                out.append(pattern)
+    return out
 
 
 class ProposalRunner:
@@ -188,7 +210,7 @@ class ProposalRunner:
         write_json(path, {
             "write_dirs": write_dirs, "write_repos": [action.repo],
             "public_repos": self.public_repos(),
-            "deny_patterns": list(cfg.deny_patterns), "allowed_labels": SESSION_LABELS,
+            "deny_patterns": private_patterns(cfg), "allowed_labels": SESSION_LABELS,
             "dry_run": False})
         os.chmod(path, 0o600)
         return write_dirs

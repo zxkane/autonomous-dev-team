@@ -23,6 +23,8 @@ UTC = datetime.timezone.utc
 NOW = datetime.datetime(2026, 12, 12, 1, 0, tzinfo=UTC)
 ALPHA, BETA = "example-org/alpha", "example-org/beta"
 PIPELINE = "example-org/pipeline"
+# secret-word plus the private project alpha: owner/name, then its bounded name and id
+PRIVATE_PATTERNS = ["secret-word", r"example\-org/alpha", r"(?<![\w.-])alpha(?![\w.-])"]
 BOT = "example-app[bot]"
 SLACK_TOKEN = "xoxb" + "-daily-test-token"
 GH_TOKEN = "ghs_" + "Z9y8X7w6" * 5

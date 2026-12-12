@@ -23,6 +23,7 @@ Write $workdir/suggestions.json: a JSON list of at most $max_suggestions objects
 - `repo`: for `code`, one of the `repo` values in metrics.json `repos`; for `config`, the repository the evidence comes from.
 - `rationale`: English, because it becomes the brief of an English GitHub issue. State the evidence (quote the numbers from metrics.json) and the expected effect.
 - `slug`: lower-case letters and digits in words joined by single hyphens, at most 40 characters, such as `speed-up-ci`. Use the same slug when you make the same suggestion again.
-Suggest only what the numbers support, and nothing that is already in metrics.json `suggestions` (open, declined or expired). For a repository whose `public` is true, the rationale names no other project (call it "a downstream project") and no private repository, host name, account ID, instance ID, channel ID, email address or internal link. Write `[]` when nothing qualifies.
+Suggest only what the numbers support, and nothing that is already in metrics.json `suggestions` (open, declined or expired). For a repository whose `public` is true, the rationale names no other project (call it "a downstream project") and no private repository, host name, account ID, instance ID, channel ID, email address or internal link. A suggestion for a public project repository cites only that repository's own metrics. A suggestion for the pipeline repository may use other projects' pipeline numbers only generically, as "a downstream project", never with their names, links or identifiers.
+Write `[]` when nothing qualifies.
 
 When both files are written, reply with one line: DONE

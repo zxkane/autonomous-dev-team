@@ -12,7 +12,7 @@ from inspector import cli, daily, proposal_flow, slack
 from inspector.model import Finding, Limits
 from inspector.runner import Deps
 from inspector.state import Record, State, StateStore
-from world import (ALPHA, BETA, GH_TOKEN, HERE, NOW, PASS2, PIPELINE, SLACK_TOKEN,
+from world import (ALPHA, BETA, GH_TOKEN, HERE, NOW, PASS2, PIPELINE, PRIVATE_PATTERNS, SLACK_TOKEN,
                    JobCase, bot_comment, ci_run, creates_issue, owner_comment, stalled_issue,
                    status)
 
@@ -207,7 +207,7 @@ class ProposalTests(DailyCase):
         self.assertEqual(sess["guard"], {
             "write_dirs": [sess["cwd"], os.path.join(self.tmp, "extra")],
             "write_repos": [ALPHA], "public_repos": [BETA, PIPELINE],
-            "deny_patterns": ["secret-word"], "allowed_labels": ["proposal"],
+            "deny_patterns": PRIVATE_PATTERNS, "allowed_labels": ["proposal"],
             "dry_run": False})
         self.assertEqual(sess["input"]["repo"], ALPHA)
         self.assertEqual(sess["input"]["action"], "create")

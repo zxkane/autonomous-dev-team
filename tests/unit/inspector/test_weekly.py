@@ -13,7 +13,8 @@ from inspector.config import Host
 from inspector.model import Limits
 from inspector.runner import Deps
 from inspector.state import Record, State, StateStore
-from world import (ALPHA, BETA, GH_TOKEN, NOW, PASS2, PIPELINE, SLACK_TOKEN, JobCase,
+from world import (ALPHA, BETA, GH_TOKEN, NOW, PASS2, PIPELINE, PRIVATE_PATTERNS, SLACK_TOKEN,
+                   JobCase,
                    bot_comment, creates_issue, status)
 
 UTC = datetime.timezone.utc
@@ -557,7 +558,7 @@ class ReportFlowTests(WeeklyCase):
         self.assertEqual(sess["guard_path"], os.path.join(work, "guard-report.json"))
         self.assertEqual(sess["guard"], {
             "write_dirs": [sess["cwd"]], "write_repos": [], "public_repos": [BETA, PIPELINE],
-            "deny_patterns": ["secret-word"], "allowed_labels": [], "dry_run": False})
+            "deny_patterns": PRIVATE_PATTERNS, "allowed_labels": [], "dry_run": False})
         self.assertEqual(self.world.metrics_mode, "0o600")
         prompt = sess["argv"][sess["argv"].index("-p") + 1]
         self.assertIn(sess["cwd"], prompt)
@@ -815,6 +816,37 @@ class SuggestionTests(WeeklyCase):
         self.assertEqual(state.threads["%s#70" % ALPHA], "1700000000.000001")
         self.assertEqual([e[1:] for e in self.world.edits],
                          [(ALPHA, 70, ["proposal-reviewed"], ["proposal"])])
+
+    def test_public_suggestion_naming_a_private_repo_is_not_proposed(self):
+        self.use([suggestion("leak", repo=BETA, title="跟进 alpha",
+                             rationale="Mirror what %s did last week." % ALPHA)])
+        with self.assertLogs("inspector.weekly", "WARNING") as logs:
+            self.assertEqual(self.run_weekly(), 0)
+        self.assertEqual([s for s in self.world.sessions if s["input"] is not None], [])
+        self.assertNotIn("suggestion:%s:leak" % BETA, self.state().findings)
+        text = self.posts[0]["text"]
+        self.assertIn("• 建议：跟进 alpha", text)
+        self.assertNotIn("提案", text.split("• 建议：")[1].split("\n")[0])
+        joined = "\n".join(logs.output)
+        self.assertNotIn("Mirror", joined)
+        self.assertNotIn(ALPHA, joined)
+
+    def test_the_same_text_on_a_private_repo_is_proposed(self):
+        self.use([suggestion("ok", repo=ALPHA, title="跟进 alpha",
+                             rationale="Mirror what %s did last week." % ALPHA)])
+        self.run_weekly()
+        self.assertEqual(len([s for s in self.world.sessions if s["input"] is not None]), 1)
+        self.assertIn("suggestion:%s:ok" % ALPHA, self.state().findings)
+
+    def test_private_patterns_cover_projects_and_a_private_pipeline_repo(self):
+        from inspector import proposal_flow
+        from inspector.config import PipelineRepo
+        import dataclasses
+        cfg = self.cfg
+        self.assertEqual(proposal_flow.private_patterns(cfg), PRIVATE_PATTERNS)
+        cfg = dataclasses.replace(cfg, pipeline_repo=PipelineRepo(repo=PIPELINE, public=False))
+        self.assertEqual(proposal_flow.private_patterns(cfg)[3:], [
+            r"example\-org/pipeline", r"(?<![\w.-])pipeline(?![\w.-])"])
 
     def test_pipeline_repo_suggestion_uses_a_downloaded_source(self):
         self.use([suggestion("ci-speed", repo=PIPELINE, title="流水线提速")])

@@ -21,14 +21,14 @@ import statistics
 import string
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import checks, jobs, messages, proposals, session
+from . import checks, guard, jobs, messages, proposals, session
 from . import slack as slack_mod
 from .cli import EXIT_FAILURE, EXIT_LOCK_TIMEOUT, EXIT_OK
 from .github import GhError, GitHub, normalize_login, parse_time
 from .messages import Item
 from .model import LEDGER_KINDS, Finding
 from .proposal_flow import (Outcome, ProposalRunner, error_text, issue_number, make_item,
-                            write_json)
+                            private_patterns, write_json)
 from .runner import Deps
 from .state import RUNS_FILE, LockTimeout, State, StateStore
 
@@ -687,7 +687,7 @@ class _Run:
             write_json(guard_path, {
                 "write_dirs": [workdir], "write_repos": [],
                 "public_repos": self._runner().public_repos(),
-                "deny_patterns": list(cfg.deny_patterns), "allowed_labels": [],
+                "deny_patterns": private_patterns(cfg), "allowed_labels": [],
                 "dry_run": False})
             prompt = render_prompt(workdir, cfg.limits.weekly_suggestions)
             result = session.run_session(
@@ -722,6 +722,8 @@ class _Run:
         cfg, state, out = self.cfg, self.state, self.outcome
         self.suggestion_count = len(entries)
         projects = {r["repo"]: (r["project"] or r["repo"]) for r in metrics["repos"]}
+        public = set(self._runner().public_repos())
+        patterns = private_patterns(cfg)
         findings: Dict[str, Finding] = {}  # key -> finding, for the configured repos
         order: List[Tuple[str, Optional[Finding]]] = []  # (how to show it, finding)
         for e in entries:
@@ -733,6 +735,11 @@ class _Run:
                 order.append(("config", finding))
             elif e["repo"] not in projects:
                 logger.info("suggestion %s names a repo that is not configured", key)
+                order.append(("plain", finding))
+            elif (e["repo"] in public and
+                  (hit := guard.scan_public(e["title"] + "\n" + e["rationale"], patterns))):
+                logger.warning("suggestion %s names private detail (pattern %s); not proposed",
+                               key, hit)
                 order.append(("plain", finding))
             else:
                 rec = state.findings.get(key)
