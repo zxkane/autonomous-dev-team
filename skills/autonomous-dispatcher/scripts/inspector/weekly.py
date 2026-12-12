@@ -800,10 +800,14 @@ class _Run:
 
     # -- messages -----------------------------------------------------------
 
+    def _range_label(self) -> str:
+        cfg = self.cfg
+        since = self.now - datetime.timedelta(days=cfg.limits.weekly_window_days)
+        return messages.range_label(since, self.now, cfg.timezone)
+
     def _texts(self, metrics: dict, report: Optional[Report], items: List[Item]):
         cfg, out = self.cfg, self.outcome
-        label = messages.range_label(self.now - datetime.timedelta(days=cfg.limits.weekly_window_days),
-                                     self.now, cfg.timezone)
+        label = self._range_label()
         extra = []
         if report is None:
             extra.append(messages.WEEKLY_MODEL_FAILED)
@@ -815,11 +819,9 @@ class _Run:
         return root, messages.weekly_details(moved, report.details if report else [])
 
     def _print(self, metrics: dict) -> None:
-        cfg = self.cfg
-        label = messages.range_label(self.now - datetime.timedelta(days=cfg.limits.weekly_window_days),
-                                     self.now, cfg.timezone)
-        root, _ = messages.weekly_root(label, messages.weekly_fallback_lines(metrics), [], [],
-                                       cfg.limits.root_message_lines)
+        root, _ = messages.weekly_root(self._range_label(),
+                                       messages.weekly_fallback_lines(metrics), [], [],
+                                       self.cfg.limits.root_message_lines)
         print(root)
         print("---")
         print("\n".join(self.expired))
