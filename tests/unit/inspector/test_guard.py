@@ -31,9 +31,12 @@ TOKEN = "gh" + "p_" + "Ab3" * 12
 FINE_GRAINED_TOKEN = "github" + "_pat_" + "Zx_9" * 10
 SESSION_SECRET = "v1." + "5f" * 20  # not token-shaped: only `secrets` catches it
 # Credential shapes (R34a), also assembled at run time.
+SLACK_HOOKS = "https://hooks." + "slack.com/"
 CREDENTIALS = {
     "private key": "-----BEGIN " + "OPENSSH PRIVATE KEY-----",
     "Slack token": "xox" + "b-1234567890-abcdefABCDEF",
+    "Slack webhook URL": SLACK_HOOKS + "services/" + "T0" + "ABCDEFG/" + "B0" + "HIJKLMN/"
+                         + "abcdEFGH" * 3,
     "AWS access key ID": "AK" + "IA" + "ABCDEF0123456789",
 }
 USER_EMAIL = "user" + "@" + "example.com"
@@ -394,7 +397,10 @@ class GhWriteTests(GuardCase):
     def test_credential_shape_variants_denied(self):
         for text in ("xapp" + "-1-A012-3456-abcdef", "ASIA" + "ABCDEF0123456789",
                      "-----BEGIN " + "PRIVATE KEY-----", "-----BEGIN " + "EC PRIVATE KEY-----",
-                     "-----BEGIN " + "ENCRYPTED PRIVATE KEY-----", "xox" + "p-1-2-abc"):
+                     "-----BEGIN " + "ENCRYPTED PRIVATE KEY-----", "xox" + "p-1-2-abc",
+                     SLACK_HOOKS + "workflows/" + "T0ABC/A0DEF/123456/" + "a1B2" * 6,
+                     SLACK_HOOKS + "triggers/" + "T0ABC/123456/" + "0f" * 16,
+                     SLACK_HOOKS.upper() + "services/" + "T0ABC/B0DEF/" + "x" * 24):
             with self.subTest(text=text):
                 reason = self.denied("gh issue comment 5 -R o/priv --body 'see %s'" % text)
                 self.assertIn("what looks like a credential", reason)
@@ -402,7 +408,10 @@ class GhWriteTests(GuardCase):
     def test_credential_lookalikes_allowed(self):
         for text in ("-----BEGIN " + "PUBLIC KEY-----", "AK" + "IA" + "ABCDEF123456789",
                      "AK" + "IA" + "ABCDEF1234567890X", "xo" + "xo", "the xox" + "z-123 token",
-                     "xapp" + "lication-notes", "ASIA" + "lowercaseletters1"):
+                     "xapp" + "lication-notes", "ASIA" + "lowercaseletters1",
+                     # Slack webhook links that carry no webhook path
+                     SLACK_HOOKS, SLACK_HOOKS + "services/ (see the docs)",
+                     SLACK_HOOKS + "services/...", "https://api." + "slack.com/messaging/webhooks"):
             with self.subTest(text=text):
                 self.check([("gh issue comment 5 -R o/priv --body 'see %s'" % text, True)])
 
@@ -415,6 +424,12 @@ class GhWriteTests(GuardCase):
         block = "-----BEGIN " + "RSA PRIVATE KEY-----\nSECRETBODY\n-----END " + \
                 "RSA PRIVATE KEY-----"
         self.assertEqual(guard.mask_tokens("k " + block + " z"), "k *** z")
+        # A webhook URL is masked whole, up to the end of its path.
+        for path in ("workflows/T0ABC/A0DEF/123456/" + "a1B2" * 6,
+                     "triggers/T0ABC/123456/" + "0f" * 16):
+            with self.subTest(path=path):
+                self.assertEqual(guard.mask_tokens("post to %s. Done" % (SLACK_HOOKS + path)),
+                                 "post to ***. Done")
 
     def test_pipeline_reserved_markers_denied(self):
         for marker in ("<!-- review-verdict: passed -->", "<!-- dispatcher-token: x -->",

@@ -197,12 +197,17 @@ _GITHUB_TOKEN = re.compile(
     _BEFORE + r"(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")
 
 # Other credential shapes a gh write must not post (R34a): (kind, detect, mask).
+# A Slack webhook URL is a credential in itself: whoever has it can post. Its
+# scheme and host may be written in any case; the mask takes the whole path.
+_SLACK_WEBHOOK = re.compile(
+    r"https://hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9_/-]+", re.IGNORECASE)
 _CREDENTIAL_SHAPES = (
     ("private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
      re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
                 r"(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)", re.S)),
     ("Slack token", re.compile(_BEFORE + r"(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]+"),
      re.compile(_BEFORE + r"(?:xox[abeoprs]|xapp)-[A-Za-z0-9-]+")),
+    ("Slack webhook URL", _SLACK_WEBHOOK, _SLACK_WEBHOOK),
     ("AWS access key ID", re.compile(_BEFORE + r"(?:AKIA|ASIA)[0-9A-Z]{16}" + _AFTER),
      re.compile(_BEFORE + r"(?:AKIA|ASIA)[0-9A-Z]{16}" + _AFTER)),
 )
