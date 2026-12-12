@@ -406,12 +406,13 @@ def _project_metrics(cfg, deps: Deps, gh: GitHub, project, since: datetime.datet
         if pipeline is not None:
             out["verdicts"], out["envelope_codes"] = _count_reasons(
                 comments, pipeline, trusted, since)
-    out["metrics"] = _try(errors, "metrics", lambda: _metrics_file(deps, project, since))
-    if out["metrics"] is not None and out["metrics"]["report_error"] is not None:
+    metrics = _try(errors, "metrics", lambda: _metrics_file(deps, project, since))
+    if metrics is not None and metrics["report_error"] is not None:
         # The counts were read and stay; only the report failed.
         logger.warning("weekly metrics report for %s failed: %s",
-                       project.id, out["metrics"]["report_error"])
+                       project.id, metrics["report_error"])
         errors.append("metrics")
+    out["metrics"] = metrics
     out["ci"] = _try(errors, "ci", lambda: _ci(gh, project, since))
     out["dependabot_open"] = _try(errors, "dependabot", lambda: _dependabot(gh, project, now))
     out["cves"] = _cves(cfg, project)
