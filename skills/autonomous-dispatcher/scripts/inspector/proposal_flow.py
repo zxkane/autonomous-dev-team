@@ -99,7 +99,9 @@ class Outcome:
 
 
 def _bounded(name: str) -> str:
-    return r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])"
+    # ASCII classes, not \w: \w matches Chinese characters, so a name written
+    # right next to Chinese text would slip through.
+    return r"(?<![A-Za-z0-9_.-])" + re.escape(name) + r"(?![A-Za-z0-9_.-])"
 
 
 def private_patterns(cfg) -> List[str]:

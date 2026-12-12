@@ -838,6 +838,20 @@ class SuggestionTests(WeeklyCase):
         self.assertEqual(len([s for s in self.world.sessions if s["input"] is not None]), 1)
         self.assertIn("suggestion:%s:ok" % ALPHA, self.state().findings)
 
+    def test_private_names_are_matched_next_to_chinese_text(self):
+        from inspector import guard, proposal_flow
+        patterns = proposal_flow.private_patterns(self.cfg)
+        for text in ("跟进alpha", "alpha的问题", "see alpha now"):
+            self.assertIsNotNone(guard.scan_public(text, patterns), text)
+        for text in ("alphabet", "alpha-tools", "x.alpha"):
+            self.assertIsNone(guard.scan_public(text, patterns), text)
+
+    def test_public_suggestion_with_a_name_next_to_chinese_is_not_proposed(self):
+        self.use([suggestion("cjk", repo=BETA, title="跟进", rationale="参考跟进alpha的做法。")])
+        self.assertEqual(self.run_weekly(), 0)
+        self.assertEqual([s for s in self.world.sessions if s["input"] is not None], [])
+        self.assertNotIn("suggestion:%s:cjk" % BETA, self.state().findings)
+
     def test_private_patterns_cover_projects_and_a_private_pipeline_repo(self):
         from inspector import proposal_flow
         from inspector.config import PipelineRepo
@@ -846,7 +860,7 @@ class SuggestionTests(WeeklyCase):
         self.assertEqual(proposal_flow.private_patterns(cfg), PRIVATE_PATTERNS)
         cfg = dataclasses.replace(cfg, pipeline_repo=PipelineRepo(repo=PIPELINE, public=False))
         self.assertEqual(proposal_flow.private_patterns(cfg)[3:], [
-            r"example\-org/pipeline", r"(?<![\w.-])pipeline(?![\w.-])"])
+            r"example\-org/pipeline", r"(?<![A-Za-z0-9_.-])pipeline(?![A-Za-z0-9_.-])"])
 
     def test_pipeline_repo_suggestion_uses_a_downloaded_source(self):
         self.use([suggestion("ci-speed", repo=PIPELINE, title="流水线提速")])
