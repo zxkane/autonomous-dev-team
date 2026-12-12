@@ -1,0 +1,6 @@
+[
+ {"number": 5, "title": "Stalled work", "labels": [{"name": "stalled"}, {"name": "bug"}], "updatedAt": "2026-12-11T06:00:00Z", "author": {"login": "app/example-bot", "is_bot": true}, "url": "https://github.com/example-org/example-repo/issues/5"},
+ {"number": 7, "title": "Idle work", "labels": [{"name": "in-progress"}], "updatedAt": "2026-12-11T10:00:00Z", "author": {"login": "example-owner", "is_bot": false}, "url": "https://github.com/example-org/example-repo/issues/7"},
+ {"number": 8, "title": "Fresh work", "labels": [{"name": "pending-review"}], "updatedAt": "2026-12-11T16:30:00Z", "author": {"login": "example-owner", "is_bot": false}, "url": "https://github.com/example-org/example-repo/issues/8"},
+ {"number": 9, "title": "Plain issue", "labels": [{"name": "enhancement"}], "updatedAt": "2026-11-01T00:00:00Z", "author": {"login": "example-owner", "is_bot": false}, "url": "https://github.com/example-org/example-repo/issues/9"}
+]

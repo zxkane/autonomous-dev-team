@@ -308,7 +308,12 @@ jobs:
             skills/autonomous-common/scripts/install-claude-hooks.sh \
             skills/autonomous-common/scripts/install-project-hooks.sh \
             tests/unit/test-hooks-bash32.sh \
-            tests/e2e/run-hooks-bash32.sh
+            tests/e2e/run-hooks-bash32.sh \
+            skills/autonomous-dispatcher/scripts/install-inspector-timer.sh \
+            skills/autonomous-dispatcher/scripts/install-osv-scanner.sh \
+            tests/unit/test-inspector.sh \
+            tests/unit/test-install-inspector-timer.sh \
+            tests/unit/test-install-osv-scanner.sh
 
       # Shell-idiom ratchet ([INV-130]): no growth of unguarded nullable-jq
       # `.body` string-ops or unjustified `|| true`/`|| echo` swallows vs the

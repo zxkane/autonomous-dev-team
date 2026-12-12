@@ -1,0 +1,108 @@
+{
+  "results": [
+    {
+      "source": {
+        "path": "/work/src/api/package-lock.json",
+        "type": "lockfile"
+      },
+      "packages": [
+        {
+          "package": {
+            "name": "example-lib",
+            "version": "1.0.0",
+            "ecosystem": "npm"
+          },
+          "vulnerabilities": [
+            {
+              "id": "GHSA-aaaa-bbbb-cccc",
+              "aliases": ["CVE-2099-0001"],
+              "summary": "Prototype pollution in example-lib",
+              "affected": [
+                {
+                  "package": {"name": "example-lib", "ecosystem": "npm"},
+                  "ranges": [
+                    {
+                      "type": "SEMVER",
+                      "events": [{"introduced": "0"}, {"fixed": "1.0.3"}]
+                    }
+                  ]
+                },
+                {
+                  "package": {"name": "unrelated-lib", "ecosystem": "npm"},
+                  "ranges": [
+                    {
+                      "type": "SEMVER",
+                      "events": [{"introduced": "0"}, {"fixed": "9.9.9"}]
+                    }
+                  ]
+                }
+              ],
+              "database_specific": {"severity": "HIGH"}
+            },
+            {
+              "id": "OSV-2099-0001",
+              "aliases": ["CVE-2099-0001", "CVE-2099-0002"],
+              "summary": "",
+              "affected": [
+                {
+                  "package": {"name": "example-lib", "ecosystem": "npm"},
+                  "ranges": [
+                    {
+                      "type": "SEMVER",
+                      "events": [{"introduced": "0"}, {"fixed": "1.0.3"}, {"fixed": "1.1.0"}]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "GHSA-zzzz-yyyy-xxxx",
+              "aliases": ["CVE-2099-0100"],
+              "summary": "A different advisory on the same package",
+              "database_specific": {"severity": "LOW"}
+            }
+          ],
+          "groups": [
+            {
+              "ids": ["GHSA-aaaa-bbbb-cccc", "OSV-2099-0001"],
+              "aliases": ["CVE-2099-0001", "CVE-2099-0002"],
+              "max_severity": "9.8"
+            }
+          ]
+        },
+        {
+          "package": {
+            "name": "other-lib",
+            "version": "2.4.0",
+            "ecosystem": "npm"
+          },
+          "vulnerabilities": [
+            {
+              "id": "GHSA-dddd-eeee-ffff",
+              "aliases": ["CVE-2099-0003"],
+              "summary": "Denial of service in other-lib",
+              "affected": [
+                {
+                  "package": {"name": "other-lib", "ecosystem": "npm"},
+                  "ranges": [
+                    {
+                      "type": "SEMVER",
+                      "events": [{"introduced": "2.0.0"}, {"fixed": "2.4.1"}]
+                    }
+                  ]
+                }
+              ],
+              "database_specific": {"severity": "MODERATE"}
+            }
+          ],
+          "groups": [
+            {
+              "ids": ["GHSA-dddd-eeee-ffff"],
+              "max_severity": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

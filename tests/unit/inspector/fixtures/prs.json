@@ -1,0 +1,4 @@
+[
+ {"number": 20, "title": "Fix idle work", "author": {"login": "app/example-bot", "is_bot": true}, "updatedAt": "2026-12-11T16:00:00Z", "createdAt": "2026-12-11T09:00:00Z", "headRefName": "fix/issue-7", "closingIssuesReferences": [{"number": 7}], "url": "https://github.com/example-org/example-repo/pull/20"},
+ {"number": 21, "title": "Unrelated", "author": {"login": "example-owner", "is_bot": false}, "updatedAt": "2026-12-11T16:50:00Z", "createdAt": "2026-12-11T16:00:00Z", "headRefName": "chore/x", "closingIssuesReferences": [], "url": "https://github.com/example-org/example-repo/pull/21"}
+]
