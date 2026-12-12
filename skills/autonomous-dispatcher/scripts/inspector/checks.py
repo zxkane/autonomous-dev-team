@@ -27,7 +27,7 @@ def _label_names(issue) -> List[str]:
 
 def ci_findings(project, runs) -> List[Finding]:
     """One finding per workflow whose latest completed run failed."""
-    latest = {}  # type: Dict[str, dict]
+    latest: dict[str, dict] = {}
     for run in runs:
         if run.get("status") != "completed":
             continue
@@ -87,7 +87,7 @@ def issue_findings(project, issues, prs, comments_by_issue, trusted, now,
                    idle_hours) -> List[Finding]:
     repo = project.repo
     cutoff = now - datetime.timedelta(hours=idle_hours)
-    pr_updates = {}  # type: Dict[int, List[datetime.datetime]]
+    pr_updates: dict[int, List[datetime.datetime]] = {}
     for pr in prs:
         stamp = parse_time(pr.get("updatedAt"))
         for ref in pr.get("closingIssuesReferences") or []:
