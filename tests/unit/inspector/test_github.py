@@ -98,20 +98,18 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(call["input"], "secret-ish body")
         self.assertNotIn("secret-ish body", " ".join(call["argv"]))
 
-    def test_close_not_planned_comments_then_closes(self):
+    def test_close_not_planned_only_closes(self):
+        # The caller comments after the close (P8), so this posts no comment.
         r = FakeRunner({("gh", "issue"): ok("")})
-        GitHub(r).close_not_planned(REPO, 3, "Expired.")
-        self.assertEqual([c["argv"][2] for c in r.calls], ["comment", "close"])
-        self.assertEqual(r.calls[1]["argv"], ["gh", "issue", "close", "3", "-R", REPO,
-                                              "--reason", "not planned"])
+        GitHub(r).close_not_planned(REPO, 3)
+        self.assertEqual([c["argv"] for c in r.calls], [
+            ["gh", "issue", "close", "3", "-R", REPO, "--reason", "not planned"]])
 
-    def test_close_not_planned_stops_when_comment_fails(self):
-        r = FakeRunner({("gh", "issue", "comment"): Result(1, "", "nope"),
-                        ("gh", "issue", "close"): ok("")})
+    def test_close_not_planned_failure_raises(self):
+        r = FakeRunner({("gh", "issue", "close"): Result(1, "", "nope")})
         with self.assertRaises(GhError) as cm:
-            GitHub(r).close_not_planned(REPO, 3, "Expired.")
-        self.assertEqual(cm.exception.stage, "comment")
-        self.assertEqual(len(r.calls), 1)
+            GitHub(r).close_not_planned(REPO, 3)
+        self.assertEqual(cm.exception.stage, "close_not_planned")
 
     def test_tarball_streams_to_file(self):
         r = FakeRunner({("gh", "api"): ok("")})

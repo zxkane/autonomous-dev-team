@@ -92,9 +92,9 @@ class World(Runner):
         self.osv_reports = {}  # project name -> osv-scanner JSON
         self.on_session = None
         self.edits = []
-        self.closes = []  # (repo, number, comment text)
+        self.closes = []  # (repo, number)
+        self.issue_comments = []  # (repo, number, body) of `gh issue comment`
         self._last_input = None
-        self._pending_comment = (None, None, "")
         # the weekly job's reads
         self.merged = {}  # repo -> PR dicts for `pr list --state merged`
         self.week_runs = {}  # repo -> run dicts for `run list --created`
@@ -168,15 +168,15 @@ class World(Runner):
                 nodes[:] = [{"name": n} for n in names]
             return ok("")
         if sub == ("issue", "comment"):
-            if (repo, "close") in self.fail:
+            if (repo, "issue comment") in self.fail:
                 return Result(1, "", "HTTP 502\n")
-            self._pending_comment = (repo, int(argv[3]), self._last_input)
+            self.issue_comments.append((repo, int(argv[3]), self._last_input))
             return ok("")
         if sub == ("issue", "close"):
             if (repo, "close") in self.fail:
                 return Result(1, "", "HTTP 502\n")
             number = int(argv[3])
-            self.closes.append((repo, number, self._pending_comment[2]))
+            self.closes.append((repo, number))
             entry = self.status.get((repo, number))
             if isinstance(entry, dict):
                 issue = entry["data"]["repository"]["issue"]

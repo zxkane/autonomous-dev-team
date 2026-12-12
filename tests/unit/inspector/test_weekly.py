@@ -483,9 +483,10 @@ class ExpireTests(WeeklyCase):
         closed = weekly.expire(self.cfg, self.deps(), state, NOW)
         self.assertEqual(sorted(closed), sorted([
             "%s#20" % ALPHA, "%s#22" % ALPHA, "%s#24" % ALPHA, "%s#30" % PIPELINE]))
-        self.assertEqual(sorted((r, n) for r, n, _ in self.world.closes),
+        self.assertEqual(sorted(self.world.closes),
                          sorted([(ALPHA, 20), (ALPHA, 22), (ALPHA, 24), (PIPELINE, 30)]))
-        self.assertTrue(all(text == EXPIRY_COMMENT for _, _, text in self.world.closes))
+        self.assertEqual(sorted(self.world.issue_comments),
+                         sorted((r, n, EXPIRY_COMMENT) for r, n in self.world.closes))
         self.assertEqual(state.findings["ci:%s:K20" % ALPHA].status, "expired")
         self.assertEqual(state.findings["ci:%s:K20" % ALPHA].status_changed, NOW)
         self.assertEqual(state.findings["cveissue:%s" % ALPHA].status, "expired")
@@ -502,7 +503,7 @@ class ExpireTests(WeeklyCase):
         self.proposal(24, marker_days=3, edited_days=15)  # reviewed after the edit: kept
         closed = weekly.expire(self.cfg, self.deps(), State(), NOW)
         self.assertEqual(sorted(closed), ["%s#21" % ALPHA, "%s#23" % ALPHA])
-        self.assertEqual(sorted(n for _, n, _ in self.world.closes), [21, 23])
+        self.assertEqual(sorted(n for _, n in self.world.closes), [21, 23])
 
     def test_a_marker_whose_time_cannot_be_read_is_skipped(self):
         # P23: the timed marker decides, and nothing raises.
@@ -519,8 +520,8 @@ class ExpireTests(WeeklyCase):
         self.proposal(21, marker_days=4)  # younger than 5 days: kept
         closed = weekly.expire(cfg, self.deps(), State(), NOW)
         self.assertEqual(closed, ["%s#20" % ALPHA])
-        self.assertEqual([text for _, _, text in self.world.closes], [expiry_comment(5)])
-        self.assertIn("in 5 days", self.world.closes[0][2])
+        self.assertEqual([text for _, _, text in self.world.issue_comments], [expiry_comment(5)])
+        self.assertIn("in 5 days", self.world.issue_comments[0][2])
 
     def test_expire_never_touches_pipeline_labeled_issues(self):
         for n, label in enumerate(("autonomous", "in-progress", "pending-review", "reviewing",
@@ -557,6 +558,57 @@ class ExpireTests(WeeklyCase):
             last_seen=SINCE, status_changed=SINCE, issue="%s#20" % ALPHA)})
         self.assertEqual(weekly.expire(self.cfg, self.deps(), state, NOW), [])
         self.assertEqual(state.findings["ci:%s:K20" % ALPHA].status, "active")
+        self.assertEqual(self.world.issue_comments, [])  # no comment claims the expiry
+
+    def k20_state(self):
+        return State({"ci:%s:K20" % ALPHA: Record(
+            kind="ci", project="alpha", repo=ALPHA, status="active", first_seen=SINCE,
+            last_seen=SINCE, status_changed=SINCE, issue="%s#20" % ALPHA)})
+
+    def status_reads(self, number):
+        return [c for c in self.world.calls if c["argv"][:3] == ["gh", "api", "graphql"]
+                and "number=%d" % number in c["argv"]]
+
+    def test_the_status_is_read_again_right_before_the_close(self):
+        # P8: the owner may approve the proposal (proposal-reviewed becomes
+        # autonomous), edit its body or close it while expiry reads its review
+        # comments. The fresh status is judged as the first one was.
+        first = status(("proposal-reviewed",), created=at(30))
+        fresh = {"approved": status(("autonomous",), created=at(30)),
+                 "edited": status(("proposal-reviewed",), created=at(30), edited=at(1)),
+                 "closed": status(("proposal-reviewed",), state="CLOSED", created=at(30))}
+        for name, second in fresh.items():
+            with self.subTest(fresh=name):
+                self.world.calls.clear()
+                self.world.marked.clear()
+                self.proposal(20, labels=("proposal-reviewed",), marker_days=15)
+                self.world.status[(ALPHA, 20)] = [first, second]
+                state = self.k20_state()
+                self.assertEqual(weekly.expire(self.cfg, self.deps(), state, NOW), [])
+                self.assertEqual(len(self.status_reads(20)), 2)
+                self.assertEqual((self.world.closes, self.world.issue_comments), ([], []))
+                self.assertEqual(state.findings["ci:%s:K20" % ALPHA].status, "active")
+
+    def test_the_issue_is_closed_before_the_expiry_comment(self):
+        # P8: a comment never claims an expiry that did not happen.
+        self.proposal(20, marker_days=15)
+        weekly.expire(self.cfg, self.deps(), State(), NOW)
+        writes = [c["argv"][2] for c in self.world.calls
+                  if c["argv"][:2] == ["gh", "issue"] and c["argv"][2] in ("close", "comment")]
+        self.assertEqual(writes, ["close", "comment"])
+        self.assertEqual(self.world.issue_comments, [(ALPHA, 20, EXPIRY_COMMENT)])
+
+    def test_a_failed_comment_after_the_close_is_logged_and_still_expires(self):
+        self.proposal(20, marker_days=15)
+        self.world.fail.add((ALPHA, "issue comment"))
+        state = self.k20_state()
+        with self.assertLogs("inspector.weekly", "WARNING") as logged:
+            closed = weekly.expire(self.cfg, self.deps(), state, NOW)
+        self.assertEqual(closed, ["%s#20" % ALPHA])
+        self.assertEqual(self.world.closes, [(ALPHA, 20)])
+        self.assertEqual(state.findings["ci:%s:K20" % ALPHA].status, "expired")
+        self.assertIn("%s#20 is closed; its expiry comment failed" % ALPHA,
+                      "\n".join(logged.output))
 
 
 class ReportFlowTests(WeeklyCase):
@@ -693,7 +745,7 @@ class ReportFlowTests(WeeklyCase):
         self.post_fails = True
         self.assertEqual(self.run_weekly(), 1)
         self.assertEqual(self.state().findings["ci:%s:K20" % ALPHA].status, "expired")
-        self.assertEqual([r[:2] for r in self.world.closes], [(ALPHA, 20)])
+        self.assertEqual(self.world.closes, [(ALPHA, 20)])
         self.assertFalse(self.runs()[-1]["ok"])
         self.assertEqual(self.runs()[-1]["stage"], "post")
         self.assertEqual(len(os.listdir(self.path("work"))), 1)  # kept after a failure
@@ -718,7 +770,7 @@ class ReportFlowTests(WeeklyCase):
         self.run_weekly()
         self.assertEqual(self.captured[0]["expired_now"], ["%s#20" % ALPHA])
         self.assertEqual(self.runs()[0]["expired"], 1)
-        self.assertEqual(self.world.closes[0][2], EXPIRY_COMMENT)
+        self.assertEqual(self.world.issue_comments, [(ALPHA, 20, EXPIRY_COMMENT)])
 
     def test_stuck_keys_are_listed_then_cleared(self):
         key = "ci:%s:CI" % ALPHA

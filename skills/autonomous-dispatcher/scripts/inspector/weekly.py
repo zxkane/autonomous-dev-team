@@ -112,6 +112,19 @@ def _expiry_start(reviewed: Optional[datetime.datetime], st) -> Optional[datetim
     return max(times) if times else None
 
 
+def _open_proposal(st) -> bool:
+    """True for an open issue with a proposal label and none of the pipeline labels."""
+    labels = set(st.labels)
+    return (st.state == "OPEN" and bool(labels & set(proposals.OPEN_PROPOSAL_LABELS))
+            and not labels & set(proposals.PIPELINE_LABELS))
+
+
+def _period_over(reviewed: Optional[datetime.datetime], st, now: datetime.datetime,
+                 limit: datetime.timedelta) -> bool:
+    start = _expiry_start(reviewed, st)
+    return start is not None and now - start >= limit
+
+
 def expire(cfg, deps: Deps, state: State, now: datetime.datetime, *,
            dry_run: bool = False) -> List[str]:
     """Close the open proposals nobody answered for the whole expiry period.
@@ -122,7 +135,14 @@ def expire(cfg, deps: Deps, state: State, now: datetime.datetime, *,
     review marker (or the issue's creation when there is none) and the latest
     body edit: any edit restarts the period, so an edited body waiting for its
     re-review is not closed, and one whose re-review never succeeds expires
-    once the period after the edit has passed."""
+    once the period after the edit has passed.
+
+    Right before the close it reads the status again and closes only when
+    that fresh status passes the same test, so an issue the owner approved,
+    edited or closed meanwhile is skipped and not reported. It closes first
+    and then posts the expiry comment, so the comment never claims an expiry
+    that did not happen; a failed comment is logged, and the issue still
+    counts as expired."""
     gh, login = GitHub(deps.runner), cfg.session_app.login
     limit = datetime.timedelta(days=cfg.limits.proposal_expiry_days)
     closed: List[str] = []
@@ -137,19 +157,27 @@ def expire(cfg, deps: Deps, state: State, now: datetime.datetime, *,
             ref = "%s#%d" % (repo, number)
             try:
                 st = gh.issue_status(repo, number)
-                labels = set(st.labels)
-                if (st.state != "OPEN" or not labels & set(proposals.OPEN_PROPOSAL_LABELS)
-                        or labels & set(proposals.PIPELINE_LABELS)):
+                if not _open_proposal(st):
                     continue
-                start = _expiry_start(proposals.last_review_at(gh, repo, number, login), st)
-                if start is None or now - start < limit:
+                reviewed = proposals.last_review_at(gh, repo, number, login)
+                if not _period_over(reviewed, st, now, limit):
                     continue
                 if not dry_run:
-                    gh.close_not_planned(repo, number, EXPIRY_COMMENT.format(
-                        days=cfg.limits.proposal_expiry_days))
+                    fresh = gh.issue_status(repo, number)
+                    if not (_open_proposal(fresh) and _period_over(reviewed, fresh, now, limit)):
+                        logger.info("%s changed while it was checked; not expired", ref)
+                        continue
+                    gh.close_not_planned(repo, number)
             except GhError as exc:
                 logger.warning("cannot expire %s: %s", ref, error_text(exc))
                 continue
+            if not dry_run:
+                try:
+                    gh.comment(repo, number, EXPIRY_COMMENT.format(
+                        days=cfg.limits.proposal_expiry_days))
+                except GhError as exc:
+                    logger.warning("%s is closed; its expiry comment failed: %s", ref,
+                                   error_text(exc))
             closed.append(ref)
             if not dry_run:
                 for rec in state.findings.values():

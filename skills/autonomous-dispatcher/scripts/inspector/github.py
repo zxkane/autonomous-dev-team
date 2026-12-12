@@ -202,9 +202,9 @@ class GitHub:
         self._gh("comment", ["issue", "comment", str(n), "-R", repo,
                              "--body-file", "-"], input=body)
 
-    def close_not_planned(self, repo, n, body):
-        if body:
-            self.comment(repo, n, body)
+    def close_not_planned(self, repo, n):
+        """Close issue n as not planned. A caller that explains the close
+        comments after it, so the comment never claims a close that failed."""
         self._gh("close_not_planned", [
             "issue", "close", str(n), "-R", repo, "--reason", "not planned"])
 
