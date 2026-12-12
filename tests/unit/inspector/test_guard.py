@@ -2211,7 +2211,10 @@ class AssignedNamesAndScriptTextTests(GuardCase):
             # behind the wrappers and in the bodies
             "command bash -- \"$f\" <<< x", "env bash -- \"$f\" <<< x",
             "echo x | timeout 5 bash -- \"$f\"", "echo x | nice bash -- \"$f\"",
+            # After a pipe, bash runs a program named time; `| time {`, `| time (`
+            # and `| !` are syntax errors in 5.1.16 and 5.3.9 (R33a.2).
             "echo x | time bash -- \"$f\"", "echo x | ! bash -- \"$f\"",
+            "echo x | time -p bash -- \"$f\"", "echo x |& time bash -- \"$f\"",
             "builtin source \"$f\" <<< x", "echo x | command . \"$f\"",
             "eval 'bash -- \"$f\" <<< x'", "bash -c '. \"$1\" <<< x' _ /dev/stdin",
             "echo `bash -- \"$f\" <<< x`", "x=$(echo y | . \"$f\")",
@@ -2265,6 +2268,23 @@ class AssignedNamesAndScriptTextTests(GuardCase):
             "PATH=/dev:$PATH; . stdin <<< x", "PATH=/dev:$PATH bash stdin <<< x",
             "export \"PATH\"=/dev; echo x | bash stdin", "bash stdin <<< x; PATH=/dev",
         ])
+        # R33a.1: a ~/ or "$HOME"/ path that climbs out of the home directory
+        # rests on nothing known (with HOME two levels deep, the first is
+        # /dev/stdin). Allowed at e63eff37; bash ran the here-string.
+        self.denied_for("is known only at run time, while the command gives it text", [
+            "bash ~/../../dev/stdin <<< '%s'" % MERGE, "bash -- ~/../../dev/stdin" + heredoc,
+            "source ~/../../dev/stdin" + heredoc, "echo '%s' | . ~/../../dev/stdin" % MERGE,
+            "bash -- \"$HOME\"/../../dev/stdin <<< x", ". \"${HOME}/../../dev/stdin\" <<< x",
+            "source \"$HOME/../../proc/self/fd/0\" < s", "bash ~/../../dev/fd/3 3<<< x",
+            "bash ~/./../x.sh <<< x", "bash ~//../x.sh <<< x", "bash ~/a/../../x.sh <<< x",
+            "bash ~/a/b/../../../x.sh <<< x", "bash ~/.. <<< x", ". ~/../ < s",
+            "bash --rcfile ~/../x -ic : <<< x", "bash --init-file \"$HOME\"/../x -i -c : < s",
+            "command bash ~/../../dev/stdin <<< x", "echo x | env bash ~/../x.sh",
+            "builtin source ~/../x.sh <<< x", "eval '. ~/../x.sh' <<< x",
+            "bash -c 'bash ~/../x.sh' <<< x", "{ bash ~/../x.sh; } <<< x",
+            "echo x | { . ~/../x.sh; }", "g() { bash ~/../x.sh; }; g <<< x",
+            "exec <<< x; bash ~/../x.sh", "bash '~/../../x.sh' <<< x",
+        ])
         allowed, reason = self.bash("bash x.sh < in", cwd=None)  # relative to an unknown directory
         self.assertFalse(allowed)
         self.assertIn("is known only at run time", reason)
@@ -2291,6 +2311,13 @@ class AssignedNamesAndScriptTextTests(GuardCase):
             ("bash --rcfile ./rc -ic : && bash --norc ./x.sh", True),
             ("find . -name '*.sh' -exec bash -- {} \\;", True),
             ("cat <(echo x) && diff <(sort a) <(sort b)", True),
+            # R33a.1: inside the home directory, and climbing out without input.
+            ("bash ~/a/../b.sh <<< x && source ~/..rc < in", True),
+            (". \"$HOME\"/a/./b/../c.sh <<< x && bash -- \"${HOME}/a/../b.sh\" < in", True),
+            ("bash ~/../x.sh && . ~/../../etc/profile && bash ~/a/../../x.sh > log", True),
+            # R33a.3, a documented limit: a path known only at run time may name
+            # the command's own output; a rule against that would refuse these.
+            ("bash -- \"$script\" 2>&1 | tail -n 40 && bash -- \"$script\" > log", True),
             ("source", True), ("bash --version", True),
             (CODEX_COMMAND.format(w=self.w), True),
         ])

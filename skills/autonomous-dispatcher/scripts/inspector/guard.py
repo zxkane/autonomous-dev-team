@@ -24,10 +24,14 @@ options and variables that configure it, not by the programs that its
 configuration, hooks or options such as `--upload-pack`, `grep -O` and
 `rebase --exec` run (R30.1). Nor does it follow script text that reaches bash
 other than through the words it reads: a script path that is a symbolic link
-to standard input, and /proc/self/environ named by a script path known only
-at run time, when the call gives an exported variable a value with a newline
+to standard input; /proc/self/environ named by a script path known only at
+run time, when the call gives an exported variable a value with a newline
 that bash places first (export, set -a, or an inherited variable such as
-PWD; R33.2). The real boundary is trusted input plus a
+PWD; R33.2); and the command's own output named by such a path (/dev/stdout,
+/dev/stderr, /proc/self/fd/1, or /dev/fd/N of a descriptor open for writing),
+from which bash reads back what the command wrote to a file or to a pipe
+whose reader has not taken it yet (R33a.3). Each amounts to writing the
+script to a file and running it. The real boundary is trusted input plus a
 per-repository, issues-only token.
 Whatever the guard cannot judge statically it denies, with a reason the model
 can act on.
@@ -92,9 +96,10 @@ A Bash command is judged in four steps:
    judges the command word: nested shells (bash only), source and `.` (the
    script must not be text of the command itself: no path under /dev or
    /proc, no process substitution, and no path that is known only at run
-   time, or that rests on a directory, HOME or PATH that the call may change,
-   while the command gives it input or sets what /proc shows of a nested
-   bash; R33.2), eval, gh, git, find's
+   time (as is a ~/ path that climbs out of the home directory; R33a.1), or
+   that rests on a directory, HOME or PATH that the call may change, while
+   the command gives it input or sets what /proc shows of a nested bash;
+   R33.2), eval, gh, git, find's
    -exec commands, launchers and privilege tools, the options and aliases that
    change how bash reads text (R28.5), the values that declare, typeset, local,
    readonly and export -a or -A may read again as a list (R29.1, R31.3), what
@@ -2184,8 +2189,10 @@ def _judge_script(name, word, ctx):
     rests on: the directory for a relative path, also PATH for a name without
     a slash (bash searches PATH for it), HOME for ~/x and a quoted "$HOME"/x,
     and nothing for a path known only at run time, which is any other path
-    with a run-time part or a tilde, and a relative path when the session
-    directory is unknown."""
+    with a run-time part or a tilde, a relative path when the session
+    directory is unknown, and a ~/x or "$HOME"/x whose remainder climbs out
+    of the home directory (~/../../dev/stdin; R33a.1): with HOME two levels
+    deep that is /dev/stdin, and the guard does not resolve HOME."""
     if _PROCESS in word:
         raise _Deny(_PROCESS_SCRIPT % name)
     word = _HOME_PREFIX.sub("~", word, count=1)
@@ -2199,7 +2206,9 @@ def _judge_script(name, word, ctx):
     if literal != word or (word.startswith("~") and not word.startswith("~/")):
         ctx.scripts.append((name, ctx.fed, ()))
     elif word.startswith("~/"):
-        ctx.scripts.append((name, ctx.fed, ("HOME",)))
+        rest = os.path.normpath(word[1:].lstrip("/") or ".")
+        climbs = rest == ".." or rest.startswith("../")
+        ctx.scripts.append((name, ctx.fed, () if climbs else ("HOME",)))
     elif not word.startswith("/"):
         rests_on = (_DIRECTORY,) if "/" in word else (_DIRECTORY, "PATH")
         ctx.scripts.append((name, ctx.fed, rests_on if known else ()))
