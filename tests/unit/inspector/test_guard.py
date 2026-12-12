@@ -618,7 +618,7 @@ class ShellParsingTests(GuardCase):
             ("((cd /w; gh pr merge 1) | wc -l)", False),
             ("(( i++ )) && gh pr merge 1", False),
             ("for ((;;)) do gh pr merge 1; done", False),
-            ("echo $((1+2)); now=$(date +%s); export D=$((now + 300))", True),
+            ("echo $((1+2)); now=$(date +%s); export D=\"$((now + 300))\"", True),
         ])
         self.denied_for(ARITH_FORM, [
             "echo $(( $(gh pr merge 1) ))",
@@ -903,6 +903,60 @@ class ShellParsingTests(GuardCase):
             ("while ! { git push; }; do :; done", False),
             ("time ! git push", False),
             ("echo a ! b { c }", True),
+        ])
+
+    def test_braces_and_bangs_after_keywords_pinned(self):
+        # Security review of 805d5af8, finding 2. In a segment that for, select
+        # or case heads, {, } and ! are words of the list, which bash never
+        # runs: bash reads { as a keyword only where a command starts (right
+        # after `for x` it reports a syntax error), and there the guard starts
+        # a new segment. After while, until, if, time and ! the guard skips {,
+        # } and ! as keywords and judges the next word (kw grid, section 10).
+        self.check([
+            ("for x in { a b }; do echo \"$x\"; done", True),
+            ("for x in a b { c; do echo \"$x\"; done", True),
+            ("for x in } { !; do echo \"$x\"; done", True),
+            ("select x in { a }; do break; done", True),
+            ("case { in {) echo y;; esac", True),
+            ("case x in !) echo y;; esac", True),
+            ("for x in a; { %s; }" % MERGE, False),
+            ("for x in a\n{ %s; }" % MERGE, False),
+            ("set -- a; for x; { %s; }" % MERGE, False),
+            ("set -- a; for x\n{ %s; }" % MERGE, False),
+            ("for ((i = 0; i < 1; i++)) { %s; }" % MERGE, False),
+            ("for ((;;)); { %s; break; }" % MERGE, False),
+            ("select x in a; { %s; break; }" % MERGE, False),
+            ("case x in x) { %s; };; esac" % MERGE, False),
+            ("while :; do { %s; break; } done" % MERGE, False),
+            ("if :; then { %s; } fi" % MERGE, False),
+            ("until ! %s; do :; done" % MERGE, False),
+            ("time { %s; }" % MERGE, False),
+            ("! { %s; }" % MERGE, False),
+            ("! time %s" % MERGE, False),
+            ("for x in a; do ! %s; done" % MERGE, False),
+        ])
+
+    def test_case_patterns_are_no_commands(self):
+        # A glob in a case pattern is no command name (R29.3 denies one where a
+        # command starts): one word that ends at | or ) after ;;, ;& or ;;&,
+        # after an unquoted `case WORD in` or after such a pattern and |.
+        self.check([
+            ("case \"$f\" in\n  *.md) echo md ;;\n  [ab]*|?) echo ab ;;\n  *) echo z ;;\nesac",
+             True),
+            ("for f in *; do case \"$f\" in *.md) echo \"$f\";; esac; done", True),
+            ("if true; then case x in\n  *.md) echo;;\nesac; fi", True),
+            ("case x in\n  (*.md) echo;;\n  (*) echo;;\nesac", True),
+            ("case x in a) echo;& *) echo;;& ?) echo;; esac", True),
+            ("case x in *) %s;; esac" % MERGE, False),
+            ("case x in a) echo;; esac; g? pr merge 1", False),
+            ("'case' x in\n(g? pr)", False),
+            ("(\n'case' x in\ng?)", False),
+            ("'then' case x in\n(g?)", False),
+            ("x=1 case x in\n(g?)", False),
+            ("case x in a) echo;; 'esac') g?;; esac", False),
+            ("case x in a) echo;;\ng? pr merge 1\nesac", False),
+            ("case x in a) echo | g?;; esac", False),
+            ("case x in a) ( g? );; esac", False),
         ])
 
     def test_coproc_names_and_double_dash(self):
@@ -1287,6 +1341,264 @@ class SessionShellTests(GuardCase):
             ("echo $( [[ -n x ]] && echo y )", True),
             ("[ -f x ] && echo '[[ (a) ]]'", True),
             ("echo [[x]]", True),
+        ])
+
+    def test_conditional_words_where_bash_reads_none(self):
+        # Security review of 805d5af8, finding 1: where [[ is no reserved word
+        # (an argument, a for or case word, after an assignment) bash starts a
+        # comment at a # right after |. The guard reads [[ as a conditional
+        # wherever it is a word of its own and denies such a #.
+        self.denied_for("a # right after | cannot be checked after [[", [
+            "echo [[ x |#'\n%s\n#' ]]" % MERGE,  # the review's command
+            "echo [[ x |#\n%s" % MERGE,
+            "x=1 [[ x |#'\n%s\n#' ]]" % MERGE,
+            "for v in [[ x |#'\n%s\n#' ]]; do :; done" % MERGE,
+            "printf %%s [[ x ||#'\n%s\n#' ]]" % MERGE,
+            "echo [[ x =~ a|#'\n%s\n#' ]]" % MERGE,
+            "[[ x =~ a|#'\n%s\n#' ]]" % MERGE,
+            "echo [[\tx\t|#\"\n%s\n#\" ]]" % MERGE,
+        ])
+        self.check([
+            ("echo [[ x\n{fd}>/dev/null %s\n]]" % MERGE, False),
+            ("case [[ in [[) echo |#'\n%s\n#' ]];; esac" % MERGE, False),
+            ("x=[[ |#'\n%s\n#' ]]" % MERGE, False),
+            ("echo a |#x\n%s" % MERGE, False),
+            ("echo [[ x '|#' ]]", True),
+            ("echo [[ a ]]", True),
+            ("x=1 [[ a ]]", True),
+        ])
+
+    def test_words_right_after_a_closing_conditional_denied(self):
+        # Security review of 805d5af8: bash 5.3 reads then, do, else, elif, },
+        # done, esac and fi right after ]] as reserved words and bash 5.1 does
+        # not, so `if [[ x ]] then gh pr merge 1; fi` runs in 5.3 only.
+        self.denied_for("end the [[ ]] with ; or a newline before the next word", [
+            "if [[ x ]] then %s; fi" % MERGE,
+            "while [[ x ]] do %s; break; done" % MERGE,
+            "until [[ '' ]] do %s; break; done" % MERGE,
+            "if [[ '' ]]; then :; elif [[ x ]] then %s; fi" % MERGE,
+            "if [[ '' ]]; then [[ x ]] else %s; fi" % MERGE,
+            "{ [[ x ]] } && %s" % MERGE,
+            "for x in a; do [[ x ]] done; %s" % MERGE,
+            "case a in a) [[ x ]] esac; %s" % MERGE,
+            "[[ x ]] ! %s" % MERGE,
+            "[[ x ]]\tthen %s" % MERGE,
+        ])
+        self.check([
+            ("if [[ x ]]; then echo y; fi", True),
+            ("while [[ -n $x ]]; do x=; done", True),
+            ("[[ x ]] && echo y", True),
+            ("[[ x ]] | cat", True),
+            ("[[ x ]] >/dev/null 2>&1", True),
+            ("{ [[ x ]]; } && echo y", True),
+        ])
+
+
+class RunTimeWordTests(GuardCase):
+    """R29: values that declare reads again, command lookup, and words known only
+    at run time in the argument lists the guard reads."""
+
+    def test_declaration_values_with_run_time_parts_denied(self):
+        # R29.1: a NAME=VALUE operand of declare, typeset, local or readonly
+        # whose value holds $, a substitution or a backtick, with any options:
+        # bash reads it again as a list when NAME is, or becomes, an array.
+        # ~ too: `declare b=~` ran HOME='($(gh pr merge 1))' in both versions.
+        value = "a='($(%s))'; " % MERGE
+        self.denied_for("assign the value first (NAME=VALUE), then run", [
+            value + "b=(); declare b=$a",  # R29, seen
+            value + "f() { local -a b=$a; }; f",  # R29, seen
+            value + "b=(); declare b=\"$a\"",
+            value + "b=(); typeset b=$a",
+            value + "b=(); readonly b=$a",
+            value + "b=(); declare b+=$a",
+            value + "declare -a b; declare -- b=$a",
+            value + "b=(); builtin declare b=$a",
+            value + "b=(); \\declare b=$a",
+            value + "declare -x b=$a",
+            "b=(); declare b=`echo x`",
+            "b=(); declare b=$(echo x)",
+            "b=(); readonly b=$'(x)'",
+            "HOME=x; b=(); declare b=~",
+            "declare dir=~/src",
+            "f() { local x=$1; }",
+            "f() { local x=\"$1\"; }",
+            "readonly DIR=\"$(pwd)\"",
+        ])
+        self.check([
+            ("declare -a b=(x y)", True),
+            ("declare b=literal; readonly c=1; f() { local x; x=$1; }", True),
+            ("x=$1; declare x", True),
+            ("export X=\"$y\" PATH=\"$HOME/bin:$PATH\"", True),
+            ("b=(); export b=\"$a\"", True),  # export reads no value again
+            ("export b=~", True),
+        ])
+
+    def test_command_lookup_denied(self):
+        # R29.2: hash -p, BASH_CMDS and enable -f make a name run another
+        # program. A PATH entry or a symbolic link stays a documented limit.
+        self.denied_for("makes a name run another program; run the program by its own name", [
+            "hash -p /usr/bin/env ls; ls %s" % MERGE,  # R29, seen
+            "hash -dp /usr/bin/env ls",
+            "hash -tp /usr/bin/env ls",
+            "builtin hash -p /usr/bin/env ls",
+            "command hash -p /usr/bin/env ls",
+            "BASH_CMDS[ls]=/usr/bin/env",
+            "BASH_CMDS=([ls]=/usr/bin/env)",
+            "declare -A BASH_CMDS=([ls]=/usr/bin/env)",
+            "unset BASH_CMDS",
+            "read BASH_CMDS <<< x",
+            "export BASH_CMDS",
+            "enable -f /x.so x",
+            "enable -nf /x.so x",
+            "builtin enable -f /x.so x",
+        ])
+        self.check([
+            ("hash", True), ("hash -r", True), ("hash ls", True), ("hash -d ls", True),
+            ("hash -t ls", True), ("hash -l", True), ("enable", True),
+            ("enable -n echo", True), ("enable -a", True), ("enable -p", True),
+            ("echo BASH_CMDS", True),
+            ("mkdir -p bin && ln -s /usr/bin/env bin/ls && PATH=\"$PWD/bin:$PATH\" ls %s"
+             % MERGE, True),
+        ])
+
+    def test_run_time_words_in_argument_lists_denied(self):
+        # R29.3: an unquoted word with a run-time part, "$@" and a brace
+        # expansion can become several words, so where the guard reads the
+        # words as options, values or code they are denied.
+        ifs = "gh${IFS}pr${IFS}merge${IFS}1"
+        self.denied_for("can become several words or other words at run time", [
+            "o='-c %s'; bash $o" % ifs,  # R29, seen
+            "o='-exec %s ;'; find . -maxdepth 0 $o" % MERGE,  # R29, seen
+            "o='5 %s'; timeout $o" % MERGE,  # R29, seen
+            "bash {-c,'%s'}" % MERGE,  # R29, seen
+            "o='-c %s'; env bash $o" % ifs,
+            "o='-c %s'; timeout 5 bash $o" % ifs,
+            "x='1 -R o/r'; gh issue view $x",
+            "gh issue view $n -R o/pub",
+            "d='. -c core.sshCommand=x'; git -C $d status",
+            "git add *.py",
+            "x='1 %s'; env A=$x 1" % MERGE,
+            "a=(-c '%s'); bash \"${a[@]}\"" % MERGE,
+            "set -- -c '%s'; bash \"$@\"" % MERGE,
+            "f() { bash \"$@\"; }; f -c '%s'" % MERGE,
+            "set -- x -c '%s'; bash \"${@:2}\"" % MERGE,
+            "a=(-exec %s \\;); find . -maxdepth 0 \"${a[@]}\"" % MERGE,
+            "a=(5 %s); timeout \"${a[@]}\"" % MERGE,
+            ": > -c; : > '%s'; bash *" % MERGE,
+            "export D=$((now + 300))",
+            "export PATH=$PATH:/x",
+            "o='1 GIT_SSH_COMMAND=x'; builtin export a=$o",
+            "o='1 GIT_SSH_COMMAND=x'; \\export a=$o",
+            "timeout {5,gh} pr merge 1",
+            "find . -maxdepth 0 {-exec,gh} pr merge 1 \\;",
+        ])
+        self.denied_for("could be an option such as -c", [
+            "x=-c; bash \"$x\" '%s'" % MERGE,
+            "x=c; bash -\"$x\" '%s'" % MERGE,
+            "x=-c; env bash $x '%s'" % MERGE,
+            "a=(-c); bash \"${a[@]}\" '%s'" % MERGE,
+        ])
+        self.check([
+            ("t=--foreground; timeout \"$t\" 5 %s" % MERGE, False),
+            ("t=-k; timeout \"$t\" 5 10 %s" % MERGE, False),
+            ("x=-exec; find . -maxdepth 0 \"$x\" %s \\;" % MERGE, False),
+            ("x=exec; find . -maxdepth 0 -\"$x\" %s \\;" % MERGE, False),
+            ("x=-; trap -\"$x\" '%s' EXIT" % MERGE, False),
+            ("x=n; declare -\"$x\" r=1", False),
+            ("o='-p /usr/bin/env ls'; hash $o", False),
+            ("o=x; xargs -I\"$o\" echo < f", False),
+            # Stay allowed (R29.3).
+            ("bash \"$script\"", True),
+            ("find \"$dir\" -name x", True),
+            ("timeout \"$t\" true", True),
+            ("gh issue view \"$n\" -R o/pub", True),
+            ("git add '*.py' && git -C \"$d\" status", True),
+            ("export D=\"$((now + 300))\"", True),
+            ("cp f{,.bak} && ls *.md && echo $x {a,b}", True),
+            ("printf '%s\\n' \"$@\"; for a in \"$@\"; do echo \"$a\"; done", True),
+            ("command -v \"$x\" && env FOO=\"$x\" true", True),
+        ])
+
+    def test_array_assignment_elements(self):
+        # Probes of this round: bash evaluates the subscript of an element
+        # [SUBSCRIPT]=VALUE of NAME=(...) as a number, wherever the element
+        # stands, so y='a[$(...)]'; a=(1 [y]=1) ran in both versions. The
+        # elements are no command, so a glob there is no command name.
+        stored = "y='a[$(%s)]'; " % MERGE
+        self.denied_for(SUBSCRIPT, [
+            stored + "a=(1 [y]=1)",
+            stored + "a=([y]=1)",
+            stored + "a=(1 [y+1]=1 [2]=z)",
+            stored + "a=(); a+=(1 [y]=1)",
+            stored + "declare -a a=(1 [y]=1)",
+            stored + "f() { local -a a=(x [y]=1); }; f",
+            stored + "readonly a=(x [y]=1)",
+            stored + "export a=(x [y]=1)",
+            stored + "a=(x) b=(1 [y]=1) true",
+            "a=(['$(%s)']=x)" % MERGE,
+            "a=(1 [$i]=x)",
+            "declare -A m=([key]=v)",
+        ])
+        self.check([
+            ("files=(*.md); echo \"${#files[@]}\"", True),
+            ("a=([0]=x [1]=y) b+=([3]=z)", True),
+            ("a=(x y) b=(1)", True),
+            ("a=(1 '[y]=1' \\[y\\]=1 [ab]* [x])", True),
+            ("a=(\n  # the list\n  x\n)", True),
+            ("dirs=(~/a ~/b); declare -a arr=(x y)", True),
+            ("f() { local -a a=([0]=x); }; a=()", True),
+            # The command after an assignment is still judged, and the elements
+            # are still judged as a command, as before.
+            ("a=(x) %s" % MERGE, False),
+            ("x=1 a=(y) %s" % MERGE, False),
+            ("a=(x)\n%s" % MERGE, False),
+            ("a=(%s)" % MERGE, False),
+            ("function a=() { %s; }" % MERGE, False),
+            ("echo a=(%s)" % MERGE, False),
+            ("a=(x | y)", False),
+            ("a=(x", False),
+        ])
+
+    def test_subscripts_across_blanks_and_operators_denied(self):
+        # Probes of this round: where an assignment may stand, bash reads
+        # NAME[ up to its matching ], and an element's [ of NAME=(...) the same
+        # way, across blanks, newlines and operators that end the guard's words.
+        # Each of these evaluated y and ran the stub in both versions.
+        stored = "y='a[$(%s)]'; " % MERGE
+        self.denied_for(SUBSCRIPT, [stored + c for c in (
+            "a[ y ]=1", "a[ y ]+=1", "a[ y]=1", "a[y ]=1", "a[\ty\t]=1", "a[ \"y\" ]=1",
+            "a[1+ y]=1", "a[ (y) ]=1", "a[y|1]=1", "a[y>1]=1", "a[y>1?1:0]=1",
+            "a[y&&1]=1", "a[\ny\n]=1", "b=1 a[ y ]=1", "time a[ y ]=1",
+            "if a[ y ]=1; then :; fi", "for i in 1; do a[ y ]=1; done",
+            "a=([ y]=1)", "a=([y ]=1)", "a=(1 [ y ]=1)",
+        )])
+        self.check([
+            # An operator inside NAME=(...) is denied before the subscript.
+            (stored + "a=(1 [y|1]=1)", False),
+            ("a[0]=x; b[12]+=y; echo \"${a[0]}\" a[1] [x]", True),
+            ("a=([0]=x [1]=y); grep -c 'a[ ' f", True),
+            ("[ -n x ] && [[ -n y ]] && test -n z", True),
+            # Deny only: the guard does not tell the positions apart, and bash
+            # reads `echo a[ x` as two arguments.
+            ("echo a[ x", False),
+            ("echo a[ ; %s ; ]=1" % MERGE, False),
+        ])
+
+    def test_globs_and_tildes_as_names_denied(self):
+        # Probes of this round: a glob or a tilde word as a command name or a
+        # variable name can match a file or name HOME.
+        self.check([
+            (": > gh; g? pr merge 1", False),
+            (": > gh; timeout 5 g? pr merge 1", False),
+            (": > gh; : > pr; * merge 1", False),
+            ("[g]h pr merge 1", False),
+            ("./*.sh", False),
+            ("HOME=/x/gh; ~ pr merge 1", False),
+            (": > 'a[$(%s)]'; a=(1); unset -v a*" % MERGE, False),
+            (": > 'b=($(%s))'; declare -a b; declare b*" % MERGE, False),
+            (": > 'G=x'; export G*", False),
+            ("arr[0]=x; arr[10]+=y; unset 'arr[0]'; declare -a arr[1]=z", True),
+            ("ls *.md /proc/; cat ~/x; echo ~", True),
         ])
 
 
