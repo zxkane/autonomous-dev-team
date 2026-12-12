@@ -1768,7 +1768,11 @@ class RunTimeWordTests(GuardCase):
                  "readonly a=(%s x)", "time a=(%s)", "! a=(x %s)", "x=1 a=(%s)",
                  "if a=(%s); then :; fi", "{ a=(x %s); }", "a=(x) b=(%s)",
                  "echo $(a=(%s))", "cat <(a=(x %s))", "echo \"$(a=(%s x))\"", ": >(a=(%s))",
-                 "echo `a=(x %s)`", "bash -c 'a=(%s)'", "eval 'a=(x %s)'")
+                 "echo `a=(x %s)`", "bash -c 'a=(%s)'", "eval 'a=(x %s)'",
+                 # where bash expands aliases among the elements: after the
+                 # redirection it reads no reserved word, after coproc it
+                 # reads all but [[ and time (probed); R32.1 denies both
+                 ">/dev/null a=(x %s)", "coproc ( a=(%s) )", "coproc ((1)) a=(x %s)")
         for word in words:
             self.denied_for("the reserved word %s as an unquoted element" % word,
                             [form % word for form in forms])

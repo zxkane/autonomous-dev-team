@@ -7,16 +7,18 @@ variable's value runs when bash evaluates the value as a number (`$((x))`,
 `[[ $x -eq 0 ]]`, with x holding `a[$(...)]`): as with scripts, the guard
 judged the assignment as data. Aliases and functions that the session host's
 `~/.bashrc` defines reach the session through Claude Code's shell snapshot;
-the guard judges the names as written, also where bash expands an alias among
-the elements of NAME=(...) (while the command holds only redirections, and
-two tokens after coproc, as in `coproc ( a=(...) )`). So it does where a PATH
-entry or a symbolic link that the session creates makes a name run another
-program. Git is not followed either, like an interpreter: a repository that
-the session writes carries its own configuration and hooks, so the guard
-judges git by its subcommand and by the options and variables that configure
-it, not by the programs that its configuration, hooks or options such as
-`--upload-pack`, `grep -O` and `rebase --exec` run (R30.1). The real boundary
-is trusted input plus a per-repository, issues-only token.
+the guard judges the names as written. So it does where a PATH entry or a
+symbolic link that the session creates makes a name run another program, and
+where bash expands a host alias among the elements of NAME=(...) (while the
+command holds only redirections, and two tokens after coproc, as in
+`coproc ( a=(...) )`): the alias can expand to an operator, and bash then
+discards the rest of the line and runs the next line. Git is not followed
+either, like an interpreter: a repository that the session writes carries its
+own configuration and hooks, so the guard judges git by its subcommand and by
+the options and variables that configure it, not by the programs that its
+configuration, hooks or options such as `--upload-pack`, `grep -O` and
+`rebase --exec` run (R30.1). The real boundary is trusted input plus a
+per-repository, issues-only token.
 Whatever the guard cannot judge statically it denies, with a reason the model
 can act on.
 
