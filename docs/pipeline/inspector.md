@@ -18,6 +18,8 @@ Run on the inspector host, from the checkout that cron should use (see [Updating
 
 ```bash
 # Pinned OSV-Scanner, checksum-verified (default destination: ~/.local/bin).
+# The scan unpacks the source with tarfile's "data" filter, so the python3 that
+# runs the inspector must be 3.10.12+, 3.11.4+ or 3.12+.
 bash skills/autonomous-dispatcher/scripts/install-osv-scanner.sh
 
 mkdir -p ~/.config/adt-inspector

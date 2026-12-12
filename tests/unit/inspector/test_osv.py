@@ -4,7 +4,9 @@ import json
 import os
 import tarfile
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 from inspector import model, osv
 from inspector.runner import Result
@@ -256,9 +258,30 @@ class ExtractTests(unittest.TestCase):
             self.assertEqual(fh.read(), b"x")
 
     def test_more_than_one_top_level_entry_raises(self):
+        # Raised inside the try, this OsvError is not one of the types its
+        # except clause wraps, so it keeps its own message (P3).
         _tar(self.archive, [("one/a", b"1"), ("two/b", b"2")])
-        with self.assertRaises(osv.OsvError):
+        with self.assertRaises(osv.OsvError) as ctx:
             osv.extract_tarball(self.archive, self.dest)
+        self.assertEqual(str(ctx.exception), "tarball has 2 top-level entries, expected 1")
+
+    def test_a_python_without_the_data_filter_is_refused_before_the_archive_opens(self):
+        # P3: tarfile.data_filter came with Python 3.12 and was backported to
+        # 3.11.4 and 3.10.12. The check is patched, so no interpreter is needed.
+        _tar(self.archive, [("repo", None), ("repo/f.txt", b"x")])
+        with mock.patch.object(osv, "_has_data_filter", return_value=False), \
+                mock.patch.object(osv.tarfile, "open", wraps=tarfile.open) as opened:
+            with self.assertRaises(osv.OsvError) as ctx:
+                osv.extract_tarball(self.archive, self.dest)
+        self.assertEqual(str(ctx.exception), "unpacking needs the tarfile data filter: "
+                                             "Python 3.10.12+, 3.11.4+ or 3.12+")
+        opened.assert_not_called()
+        self.assertEqual(os.listdir(self.dest), [])
+
+    def test_the_filter_check_reads_the_tarfile_module(self):
+        self.assertIs(osv._has_data_filter(), hasattr(tarfile, "data_filter"))
+        with mock.patch.object(osv, "tarfile", types.SimpleNamespace(open=tarfile.open)):
+            self.assertFalse(osv._has_data_filter())
 
     def test_empty_archive_raises(self):
         _tar(self.archive, [])

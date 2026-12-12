@@ -11,6 +11,8 @@ from .model import Finding, Project
 from .runner import Runner
 
 SCAN_TIMEOUT = 600  # seconds
+# tarfile's "data" filter came with Python 3.12 and was backported to these.
+_FILTER_PYTHONS = "Python 3.10.12+, 3.11.4+ or 3.12+"
 _NO_PACKAGES_RC = 128
 _DB_SEVERITY = {"CRITICAL": "critical", "HIGH": "high", "MODERATE": "medium",
                 "MEDIUM": "medium", "LOW": "low"}
@@ -36,12 +38,19 @@ class Advisory:
     source_path: str
 
 
+def _has_data_filter() -> bool:
+    return hasattr(tarfile, "data_filter")
+
+
 def extract_tarball(path: str, dest: str) -> str:
     """Unpack with the "data" filter; return the one top-level directory.
 
-    Fails closed: a missing filter, a rejected member or any layout other than
-    exactly one top-level directory raises OsvError.
+    Fails closed: a missing filter (refused before the archive is opened), a
+    rejected member or any layout other than exactly one top-level directory
+    raises OsvError.
     """
+    if not _has_data_filter():
+        raise OsvError("unpacking needs the tarfile data filter: %s" % _FILTER_PYTHONS)
     try:
         with tarfile.open(path) as tf:
             tops = set()
