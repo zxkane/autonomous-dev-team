@@ -26,6 +26,10 @@ HOOK_MATCHER = "|".join(WRITE_TOOLS)
 GUARD_HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "guard_hook.py")
 _TIMEOUT_RC = 124
 _UNSAFE_HOMES = ("/", "/dev", "/proc")
+# gh resolves a repository named without a host through GH_HOST and GH_REPO,
+# and the enterprise tokens authenticate on such a host; a session works on
+# github.com only.
+GH_HOST_NAMES = ("GH_HOST", "GH_REPO", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 
 
 class SessionError(Exception):
@@ -76,6 +80,8 @@ def _session_env(cfg, gh_token: Optional[str]) -> dict:
     assert not CC_USER.startswith("autonomous-")
     env.pop("CC_USAGE", None)
     env.pop("GITHUB_TOKEN", None)
+    for name in GH_HOST_NAMES:
+        env.pop(name, None)
     env["CC_PROJECT"] = cfg.model.cc_project
     env["CC_USER"] = CC_USER
     if gh_token:

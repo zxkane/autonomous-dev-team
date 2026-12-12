@@ -231,6 +231,20 @@ class RunSessionTests(TmpDirCase):
         self.assertEqual(env["LANG"], "C")
         self.assertEqual(env["CLAUDE_CODE_SHELL"], "/bin/bash")
 
+    def test_github_host_variables_are_removed(self):
+        # P13: gh resolves a repository without a host through GH_HOST and
+        # GH_REPO, and the enterprise tokens authenticate on such a host.
+        names = ("GH_HOST", "GH_REPO", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+        os.environ.update({"GH_HOST": "github.example.com", "GH_REPO": "example-org/other",
+                           "GH_ENTERPRISE_TOKEN": "enterprise-1",
+                           "GITHUB_ENTERPRISE_TOKEN": "enterprise-2"})
+        r = FakeRunner({("cc",): Result(0, "", "")})
+        self.run_it(r)
+        env = r.calls[0]["env"]
+        for name in names:
+            self.assertNotIn(name, env)
+        self.assertEqual(env["GH_TOKEN"], TOKEN)
+
     def test_output_tail_redacts_token(self):
         lines = ["line %d" % i for i in range(100)]
         lines[-1] = "token is " + TOKEN
