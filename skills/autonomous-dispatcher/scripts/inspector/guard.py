@@ -10,12 +10,13 @@ judged the assignment as data. Aliases and functions that the session host's
 the guard judges the names as written. So it does where a PATH entry or a
 symbolic link that the session creates makes a name run another program, and
 where bash expands a host alias among the elements of NAME=(...) (while the
-command holds only redirections, and two tokens after coproc, as in
-`coproc ( a=(...) )`): the alias can expand to an operator, and bash then
-discards the rest of the line and runs the next line. Git is not followed
-either, like an interpreter: a repository that the session writes carries its
-own configuration and hooks, so the guard judges git by its subcommand and by
-the options and variables that configure it, not by the programs that its
+command holds only redirections, two tokens after coproc, as in
+`coproc ( a=(...) )`, and after a host alias whose value ends in a blank):
+the alias can expand to an operator, and bash then discards the rest of the
+line and runs the next line. Git is not followed either, like an
+interpreter: a repository that the session writes carries its own
+configuration and hooks, so the guard judges git by its subcommand and by the
+options and variables that configure it, not by the programs that its
 configuration, hooks or options such as `--upload-pack`, `grep -O` and
 `rebase --exec` run (R30.1). The real boundary is trusted input plus a
 per-repository, issues-only token.
