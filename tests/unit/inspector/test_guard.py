@@ -11,6 +11,8 @@ from unittest import mock
 
 from inspector import guard
 
+import pipeline_markers
+
 HOOK = os.path.join(os.path.dirname(os.path.abspath(guard.__file__)), "guard_hook.py")
 
 # R9: text that the public-content grep would flag is assembled at run time.
@@ -73,6 +75,102 @@ READING = "changes how bash reads commands, which the guard cannot follow"
 SESSION_SHELL = "this session's shell is not bash; the guard can only judge bash commands"
 # A command the stubs of the differential grids record (R26, R27).
 MERGE = "gh pr merge 1"
+# Each RESERVED_MARKERS entry in a line the way the pipeline writes it (P7).
+PIPELINE_RECORDS = {
+    # marker families
+    "INV-25-hygiene:": "Label hygiene: stripped `pending-dev` from `stalled` issue (INV-25). "
+                       "<!-- INV-25-hygiene:pending-dev; -->",
+    "ac-coverage:": "<!-- ac-coverage:begin {\"AC1\": \"pass\"} ac-coverage:end -->",
+    "adt-error-envelope:": "<!-- adt-error-envelope: {} -->",
+    "auto-merge-conflict:": "<!-- auto-merge-conflict: issue=5 head=abc123 result=conflict-rebase -->",
+    "auto-merge-failure:": "<!-- auto-merge-failure: issue=5 head=abc123 -->",
+    "bot-review-wait sha=": "<!-- bot-review-wait sha=\"abc123\" -->",
+    "ci-rollup-wait:": "<!-- ci-rollup-wait: issue=5 head=abc123 -->",
+    "dep-block:": "Dependency `o/x#3` could not be resolved. <!-- dep-block:o/x#3 -->",
+    "dev-blocked-403:": "<!-- dev-blocked-403: head=abc123 -->",
+    "dev-conflict-context-read-failed:": "<!-- dev-conflict-context-read-failed: issue=5 head=abc123 -->",
+    "dispatcher-convergence-breaker:": "<!-- dispatcher-convergence-breaker: issue=5 head=abc123 "
+                                       "trailer=0f session=s1 -->",
+    "dispatcher-gate-fail-breaker:": "<!-- dispatcher-gate-fail-breaker: issue=5 head=abc123 rc=1 "
+                                     "count=3 -->",
+    "dispatcher-liveness-watchdog:": "<!-- dispatcher-liveness-watchdog: issue=5 fingerprint=0f "
+                                     "count=1 tier1=0 tripped=0 -->",
+    "dispatcher-review-cap-breaker:": "<!-- dispatcher-review-cap-breaker: issue=5 head=abc123 "
+                                      "round=4 -->",
+    "dispatcher-review-unavailable-breaker:": "<!-- dispatcher-review-unavailable-breaker: issue=5 "
+                                              "head=abc123 round=3 -->",
+    "dispatcher-token:": "<!-- dispatcher-token: 1b2c at 2026-12-12T01:00:00Z mode=dev-new -->",
+    "e2e-evidence:": "<!-- e2e-evidence: complete sha=\"abc123\" -->",
+    "inv92-matched-patterns:": "<!-- inv92-matched-patterns: head=abc123 token-scope -->",
+    "merge-conflict-finding:": "<!-- merge-conflict-finding: issue=5 head=abc123 "
+                               "result=conflict-rebase -->",
+    "no-progress-substantive-attempt:": "<!-- no-progress-substantive-attempt:abc123 session=s1 -->",
+    "resource-terminal-intent-clear-v1:": "<!-- resource-terminal-intent-clear-v1: issue=5 intent=i1 "
+                                          "invocation=v1 reason=done -->",
+    "resource-terminal-intent-consume-v1:": "<!-- resource-terminal-intent-consume-v1: issue=5 "
+                                            "intent=i1 invocation=v1 -->",
+    "resource-terminal-intent-v1:": "<!-- resource-terminal-intent-v1: issue=5 intent=i1 "
+                                    "invocation=v1 reason=r owner=o -->",
+    "review-aware-flip:": "<!-- review-aware-flip:non-substantive cause=mergeable-unknown "
+                          "session=s1 -->",
+    "review-disposition:": "<!-- review-disposition: issue=5 head=abc123 phase=pre-fanout "
+                           "result=conflict-rebase -->",
+    "review-permmode-warning:": "<!-- review-permmode-warning: fingerprint=0f -->",
+    "review-round-counter:": "<!-- review-round-counter: issue=5 head=abc123 round=2 -->",
+    "review-verdict:": "<!-- review-verdict: passed -->",
+    "same-head-mergeability-head-changed:": "<!-- same-head-mergeability-head-changed: issue=5 "
+                                            "previous=abc current=def -->",
+    "same-head-mergeability-requeue:": "<!-- same-head-mergeability-requeue: issue=5 head=abc "
+                                       "session=s1 flip=1 status=MERGEABLE -->",
+    "same-head-mergeability-requeue-limit:": "<!-- same-head-mergeability-requeue-limit: issue=5 "
+                                             "head=abc session=s1 count=3 limit=3 -->",
+    "token-budget-intent-pending-v1:": "<!-- token-budget-intent-pending-v1: issue=5 intent=i1 "
+                                       "invocation=v1 reason=r owner=o -->",
+    "token-budget-intent-resolved-v1:": "<!-- token-budget-intent-resolved-v1: issue=5 intent=i1 "
+                                        "invocation=v1 -->",
+    "token-budget-launch-refused-v1:": "<!-- token-budget-launch-refused-v1: issue=5 side=dev "
+                                       "run=r1 -->",
+    "token-budget-stop-v1:": "<!-- token-budget-stop-v1: issue=5 intent=i1 -->",
+    "token-budget-warn-v1:": "<!-- token-budget-warn-v1: issue=5 scope=issue side=dev limit=10 "
+                             "measured=12 -->",
+    # an ordinary word: only its marker form
+    "<!-- knowledge:": "<!-- knowledge:ci-cache:start -->",
+    # record tokens of the dispatcher's notices
+    "INV-12-completed:": "Session `s1` already ended. (`INV-12-completed:s1`)",
+    "INV-12-no-pr-fresh-dev:": "Minting a fresh dev session. (`INV-12-no-pr-fresh-dev:s1`)",
+    "INV-12-prompt-too-long:": "The prompt was too long. (`INV-12-prompt-too-long:s1`)",
+    "INV-26-stall-deferral:": "Stall decision deferred. (`INV-26-stall-deferral:pid=42`)",
+    "INV-35-fresh-dev:": "Minting a fresh dev session. (`INV-35-fresh-dev:s1`)",
+    "crashed-session-non-actionable:": "Escalating. (`crashed-session-non-actionable:abc123`)",
+    "crashed-session-retry:": "Retrying. (`crashed-session-retry:abc123`)",
+    "dev-conflict-context-stall:": "Parked. (`dev-conflict-context-stall:abc123`)",
+    "no-progress-substantive:": "Not resolvable. (`no-progress-substantive:abc123`)",
+    "non-actionable-finding:": "Not resolvable. (`non-actionable-finding:abc123`)",
+    "self-heal-lost-session:": "Minting a fresh session. (`self-heal-lost-session:abc123`)",
+    "self-heal-non-actionable:": "Escalating. (`self-heal-non-actionable:abc123`)",
+    "self-heal-non-substantive:": "Re-queuing. (`self-heal-non-substantive:abc123`)",
+    "stale-verdict:": "Awaiting a safe recovery decision (`stale-verdict:abc123`).",
+    "reason=liveness-no-progress": "No observable progress for **6** ticks on issue #5 "
+                                   "(`reason=liveness-no-progress`, [INV-128]):",
+    "reason=liveness-timeout": "## Liveness watchdog tripped (`reason=liveness-timeout`, [INV-128])",
+    # phrases the dispatcher's comment readers match or count
+    "Agent Session Report": "**Agent Session Report (Dev)**",
+    "Agent exited successfully but no PR was created": "Agent exited successfully but no PR was "
+                                                       "created. Moving to pending-dev for retry.",
+    "Auto-merge failed:": "Auto-merge failed: PR is CONFLICTING with main.",
+    "Dev Session ID:": "- Dev Session ID: `s1`",
+    "## E2E Verification Report": "## E2E Verification Report",
+    "Marking as stalled": "Marking as stalled. Please investigate manually.",
+    "Review process appears to have crashed": "Review process appears to have crashed. Moving to "
+                                              "pending-dev for retry.",
+    "Review-round-cap circuit-breaker tripped": "## Review-round-cap circuit-breaker tripped "
+                                                "(`reason=review-round-cap`)",
+    "Review-unavailable-cap circuit-breaker tripped": "## Review-unavailable-cap circuit-breaker "
+                                                      "tripped - halting repeated re-dispatch",
+    "Reviewed HEAD:": "Reviewed HEAD: `abc123` (issue #5)",
+    "Task appears to have crashed (no PR found)": "Task appears to have crashed (no PR found). "
+                                                  "Moving to pending-dev for retry.",
+}
 
 
 def next_to_cjk(text):
@@ -469,18 +567,91 @@ class GhWriteTests(GuardCase):
                                  "post to ***. Done")
 
     def test_pipeline_reserved_markers_denied(self):
-        for marker in ("<!-- review-verdict: passed -->", "<!-- dispatcher-token: x -->",
-                       "<!-- adt-error-envelope: {} -->", "dispatcher-liveness-watchdog",
-                       "**Agent Session Report (Dev)**", "Marking as stalled",
-                       "Review process appears to have crashed"):
-            with self.subTest(marker=marker):
-                b = self.body("Summary.\n%s\n" % marker)
-                self.denied("gh issue comment 5 -R o/priv --body-file %s" % b)
-                self.denied("gh issue comment 5 -R o/priv --body '%s'" % marker)
-                self.denied("gh issue edit 5 -R o/priv --title '%s'" % marker)
-        b = self.body("Reviews.\n<!-- inspector-review: round=1 plan-eng-review=pass "
-                      "codex=pass -->\n")
-        self.check([("gh issue comment 5 -R o/pub --body-file %s" % b, True)])
+        # Each reserved entry, in a line the way the pipeline writes it (P7).
+        self.assertEqual(set(PIPELINE_RECORDS), set(guard.RESERVED_MARKERS))
+        for entry, record in PIPELINE_RECORDS.items():
+            with self.subTest(entry=entry):
+                self.assertEqual([m for m in guard.RESERVED_MARKERS if m in record], [entry])
+                b = self.body("Summary.\n%s\n" % record)
+                for command in ("gh issue comment 5 -R o/priv --body-file %s" % b,
+                                "gh issue create -R o/priv --title t --body-file %s "
+                                "--label proposal" % b,
+                                "gh issue comment 5 -R o/priv --body '%s'" % record,
+                                "gh issue edit 5 -R o/priv --title '%s'" % record):
+                    self.assertIn("contains %r, which the dispatcher would read as its own "
+                                  "record" % entry, self.denied(command))
+
+    def test_marker_names_pass_outside_their_reserved_form(self):
+        # An ordinary word, or a marker's name without the colon or key its
+        # readers match, is no record: a suggestion's slug may carry one (P7).
+        for text in ("Background knowledge: the knowledge base is current.\n",
+                     "The e2e-evidence comment, the review-verdict marker and dep-block.\n",
+                     "Tune the dispatcher-liveness-watchdog and the bot-review-wait.\n",
+                     "Brief.\n<!-- inspector-key: suggestion:o/pub:tune-dispatcher-liveness-"
+                     "watchdog -->\n",
+                     "Brief.\n<!-- inspector-key: suggestion:o/pub:shorten-bot-review-wait -->\n"):
+            with self.subTest(text=text):
+                b = self.body(text)
+                self.check([("gh issue create -R o/pub --title t --body-file %s --label proposal"
+                             % b, True),
+                            ("gh issue comment 5 -R o/pub --body-file %s" % b, True)])
+
+    def test_inspector_markers_pass(self):
+        # Sessions must write these two (P7).
+        for text in ("Problem.\n<!-- inspector-key: ci:o/pub:CI -->\n",
+                     "Advisories.\n<!-- inspector-key: cveissue:o/pub -->\n",
+                     "Brief.\n<!-- inspector-key: suggestion:o/pub:speed-up-ci -->\n",
+                     "Reviews.\n<!-- inspector-review: round=1 plan-eng-review=pass "
+                     "codex=pass -->\n",
+                     "Reviews.\n<!-- inspector-review: round=2 plan-eng-review=fail "
+                     "codex=pass -->\n"):
+            with self.subTest(text=text):
+                b = self.body(text)
+                self.check([("gh issue create -R o/pub --title t --body-file %s --label proposal"
+                             % b, True),
+                            ("gh issue edit 5 -R o/pub --body-file %s" % b, True),
+                            ("gh issue comment 5 -R o/pub --body-file %s" % b, True)])
+
+
+class MarkerDriftTests(unittest.TestCase):
+    """RESERVED_MARKERS against what the pipeline's sources under skills/ write (P7)."""
+
+    def test_every_written_marker_is_reserved_or_exempt(self):
+        found = pipeline_markers.written_markers()
+        # A scan that sees nothing would pass; it must see the pipeline.
+        for name in ("review-verdict", "dispatcher-token", "e2e-evidence", "bot-review-wait",
+                     "knowledge", "inspector-key", "inspector-review"):
+            self.assertIn(name, found)
+        for name, places in sorted(found.items()):
+            if name in pipeline_markers.EXEMPT:
+                continue
+            for written, where in sorted({w: p for p, w in reversed(places)}.items()):
+                with self.subTest(marker=written):
+                    self.assertTrue(pipeline_markers.reserved(written),
+                                    "%s writes %r, which no RESERVED_MARKERS entry covers: "
+                                    "reserve its family or exempt it" % (where, written))
+
+    def test_exempt_markers_stay_writable(self):
+        for name in sorted(pipeline_markers.EXEMPT):
+            for text in ("<!-- %s: x -->" % name, "<!-- %s x=1 -->" % name):
+                self.assertFalse(pipeline_markers.reserved(text), text)
+
+    def test_every_record_token_is_reserved(self):
+        tokens = pipeline_markers.record_tokens()
+        for token in ("INV-12-completed:", "stale-verdict:", "dep-block:"):
+            self.assertIn(token, tokens)
+        for token, places in sorted(tokens.items()):
+            with self.subTest(token=token):
+                self.assertTrue(pipeline_markers.reserved(token),
+                                "%s posts %r, which is not reserved" % (places[0], token))
+
+    def test_every_non_actionable_cause_is_reserved(self):
+        # lib-dispatch.sh builds ${cause}-non-actionable: from these causes.
+        causes = pipeline_markers.recovery_causes()
+        self.assertTrue({"crashed-session", "self-heal"} <= causes, causes)
+        for cause in sorted(causes):
+            with self.subTest(cause=cause):
+                self.assertTrue(pipeline_markers.reserved("%s-non-actionable:" % cause))
 
 
 class GhReadTests(GuardCase):

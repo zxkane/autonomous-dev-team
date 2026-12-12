@@ -1,11 +1,14 @@
 import datetime
 import json
+import re
 import unittest
 
-from inspector import proposals
+from inspector import guard, proposals
 from inspector.model import Finding, IssueStatus
 from inspector.proposals import Action
 from inspector.state import Record, State
+
+import pipeline_markers
 
 REPO = "example-org/example-repo"
 OTHER = "example-org/other-repo"
@@ -495,6 +498,22 @@ class PromptTests(unittest.TestCase):
         # create without a label is told to add --label proposal).
         self.assertNotIn("or when a `gh issue create`, `gh issue edit` or `gh issue comment` "
                          "is denied, say so", text)
+
+    def test_reserved_strings_rule_agrees_with_the_guard(self):
+        # Rule 13 forbids the pipeline's markers by their form and lists every
+        # other string the guard reserves; the two must not drift apart (P7).
+        text = self.render()
+        lead = "Never write any of these strings anywhere: "
+        rules = [line for line in text.splitlines() if lead in line]
+        self.assertEqual(len(rules), 1, rules)
+        form, _, listed = rules[0].partition(lead)
+        for needle in ("`inspector-key`", "`inspector-review`", "`<!-- <name>: … -->`",
+                       "`<!-- <name> <key>=… -->`", "followed by a colon"):
+            self.assertIn(needle, form)
+        names = set(pipeline_markers.written_markers()) - pipeline_markers.EXEMPT
+        by_form = {m for m in guard.RESERVED_MARKERS if pipeline_markers.marker_name(m) in names}
+        self.assertEqual(set(re.findall(r"`([^`]+)`", listed)),
+                         set(guard.RESERVED_MARKERS) - by_form)
 
     def test_prompt_covers_the_unattended_conventions(self):
         text = self.render()

@@ -144,15 +144,83 @@ import stat
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 # Text that the dispatcher reads as its own records. The session posts as the
-# dispatcher's bot, so these must never appear in anything it writes.
+# dispatcher's bot, so these must never appear in anything it writes. Derived
+# from the pipeline's sources under skills/ (P7): the HTML comment markers they
+# write, the record tokens of the dispatcher's notices, and the phrases its
+# comment readers match or count. Each is reserved in the form every reader
+# matches, so a family's name alone (without its colon) and a suggestion slug
+# that contains one stay writable; knowledge is an ordinary word, so only its
+# marker form is reserved. The inspector-key and inspector-review markers are
+# never reserved: sessions must write them. test_guard.MarkerDriftTests fails
+# when the sources write a marker or token that is neither here nor exempt.
 RESERVED_MARKERS = (
-    "review-verdict:",
-    "dispatcher-token:",
+    # marker families
+    "INV-25-hygiene:",
+    "ac-coverage:",
     "adt-error-envelope:",
-    "dispatcher-liveness-watchdog",
+    "auto-merge-conflict:",
+    "auto-merge-failure:",
+    "bot-review-wait sha=",
+    "ci-rollup-wait:",
+    "dep-block:",
+    "dev-blocked-403:",
+    "dev-conflict-context-read-failed:",
+    "dispatcher-convergence-breaker:",
+    "dispatcher-gate-fail-breaker:",
+    "dispatcher-liveness-watchdog:",
+    "dispatcher-review-cap-breaker:",
+    "dispatcher-review-unavailable-breaker:",
+    "dispatcher-token:",
+    "e2e-evidence:",
+    "inv92-matched-patterns:",
+    "merge-conflict-finding:",
+    "no-progress-substantive-attempt:",
+    "resource-terminal-intent-clear-v1:",
+    "resource-terminal-intent-consume-v1:",
+    "resource-terminal-intent-v1:",
+    "review-aware-flip:",
+    "review-disposition:",
+    "review-permmode-warning:",
+    "review-round-counter:",
+    "review-verdict:",
+    "same-head-mergeability-head-changed:",
+    "same-head-mergeability-requeue:",
+    "same-head-mergeability-requeue-limit:",
+    "token-budget-intent-pending-v1:",
+    "token-budget-intent-resolved-v1:",
+    "token-budget-launch-refused-v1:",
+    "token-budget-stop-v1:",
+    "token-budget-warn-v1:",
+    "<!-- knowledge:",
+    # record tokens of the dispatcher's notices
+    "INV-12-completed:",
+    "INV-12-no-pr-fresh-dev:",
+    "INV-12-prompt-too-long:",
+    "INV-26-stall-deferral:",
+    "INV-35-fresh-dev:",
+    "crashed-session-non-actionable:",
+    "crashed-session-retry:",
+    "dev-conflict-context-stall:",
+    "no-progress-substantive:",
+    "non-actionable-finding:",
+    "self-heal-lost-session:",
+    "self-heal-non-actionable:",
+    "self-heal-non-substantive:",
+    "stale-verdict:",
+    "reason=liveness-no-progress",
+    "reason=liveness-timeout",
+    # phrases the dispatcher's comment readers match or count
     "Agent Session Report",
+    "Agent exited successfully but no PR was created",
+    "Auto-merge failed:",
+    "Dev Session ID:",
+    "## E2E Verification Report",
     "Marking as stalled",
     "Review process appears to have crashed",
+    "Review-round-cap circuit-breaker tripped",
+    "Review-unavailable-cap circuit-breaker tripped",
+    "Reviewed HEAD:",
+    "Task appears to have crashed (no PR found)",
 )
 
 # Where these patterns need a word boundary they use _BEFORE and _AFTER, not
