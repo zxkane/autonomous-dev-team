@@ -146,8 +146,8 @@ def predicates_in(text):
             flags = _FLAGS.match(text, end)
             if flags:
                 end = flags.end()
-            found.setdefault(at, (call, nocase or bool(flags and "i" in flags.group(1))
-                                  or "(?i)" in pattern, pattern))
+            case_blind = nocase or bool(flags and "i" in flags.group(1)) or "(?i)" in pattern
+            found.setdefault(at, (call, case_blind, pattern))
             chained = _CHAINED_CALL.match(text, end)
             if not chained:
                 break
@@ -206,9 +206,10 @@ def _expansion_end(text, i):
     opening = text[i + 1]
     if opening not in "{(":
         return re.match(r"\$[A-Za-z0-9_]*", text[i:]).end() + i
-    closing, depth, j = "}" if opening == "{" else ")", 0, i + 1
+    closing = "}" if opening == "{" else ")"
+    depth, j = 0, i + 1
     while j < len(text):
-        depth += 1 if text[j] == opening else -1 if text[j] == closing else 0
+        depth += {opening: 1, closing: -1}.get(text[j], 0)
         j += 1
         if depth == 0:
             break
@@ -262,8 +263,12 @@ def _literal_runs(alt):
         elif c in _META:
             runs.append(run)
             run = ""
-            j = (_class_end(alt, j) if c == "[" else _group_end(alt, j) if c == "("
-                 else j + (2 if c == "\\" else 1))
+            if c == "[":
+                j = _class_end(alt, j)
+            elif c == "(":
+                j = _group_end(alt, j)
+            else:
+                j += 2 if c == "\\" else 1
             continue
         quantifier = _QUANTIFIER.match(alt, j + step)
         if quantifier:  # a character that may be left out is not needed
