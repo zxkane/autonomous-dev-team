@@ -147,12 +147,17 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 # dispatcher's bot, so these must never appear in anything it writes. Derived
 # from the pipeline's sources under skills/ (P7): the HTML comment markers they
 # write, the record tokens of the dispatcher's notices, and the phrases its
-# comment readers match or count. Each is reserved in the form every reader
-# matches, so a family's name alone (without its colon) and a suggestion slug
-# that contains one stay writable; knowledge is an ordinary word, so only its
-# marker form is reserved. The inspector-key and inspector-review markers are
-# never reserved: sessions must write them. test_guard.MarkerDriftTests fails
-# when the sources write a marker or token that is neither here nor exempt.
+# comment readers match or count, with the case those readers match. Each is
+# reserved in the form every reader matches, so a family's name alone (without
+# its colon) and a suggestion slug that contains one stay writable; knowledge
+# is an ordinary word, so only its marker form is reserved. The inspector-key
+# and inspector-review markers are never reserved: sessions must write them.
+# The review wrapper's other verdict words (_VERDICT_RE in autonomous-review.sh,
+# such as LGTM and Changes requested) are not reserved either: their finder
+# (_fetch_agent_verdict_body in lib-review-poll.sh) reads only comments bound to
+# the review bot's login or to a session ID, which no inspector write can carry.
+# test_guard.MarkerDriftTests fails when the sources write a marker or token, or
+# their comment-body predicates read a phrase, that is neither here nor exempt.
 RESERVED_MARKERS = (
     # marker families
     "INV-25-hygiene:",
@@ -216,11 +221,16 @@ RESERVED_MARKERS = (
     "Dev Session ID:",
     "## E2E Verification Report",
     "Marking as stalled",
+    "Review Agent:",
+    "Review PASSED",
+    "Review Session",
+    "Review findings",
     "Review process appears to have crashed",
     "Review-round-cap circuit-breaker tripped",
     "Review-unavailable-cap circuit-breaker tripped",
     "Reviewed HEAD:",
     "Task appears to have crashed (no PR found)",
+    "process not found",
 )
 
 # Where these patterns need a word boundary they use _BEFORE and _AFTER, not

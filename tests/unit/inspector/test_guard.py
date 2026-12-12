@@ -161,6 +161,10 @@ PIPELINE_RECORDS = {
     "Dev Session ID:": "- Dev Session ID: `s1`",
     "## E2E Verification Report": "## E2E Verification Report",
     "Marking as stalled": "Marking as stalled. Please investigate manually.",
+    "Review Agent:": "> Review Agent: codex (model: m1)",
+    "Review PASSED": "Review PASSED - All checklist items verified, code quality good.",
+    "Review Session": "> Review Session: `s1`",
+    "Review findings": "Review findings: one blocking item remains.",
     "Review process appears to have crashed": "Review process appears to have crashed. Moving to "
                                               "pending-dev for retry.",
     "Review-round-cap circuit-breaker tripped": "## Review-round-cap circuit-breaker tripped "
@@ -170,6 +174,7 @@ PIPELINE_RECORDS = {
     "Reviewed HEAD:": "Reviewed HEAD: `abc123` (issue #5)",
     "Task appears to have crashed (no PR found)": "Task appears to have crashed (no PR found). "
                                                   "Moving to pending-dev for retry.",
+    "process not found": "Dev agent process not found. Moving to pending-dev for retry.",
 }
 
 
@@ -596,6 +601,15 @@ class GhWriteTests(GuardCase):
                              % b, True),
                             ("gh issue comment 5 -R o/pub --body-file %s" % b, True)])
 
+    def test_reader_phrases_keep_their_case(self):
+        # Their readers match these phrases with their case (no "i" flag), and so
+        # does the guard (P7 addendum).
+        for text in ("Process not found.\n", "review findings: none.\n", "REVIEW PASSED\n",
+                     "The review session ended.\n", "Review agent: codex\n"):
+            with self.subTest(text=text):
+                b = self.body(text)
+                self.check([("gh issue comment 5 -R o/pub --body-file %s" % b, True)])
+
     def test_inspector_markers_pass(self):
         # Sessions must write these two (P7).
         for text in ("Problem.\n<!-- inspector-key: ci:o/pub:CI -->\n",
@@ -652,6 +666,71 @@ class MarkerDriftTests(unittest.TestCase):
         for cause in sorted(causes):
             with self.subTest(cause=cause):
                 self.assertTrue(pipeline_markers.reserved("%s-non-actionable:" % cause))
+
+    def test_every_read_phrase_is_reserved_or_exempt(self):
+        # The phrases that the scripts' comment-body predicates match (P7 addendum).
+        found = pipeline_markers.read_phrases()
+        seen = {(os.path.basename(where.rsplit(":", 1)[0]), phrase) for where, phrase, _ in found}
+        # A scan that missed a form would pass: it must read the plain, the
+        # alternated and the chained predicates.
+        for place in (("lib-dispatch.sh", "Marking as stalled"),
+                      ("lib-dispatch.sh", "process not found"),
+                      ("lib-liveness.sh", "Review PASSED"),
+                      ("lib-dispatch.sh", "Review Agent:"),
+                      ("lib-dispatch.sh", "Mode: startup-failure")):
+            self.assertIn(place, seen)
+        for where, phrase, covered in found:
+            if phrase in pipeline_markers.UNRESERVED_PHRASES:
+                continue
+            with self.subTest(where=where, phrase=phrase):
+                self.assertTrue(covered, "%s reads %r, which no RESERVED_MARKERS entry covers: "
+                                         "reserve it or exempt it with a reason" % (where, phrase))
+
+    def test_unreserved_phrases_are_read_and_give_a_reason(self):
+        read = {phrase for _, phrase, _ in pipeline_markers.read_phrases()}
+        for phrase, reason in sorted(pipeline_markers.UNRESERVED_PHRASES.items()):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, read)
+                self.assertTrue(reason.strip())
+                self.assertFalse(pipeline_markers.reserved(phrase))
+
+    def test_a_pattern_is_read_by_its_literal_text(self):
+        runtime = pipeline_markers.RUNTIME
+        for call, pattern, expected in (
+                ("test", "Task appears to have crashed \\(no PR found\\)|process not found",
+                 [["Task appears to have crashed (no PR found)"], ["process not found"]]),
+                ("test", "^Review (PASSED|findings)", [["Review PASSED"], ["Review findings"]]),
+                ("test", "^<!--[[:space:]]*review-verdict:[[:space:]]*[a-z-]+",
+                 [["<!--", "review-verdict:"]]),
+                ("test", "Exit code: 0\\b", [["Exit code: 0"]]),
+                ("test", "Reviews? (found)?", [["Review", " "]]),
+                ("test", "(?i:BLOCKING)|\\[P1\\]", [[], ["[P1]"]]),
+                ("contains", "ci-rollup-wait: issue=%s head=" % runtime,
+                 [["ci-rollup-wait: issue=", " head="]])):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(pipeline_markers.choices(call, pattern), expected)
+
+    def test_predicates_are_read_through_bash_quotes_and_chains(self):
+        script = ('x=$(jq "[.[] | select(.body | test(\\"Task \\\\\\\\(x\\\\\\\\)|y ${v}\\"))]")\n'
+                  "jq '.[] | (.body // \"\")\n  | select((test(\"a:\") or test(\"b\")) | not)'\n"
+                  "# jq '.[] | select(.body | test(\"in a comment\"))'\n")
+        self.assertEqual([(call, pattern) for _, call, _, pattern
+                          in pipeline_markers.predicates_in(script)],
+                         [("test", "Task \\(x\\)|y " + pipeline_markers.RUNTIME),
+                          ("test", "a:"), ("test", "b")])
+
+    def test_a_case_blind_predicate_is_never_covered(self):
+        # A reserved entry is matched with its case, so it cannot cover a
+        # predicate that ignores case.
+        for script, covered in (
+                ("jq '.[] | select(.body | test(\"Dev Session ID:\"))'", True),
+                ("jq '.[] | select(.body | test(\"Dev Session ID:\"; \"i\"))'", False),
+                ('jq ".[] | select(.body | test(\\"Dev Session ID:\\"; \\"i\\"))"', False),
+                ("jq '.[] | select(.body | ascii_downcase | test(\"Dev Session ID:\"))'", False),
+                ("jq '.[] | select(.body | test(\"(?i)Dev Session ID:\"))'", False)):
+            with self.subTest(script=script):
+                [(_, phrase, is_covered)] = pipeline_markers.phrases_in(script)
+                self.assertEqual((phrase, is_covered), ("Dev Session ID:", covered))
 
 
 class GhReadTests(GuardCase):
