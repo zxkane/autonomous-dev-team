@@ -308,6 +308,9 @@ class _Run:
             logger.warning("cannot close the unreviewed proposal %s: %s", ref, error_text(exc))
             return
         self.state.detach_issue(ref)
+        # Restart the count: earlier attempts were the closed issue's own review,
+        # and keeping them would leave the key stuck instead of proposed again.
+        self.state.attempts.pop(action.key, None)
         proposals.record_failure(self.state, action.key, self.cfg.limits.retry_limit)
         self.outcome.rereviews.append((ref, n, "closed"))
 

@@ -326,9 +326,14 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.world.count("cc"), 1)
         self.assertEqual(self.world.closes, [(ALPHA, 77)])
         self.assertEqual(self.world.issue_comments, [(ALPHA, 77, proposals.UNREVIEWED_COMMENT)])
-        self.assertEqual(self.state().attempts, {key: 2})
+        self.assertEqual(self.state().attempts, {key: 1})  # restarted: the close is one attempt
         self.assertIsNone(self.state().findings[key].issue)
         self.assertEqual(self.posts[1]["text"], "#77 复评：没有通过的评审记录，已关闭，之后重新提案")
+        # the next local day the finding is proposed again, not stuck
+        self.world.marked[ALPHA] = []  # the closed issue is no longer open
+        self.run_daily(now=NOW + datetime.timedelta(days=1))
+        self.assertEqual(self.world.count("cc"), 2)
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["create", "create"])
 
     def test_missing_issue_after_the_session_retries_then_gets_stuck(self):
         key = "ci:%s:CI" % ALPHA
@@ -644,6 +649,7 @@ class RereviewTests(DailyCase):
     def test_unreviewed_issue_closed_and_detached(self):
         key = "ci:%s:CI" % ALPHA
         state = self._proposal([])
+        state.attempts[key] = 1  # an earlier attempt belonged to the closed issue's review
         state.threads["%s#40" % ALPHA] = "1699999999.000100"
         StateStore(self.state_dir).save(state)
         self.assertEqual(self.run_daily(), 0)
