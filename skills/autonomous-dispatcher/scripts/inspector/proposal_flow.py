@@ -861,11 +861,13 @@ class ProposalRunner:
             token = session.mint_token(self.deps.runner, cfg.session_app, action.repo,
                                        session.SESSION_PERMISSIONS)
             # The tail the draft is compared with, from the same snapshot.
+            # Its characters go in as they are, not as \u escapes, so the
+            # session can copy it verbatim.
             tail = issue_owner_feedback_tail(snapshot[1]) if snapshot is not None else None
             with open(os.path.join(workdir, "input.json"), "w", encoding="utf-8") as fh:
                 json.dump(proposals.session_input(action, public=public, dependabot_prs=dependabot,
                                                   code_dir=code_dir, owner_feedback_tail=tail),
-                          fh, indent=1)
+                          fh, indent=1, ensure_ascii=False)
             if snapshot is not None:
                 _write_snapshot(workdir, snapshot)
             write_dirs = self._guard_config(workdir, guard_path)

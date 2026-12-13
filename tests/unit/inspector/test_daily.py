@@ -753,6 +753,24 @@ class ProposalTests(DailyCase):
         self.assertIn("owner_feedback_tail", data)
         self.assertIsNone(data["owner_feedback_tail"])
 
+    def test_update_input_keeps_a_non_ascii_tail_as_written(self):
+        # S5e: input.json holds the tail's characters themselves, not \u
+        # escapes, so the session can copy them verbatim, and it reads back
+        # as UTF-8
+        self._owner_feedback_cve_issue("", section="## Owner feedback\n- 保持简短")
+        draft, written = self.world.on_session, []
+
+        def keep(world, sess):
+            with open(os.path.join(sess["cwd"], "input.json"), "rb") as fh:
+                written.append(fh.read())
+            draft(world, sess)
+        self.world.on_session = keep
+        self.run_outcome()
+        text = written[0].decode("utf-8")
+        self.assertIn('"## Owner feedback\\n- 保持简短"', text)
+        self.assertNotIn("\\u4fdd", text)
+        self.assertEqual(json.loads(text)["owner_feedback_tail"], "## Owner feedback\n- 保持简短")
+
     # S2b: a bold lead-in names the owner's feedback on a line of any length
     LEAD_IN = ("**Owner feedback:** pin the version to 1.2.3, please, and keep the rest of "
                "the change as it is.")

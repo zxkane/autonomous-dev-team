@@ -278,7 +278,8 @@ that bypasses review; the owner can add the label on GitHub directly.
   without one; every change goes above that heading. So that the session
   knows where that text starts, an update's or a re-review's input.json
   holds it as `owner_feedback_tail` (null when the issue has none), read
-  as the program compares it: the draft's body must end with it verbatim,
+  as the program compares it, in UTF-8 with each character as itself, not
+  as a `\u` escape: the draft's body must end with it verbatim,
   in a re-review it is the owner's feedback, and text above it is not the
   owner's, whatever its heading says. The program still compares the
   draft's tail with the issue's. Feedback written in the middle of the
