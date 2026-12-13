@@ -697,12 +697,41 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.notes(out), [messages.review_note("Proposal 30", created=False,
                                                                 code="owner-feedback")])
 
-    def test_update_that_keeps_owner_feedback_is_written(self):
+    def test_update_that_adds_advisories_after_a_later_heading_is_not_written(self):
+        # S4a: `## Plan` below the owner's section does not end it; the
+        # draft keeps everything from the owner's heading on
         self._owner_feedback_cve_issue("\n## Plan\n- Upgrade the package.\n")
+        out = self.run_outcome()
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertEqual(out.states, {"cveissue:" + ALPHA: "update-retry"})
+        self.assertEqual(self.notes(out), [messages.review_note("Proposal 30", created=False,
+                                                                code="owner-feedback")])
+
+    def _update_session(self, above, old=None, new=None):
+        """An update session that keeps #30's body, adds a line naming the
+        new advisories right above the text `above`, and then replaces `old`
+        with `new`."""
+        def revise(world, sess):
+            with open(os.path.join(sess["cwd"], "draft", "body.md"), encoding="utf-8") as fh:
+                body = fh.read()
+            ids = [i for f in sess["input"]["findings"] for i in f["ids"]]
+            body = body.replace(above, "Advisories: %s\n\n%s" % (", ".join(ids), above), 1)
+            if old is not None:
+                body = body.replace(old, new)
+            drafts_issue(body=body)(world, sess)
+        return revise
+
+    def test_update_that_adds_advisories_above_owner_feedback_is_written(self):
+        # a guard: what the prompt asks for
+        self._owner_feedback_cve_issue("\n## Plan\n- Upgrade the package.\n")
+        self.world.on_session = self._update_session("## Owner feedback")
         self.run_daily()
         (_, _, number, _, body, _), = self.world.body_edits
         self.assertEqual(number, 30)
-        self.assertIn("## Owner feedback\n- keep it short\n\n## Plan\n", body)
+        self.assertLess(body.index("Advisories: ", 1), body.index("## Owner feedback"))
+        self.assertIn("\n\n## Owner feedback\n- keep it short\n\n## Plan\n- Upgrade the package."
+                      "\n\n<!-- inspector-key", body)
         self.assertEqual(self.state().attempts, {})
 
     # S2b: a bold lead-in names the owner's feedback on a line of any length
@@ -711,19 +740,10 @@ class ProposalTests(DailyCase):
 
     def _lead_in_update(self, old=None, new=None):
         """#30 with the owner's LEAD_IN line, then a plan section; the update
-        session keeps the body, with `old` replaced by `new`, and adds the
-        new advisories at its end."""
+        session keeps the body, adds the new advisories above LEAD_IN and
+        then replaces `old` with `new`."""
         self._owner_feedback_cve_issue("\n## Plan\n- Upgrade the package.\n", section=self.LEAD_IN)
-
-        def revise(world, sess):
-            with open(os.path.join(sess["cwd"], "draft", "body.md"), encoding="utf-8") as fh:
-                body = fh.read()
-            if old is not None:
-                body = body.replace(old, new)
-            ids = [i for f in sess["input"]["findings"] for i in f["ids"]]
-            drafts_issue(body=body.rstrip() + "\n\nAdvisories: %s\n" % ", ".join(ids))(world, sess)
-
-        self.world.on_session = revise
+        self.world.on_session = self._update_session(self.LEAD_IN, old, new)
 
     def test_update_that_keeps_a_bold_owner_lead_in_is_written(self):
         # a guard
@@ -2034,6 +2054,23 @@ class RereviewTests(DailyCase):
         draft = "Short plan.\n\n## Owner feedback\n- keep it short\n\n- and simple\n"
         self._owner_rereview(
             "Old plan.\n\n## Owner feedback  \n- keep it short   \n\n\n- and simple", draft)
+        self._assert_written_as(draft)
+
+    # S4a: the owner's section in the middle of the body, the inspector's
+    # own text below it
+    MID_BODY = "Old plan.\n\n## Owner feedback\n- keep it short\n\n## Plan\n- Run the tests first."
+
+    def test_rereview_that_changes_text_below_a_mid_body_owner_section_is_not_written(self):
+        # everything from the owner's heading on is kept, the text below the
+        # owner's section included
+        out = self._owner_rereview(self.MID_BODY, "Short plan.\n\n## Owner feedback\n"
+                                                  "- keep it short\n\n## Plan\n- Skip the tests.\n")
+        self._assert_owner_feedback_refused(out)
+
+    def test_rereview_that_changes_only_text_above_a_mid_body_owner_section_is_written(self):
+        # a guard
+        draft = self.MID_BODY.replace("Old plan", "Short plan") + "\n"
+        self._owner_rereview(self.MID_BODY, draft)
         self._assert_written_as(draft)
 
 

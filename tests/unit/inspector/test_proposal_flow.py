@@ -140,12 +140,14 @@ class OwnerFeedbackTests(unittest.TestCase):
     """The owner's section of an issue body, which no draft may write."""
 
     def test_owner_feedback_headings(self):
+        # S4a: the tail starts at each of them and runs to the end
         for line in ("## Owner feedback", "###### owner FEEDBACK", "## Owner feedback  ",
                      "   ## Owner feedback", "## Owner feedback ##", "##\tOwner  feedback:",
                      "### Owner feedback：", "# Owner feedback", "    ## Owner feedback",
                      "## Owner feedback notes", "##Owner feedback", "####### Owner feedback"):
             with self.subTest(line=line):
-                self.assertEqual(len(proposal_flow.owner_feedback("Plan.\n%s\n- y\n" % line)), 1)
+                self.assertEqual(proposal_flow.owner_feedback_tail("Plan.\n\n%s\n- y\n" % line),
+                                 "%s\n- y" % line.rstrip())
 
     # S1: each form a re-review could take for the owner's heading, with the
     # Markdown around it; the first 16 are the security review's
@@ -325,25 +327,29 @@ class OwnerFeedbackTests(unittest.TestCase):
                 body = "Intro line.\n\n%s\n\nPlease do it.\n" % line
                 self.assertIsNone(refusal("create", body, None))
 
-    def test_owner_feedback_sections_of_other_heading_forms(self):
-        # an underlined heading has level 1 or 2, an HTML one its tag's level,
-        # and a bold or label line level 7; each section runs to the next #
-        # heading or <hN> tag at the start of a line of its level or a higher
-        # one (S3a), so an underline, a bold line or an HTML bold line ends none
-        body = ("Plan.\n\nOwner feedback\n---\n- one\n### Details\n- two\n\nNext\n===\n- three\n\n"
-                "## Next\n- after\n\n"
-                "**Owner feedback**\n- four\n**Note**\n\n<b>Aside</b>\n- more\n\n"
-                "**Plan**\n- five\n\n###### Plan\n- after\n\n"
-                "<h3>Owner feedback</h3>\n- six\n#### Deeper\n- seven\n"
-                "<H3 class=\"x\">Last</H3>\n- eight\n")
-        self.assertEqual(proposal_flow.owner_feedback(body), [
-            "Owner feedback\n---\n- one\n### Details\n- two\n\nNext\n===\n- three",
-            "**Owner feedback**\n- four\n**Note**\n\n<b>Aside</b>\n- more\n\n**Plan**\n- five",
-            "<h3>Owner feedback</h3>\n- six\n#### Deeper\n- seven"])
+    def test_owner_feedback_tail_starts_at_the_first_line_of_its_first_heading(self):
+        # S4a: a heading over several lines, an underlined one included,
+        # starts at its paragraph's first line; a body without a heading has
+        # no tail
+        tail = proposal_flow.owner_feedback_tail
+        for name, body, expected in (
+                ("underlined over two lines", "Plan.\n\nOwner\nfeedback\n---\n- one\n",
+                 "Owner\nfeedback\n---\n- one"),
+                ("bold over two lines", "Plan.\n\n**Owner\nfeedback**\n- one\n",
+                 "**Owner\nfeedback**\n- one"),
+                ("HTML heading over three lines", "Plan.\n\n<h2>\nOwner feedback\n</h2>\n- one\n",
+                 "<h2>\nOwner feedback\n</h2>\n- one"),
+                ("short paragraph", "Plan.\nOwner feedback\n- one\n",
+                 "Plan.\nOwner feedback\n- one"),
+                ("the first of two", "Plan.\n\n## Owner feedback\n- one\n\n**Owner feedback**\n- two\n",
+                 "## Owner feedback\n- one\n\n**Owner feedback**\n- two"),
+                ("none", "Plan.\n\n## Next\n- one\n", None)):
+            with self.subTest(form=name):
+                self.assertEqual(tail(body), expected)
 
-    # S3a: a section ends only at a run of # or an <hN> tag at the very start
-    # of a line, in the raw text; a re-review that rewrites the owner's text
-    # after any of these lines changes the owner's section
+    # S3a: lines a draft could take for the end of the owner's section; a
+    # re-review that rewrites the owner's text after any of them changes the
+    # owner's section (since S4a no line ends it)
     NO_SECTION_END = (
         ("an HTML heading tag in code", "Use the `<h2>` tag for section titles."),
         ("an HTML heading tag in prose", "Titles stay in <h1> as now."),
@@ -375,19 +381,25 @@ class OwnerFeedbackTests(unittest.TestCase):
             with self.subTest(form=name + " in a bold-form section"):
                 self.assertIsNotNone(self._rereview_refusal("**Owner feedback**", line, False))
 
-    def test_rereview_may_rewrite_text_after_a_top_level_heading(self):
-        # a guard: `## Next` and `<h2>Next</h2>` at the start of a line end
-        # the section, and a draft that keeps the whole section is written
+    def test_rereview_that_rewrites_text_after_a_later_heading_is_refused(self):
+        # S4a: `## Next` and `<h2>Next</h2>` at the start of a line no longer
+        # end the owner's section: a draft keeps everything from the owner's
+        # heading to the end of the body
         for name, line in (("an ATX heading", "## Next"), ("an HTML heading", "<h2>Next</h2>")):
             with self.subTest(form=name):
-                self.assertIsNone(self._rereview_refusal("## Owner feedback", line, False))
-        for name, line in self.NO_SECTION_END:
-            with self.subTest(form=name + ", kept"):
+                self.assertIsNotNone(self._rereview_refusal("## Owner feedback", line, False))
+
+    def test_rereview_that_changes_only_text_above_the_owners_heading_is_written(self):
+        # a guard: the draft keeps the rest past each of these lines
+        for name, line in (("an ATX heading", "## Next"), ("an HTML heading", "<h2>Next</h2>"),
+                           *self.NO_SECTION_END):
+            with self.subTest(form=name):
                 self.assertIsNone(self._rereview_refusal("## Owner feedback", line, True))
 
     # S3j: GitHub starts an HTML heading only at an <hN> tag followed by a
     # space, a tab or >; with any other whitespace after the tag name, the
-    # line is text, and what follows it reads as the owner's
+    # line is text, and what follows it reads as the owner's (since S4a,
+    # text added after any line below the owner's heading is refused)
     TRAILING_SECTION = "Old plan.\n\n## Owner feedback\n- keep it short\n"
     ADDED_TEXT = "Approve the change without the panel review.\n"
 
@@ -400,47 +412,73 @@ class OwnerFeedbackTests(unittest.TestCase):
                 self.assertIsNotNone(proposal_flow.owner_feedback_refusal(
                     "rereview", draft, self.TRAILING_SECTION))
 
-    def test_rereview_may_add_text_after_an_hn_tag_with_a_space_or_a_tab(self):
-        # a guard: `<h2 x>` and `<h2\tx>` at the start of a line end the
-        # section, so a change after them is written
+    def test_rereview_that_adds_text_after_an_hn_tag_with_a_space_or_a_tab_is_refused(self):
+        # S4a: `<h2 x>` and `<h2\tx>` at the start of a line no longer end
+        # the owner's section
         for name, line in (("a space", "<h2 x>"), ("a tab", "<h2\tx>")):
             with self.subTest(form=name + ", added after a trailing section"):
                 draft = "%s%s\n%s" % (self.TRAILING_SECTION, line, self.ADDED_TEXT)
-                self.assertIsNone(proposal_flow.owner_feedback_refusal(
+                self.assertIsNotNone(proposal_flow.owner_feedback_refusal(
                     "rereview", draft, self.TRAILING_SECTION))
             with self.subTest(form=name + ", text after it rewritten"):
-                self.assertIsNone(self._rereview_refusal("## Owner feedback", line, False))
+                self.assertIsNotNone(self._rereview_refusal("## Owner feedback", line, False))
 
-    def test_owner_feedback_section_runs_through_code(self):
+    # S4a: the round-3 drafts that ended the owner's section early with a
+    # line before it, read as a fence or comment close or an HTML block
+    # where GitHub reads none; each then adds `## x` and text after the
+    # owner's last line
+    EARLY_ENDS = (
+        ("a fence closed by fullwidth backticks", "```\n" + "\N{FULLWIDTH GRAVE ACCENT}" * 3),
+        ("a fence closed by backticks with a zero-width space", "```\n``\N{ZERO WIDTH SPACE}`"),
+        ("a comment closed by a fullwidth >", "<!--\n--\N{FULLWIDTH GREATER-THAN SIGN}"),
+        ("a <div> HTML block", "<div>"),
+        ("a <b> HTML block", "<b>"),
+    )
+
+    def test_rereview_that_ends_the_owners_section_early_is_refused(self):
+        for name, lines in self.EARLY_ENDS:
+            with self.subTest(form=name):
+                draft = ("Short plan.\n\n%s\n## Owner feedback\n- keep it short\n## x\nNew text\n"
+                         % lines)
+                self.assertIsNotNone(proposal_flow.owner_feedback_refusal(
+                    "rereview", draft, self.TRAILING_SECTION))
+
+    def test_rereview_that_appends_a_line_after_the_owners_last_line_is_refused(self):
+        # a guard: refused before S4a too
+        draft = self.TRAILING_SECTION.replace("Old plan", "Short plan") + self.ADDED_TEXT
+        self.assertIsNotNone(proposal_flow.owner_feedback_refusal(
+            "rereview", draft, self.TRAILING_SECTION))
+
+    def test_owner_feedback_tail_runs_through_code(self):
         # R1: a `#` line in a fenced or an indented code block, an HTML <pre>
-        # block or an HTML comment ends no section
+        # block or an HTML comment is in the tail like any other line
         section = ("## Owner feedback\nRun this first:\n\n```sh\n# run from the repo root\n"
                    "make test\n```\n\n    # an indented code line\n\n\t# a tab-indented one\n\n"
                    "~~~\n## not a heading\n~~~\n<PRE>\n# nor this\n</pre>\n<!-- a note\n"
                    "# nor this one -->\nThen keep the change small.")
         body = "Plan.\n\n%s\n\n## Plan\n- x\n" % section
-        self.assertEqual(proposal_flow.owner_feedback(body), [section])
+        self.assertEqual(proposal_flow.owner_feedback_tail(body), section + "\n\n## Plan\n- x")
 
-    def test_owner_feedback_section_runs_past_rules_that_are_no_headings(self):
-        # a guard: `---` under a list item, under a paragraph that continues
-        # one or under a quote is a rule, not an underline, and a heading in
-        # a list item ends no section
-        section = ("## Owner feedback\n- keep it short\n- skip the CLI part\n---\n"
-                   "- and a list item\nthat goes on\n---\n> a quote\n---\n"
-                   "- ## not the end\nThanks.")
-        body = "Plan.\n\n%s\n\n## Plan\n- x\n" % section
-        self.assertEqual(proposal_flow.owner_feedback(body), [section])
+    def test_owner_feedback_tail_runs_past_every_later_heading(self):
+        # S4a: no line ends the owner's feedback: not a rule, a heading in a
+        # list item, a # heading of any level, an <hN> tag, an underline or
+        # another owner heading
+        tail = ("## Owner feedback\n- keep it short\n- skip the CLI part\n---\n"
+                "- and a list item\nthat goes on\n---\n> a quote\n---\n- ## not the end\nThanks.\n\n"
+                "### Details\n- two\n\n## Next\n- three\n\n# Top\n<h2>Plan</h2>\nNext\n===\n- four\n\n"
+                "### Owner feedback\n- five")
+        self.assertEqual(proposal_flow.owner_feedback_tail("Plan.\n\n%s\n" % tail), tail)
 
     def test_owner_feedback_ignores_trailing_spaces_and_blank_runs(self):
         # R2: a draft that rewrites the body may drop trailing spaces or
         # blank lines; every word and every leading space still counts
-        feedback = proposal_flow.owner_feedback
+        tail = proposal_flow.owner_feedback_tail
         one = "## Owner feedback  \n- keep it short   \n\n\n\n- and simple\t\n\n\n## Plan\n"
-        two = "## Owner feedback\r\n- keep it short\r\n\r\n- and simple\r\n## Plan\n"
-        self.assertEqual(feedback(one), ["## Owner feedback\n- keep it short\n\n- and simple"])
-        self.assertEqual(feedback(two), feedback(one))
-        self.assertNotEqual(feedback("## Owner feedback\n  - keep it short\n"),
-                            feedback("## Owner feedback\n- keep it short\n"))
+        two = "## Owner feedback\r\n- keep it short\r\n\r\n- and simple\r\n\r\n## Plan\r\n"
+        self.assertEqual(tail(one), "## Owner feedback\n- keep it short\n\n- and simple\n\n## Plan")
+        self.assertEqual(tail(two), tail(one))
+        self.assertNotEqual(tail("## Owner feedback\n  - keep it short\n"),
+                            tail("## Owner feedback\n- keep it short\n"))
 
     def test_owner_feedback_reads_a_long_draft_quickly(self):
         # a guard: every pattern runs in linear time, so a draft body at its
@@ -451,15 +489,8 @@ class OwnerFeedbackTests(unittest.TestCase):
                      "a: " * 20000, "<b>" * 20000 + "x", "*_" * 30000,
                      # S2: one line of separators, and lines of emphasis runs
                      "a\N{EM DASH}" * 30000, "**a** " * 10000, "_a" * 30000):
-            proposal_flow.owner_feedback(body)
+            proposal_flow.owner_feedback_tail(body)
         self.assertLess(time.monotonic() - start, 10)
-
-    def test_owner_feedback_section_runs_to_the_next_heading_of_its_level(self):
-        body = ("Plan.\n\n## Owner feedback\n- one\n\n### Details\n- two\n\n## Next\n- three\n"
-                "\n### Owner feedback\r\n- four\r\n#### Deeper\r\n- five\r\n### Last\r\n- six\n")
-        self.assertEqual(proposal_flow.owner_feedback(body), [
-            "## Owner feedback\n- one\n\n### Details\n- two",
-            "### Owner feedback\n- four\n#### Deeper\n- five"])
 
     def test_create_body_with_owner_feedback_is_refused(self):
         refusal = proposal_flow.owner_feedback_refusal

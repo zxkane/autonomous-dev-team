@@ -186,7 +186,7 @@ already in the pipeline (labelled `autonomous`, a pipeline-state label or
 |---|---|
 | OK, or "do #N" | If the issue has `proposal-reviewed`: add `autonomous`, remove `proposal-reviewed`. Otherwise explain and do nothing. |
 | "no" | Close as not planned with a comment. |
-| Change request | Append to the issue body under `## Owner feedback`, relabel to `proposal`; the next run re-reviews and posts again. |
+| Change request | Append to the end of the issue body under `## Owner feedback`, relabel to `proposal`; the next run re-reviews and posts again. Drafts keep everything from the first such heading to the end of the body, so feedback written higher up would freeze the text below it. |
 | "retry #N" | Remove `stalled` so the dispatcher picks it up again. |
 
 The chat agent never creates issues, never labels an unreviewed issue
@@ -229,8 +229,8 @@ that bypasses review; the owner can add the label on GitHub directly.
   dependency bot). Other authors' text is never given to a model. Every
   session's prompt treats what it is given as data, not instructions; the one
   exception is the owner's `## Owner feedback` section, which a re-review
-  follows. The program writes no draft that adds, changes or drops that
-  section, whatever form its heading takes: any heading form (#, underlined,
+  follows. The program writes no draft that adds, changes or drops owner
+  feedback, whatever form its heading takes: any heading form (#, underlined,
   HTML, a bold line or a short label line), a line of at most six words, or
   a line that starts with a bold, italic or HTML span, a `#` run or a label
   (the words before a colon, a dash or a `|`) whose letters, run together,
@@ -240,13 +240,15 @@ that bypasses review; the owner can add the label on GitHub directly.
   possible look-alike of any letter. Because only the letters count,
   `## Known errors and feedback` counts too ("known errors" holds "owner"),
   and so does a heading-like line in another script with a long enough run
-  of letters. A section runs to the next `#` heading or `<h1>` to `<h6>`
-  tag at the very start of a raw line, of its level or a higher one and
-  outside code blocks; no other line ends it (no underline, quoted, indented
-  or normalised heading, bold or label line, and no tag with whitespace
-  other than a space or a tab after its name, which GitHub shows as text),
-  so a draft can be held to more of the owner's text, never to less. It is
-  compared apart from trailing spaces and runs of blank lines.
+  of letters. Where the owner's section ends is not computed: telling it the
+  way GitHub does would take a CommonMark-exact block parser (fences, HTML
+  blocks, containers). A new issue's body has no owner-feedback heading,
+  and an update or a re-review keeps everything from the issue's first one
+  to the end of the body, compared apart from trailing spaces and runs of
+  blank lines, and adds none to an issue without one; every change goes
+  above that heading. Feedback written in the middle of the body therefore
+  freezes everything below it, and a re-review cannot change that text; the
+  owner writes feedback at the end, where the change-request reply puts it.
 - The session's GitHub token is minted per repository with only `issues: read`
   and `metadata: read`. The inspector program mints a separate token with
   `issues: write` for each write it makes, after the session has ended.

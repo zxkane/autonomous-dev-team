@@ -175,28 +175,24 @@ def _normal(text: str) -> str:
     return text.replace("\r\n", "\n").strip()
 
 
-# The owner's sections of an issue body. A draft must not write anything a
-# re-review could take for the owner's heading, so owner_feedback finds more
-# forms of it than the heading forms (_heading_level), reading each line as
-# GitHub shows it. Section ends are narrow: only a top-level # heading or
-# <hN> tag at the very start of a raw line ends one (_end_level), so a
-# draft can be held to more of the owner's text, never to less. Every
-# pattern runs in linear time on a line, so a long draft cannot stall a run.
+# The owner's feedback in an issue body. A draft must not write anything a
+# re-review could take for the owner's heading, so owner_feedback_tail finds
+# more forms of it than the heading forms (_heading_form), reading each line
+# as GitHub shows it. Where the owner's feedback ends is not computed (only
+# a CommonMark-exact block parser could tell it the way GitHub does): a
+# draft keeps everything from the first such heading to the end of the
+# body. Every pattern runs in linear time on a line, so a long draft cannot
+# stall a run.
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")  # Markdown's line endings
-# ASCII only, a subset of what GitHub starts a heading with: after an <hN>
-# tag name, only a space or a tab (CommonMark's HTML block start) or the >.
-_SECTION_END_RE = re.compile(r"(#{1,6})(?:[ \t]|\Z)|<[hH]([1-6])(?:[ \t][^<>]*)?>")
-_CONTAINER_RE = re.compile(r"( *)(?:(>) ?|(?:[-*+]|[0-9]{1,9}[.)]) +(?=\S))")
-_ATX_RE = re.compile(r"(#{1,6})(?: |$)")
+_CONTAINER_RE = re.compile(r" *(?:(>) ?|(?:[-*+]|[0-9]{1,9}[.)]) +(?=\S))")
+_ATX_RE = re.compile(r"#{1,6}(?: |$)")
 _HASHES_RE = re.compile(r"#+")
-_HTML_HEADING_RE = re.compile(r"<h([1-6])(?:\s[^<>]*)?>")
+_HTML_HEADING_RE = re.compile(r"<h[1-6](?:\s[^<>]*)?>")
 _TAG_RE = re.compile(r"<[^<>]*>")
 _EMPHASIS_WRAP_RE = re.compile(r"([*_]{1,3})(.+)\1")
 _UNDERLINE_RE = re.compile(r"=+|-+")
 _RULE_RE = re.compile(r"[-=*_ ]+")  # an underline or a thematic break
-_FENCE_RE = re.compile(r"(`{3,})[^`]*|(~{3,}).*")
-_HTML_BLOCK_RE = re.compile(r"<(pre|script|style|textarea)(?=[ >]|$)|<!--")
-# for finding owner-feedback headings only
+_FENCE_RE = re.compile(r"`{3,}[^`]*|~{3,}.*")  # a code fence's own line
 _ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")  # a backslash before ASCII punctuation
 _COMMENT_MARK_RE = re.compile(r"<!--|-->")
 _URL_RE = re.compile(r"://[^\s()<>\[\]]*")
@@ -214,13 +210,12 @@ _OWNER_RE, _FEEDBACK_RE = (re.compile(r"\?*".join("[%s?]" % ch for ch in word))
 
 @dataclasses.dataclass(frozen=True)
 class _Line:
-    """One line of a body as owner_feedback reads it."""
+    """One line of a body as owner_feedback_tail reads it."""
     raw: str  # as written
     text: str  # normalised, after its container prefixes, without surrounding spaces
     shown: str  # the same as GitHub shows it, for finding owner-feedback headings
     quotes: int  # the blockquote markers among those prefixes
     listed: bool  # True when a list marker is among them
-    indent: int  # the widest run of spaces before a prefix or the text
 
 
 def _flat(line: str) -> str:
@@ -230,24 +225,21 @@ def _flat(line: str) -> str:
                    if unicodedata.category(ch) != "Cf")
 
 
-def _containers(line: str) -> Tuple[str, int, bool, int]:
+def _containers(line: str) -> Tuple[str, int, bool]:
     """`line` with a tab as the spaces to the next multiple of four, every
     other whitespace character as a space and casefolded, less its leading
     spaces, blockquote markers and list markers and its surrounding spaces;
-    with the number of blockquote markers, whether a list marker is among
-    them and the widest run of spaces before a prefix or the text."""
+    with the number of blockquote markers and whether a list marker is
+    among them."""
     line = re.sub(r"\s", " ", line.expandtabs(4)).casefold()
-    quotes, listed, indent, pos = 0, False, 0, 0
+    quotes, listed, pos = 0, False, 0
     match = _CONTAINER_RE.match(line)
     while match:
-        indent = max(indent, len(match.group(1)))
-        quotes += bool(match.group(2))
-        listed = listed or not match.group(2)
+        quotes += bool(match.group(1))
+        listed = listed or not match.group(1)
         pos = match.end()
         match = _CONTAINER_RE.match(line, pos)
-    rest = line[pos:]
-    indent = max(indent, len(rest) - len(rest.lstrip(" ")))
-    return rest.strip(), quotes, listed, indent
+    return line[pos:].strip(), quotes, listed
 
 
 def _read_line(raw: str) -> _Line:
@@ -255,9 +247,9 @@ def _read_line(raw: str) -> _Line:
     GitHub shows it for `shown`: its character references decoded first
     (html.unescape, so &#101; is an e and &shy; a format character), then
     normalised with each backslash that escapes ASCII punctuation dropped."""
-    text, quotes, listed, indent = _containers(_flat(raw))
+    text, quotes, listed = _containers(_flat(raw))
     shown = _containers(_ESCAPE_RE.sub(r"\1", _flat(html.unescape(raw))))[0]
-    return _Line(raw, text, shown, quotes, listed, indent)
+    return _Line(raw, text, shown, quotes, listed)
 
 
 def _letters_name(text: str) -> bool:
@@ -320,7 +312,7 @@ def _shown(text: str) -> str:
 
 
 def _views(text: str) -> Tuple[str, str]:
-    """The two readings of `text` owner_feedback checks: with the markers of
+    """The two readings of `text` _owner_heading checks: with the markers of
     its HTML comments as spaces, so a comment's words count, and as GitHub
     shows it (_shown)."""
     return _COMMENT_MARK_RE.sub(" ", text).strip(), _shown(text).strip()
@@ -379,62 +371,48 @@ def _wrapped(text: str) -> bool:
     return bool(match and match.group(2).strip() and match.group(1) not in match.group(2))
 
 
-def _heading_level(text: str) -> Optional[int]:
-    """The level of a line in a heading form, from its text after the
-    container prefixes, or None; setext headings are found elsewhere. An ATX
-    heading has its level (1 to 6), a line holding an HTML heading tag the
-    tag's level, and a line wrapped in emphasis, or one of at most six words
-    that ends with a colon once its emphasis markers are gone (a label),
-    level 7."""
-    match = _ATX_RE.match(text)
-    if match:
-        return len(match.group(1))
-    levels = [int(tag.group(1)) for tag in _HTML_HEADING_RE.finditer(text)]
-    if levels:
-        return min(levels)
+def _heading_form(text: str) -> bool:
+    """True when a line, from its text after the container prefixes, is in
+    a heading form; setext headings are found elsewhere. That is an ATX
+    heading, a line holding an HTML heading tag, a line wrapped in emphasis,
+    or one of at most six words that ends with a colon once its emphasis
+    markers are gone (a label)."""
+    if _ATX_RE.match(text) or _HTML_HEADING_RE.search(text):
+        return True
     words = text.replace("*", "").replace("_", "").split()
-    if _wrapped(text) or (words and words[-1].endswith(":") and len(words) <= 6
-                          and any(ch.isalnum() for word in words for ch in word)):
-        return 7
-    return None
+    return _wrapped(text) or bool(words and words[-1].endswith(":") and len(words) <= 6
+                                  and any(ch.isalnum() for word in words for ch in word))
 
 
-def _view_level(text: str) -> Optional[int]:
-    """The level of an owner-feedback heading with this text (one of
-    _views), or None. It is
-    - a line in a heading form (_heading_level) that names owner and
-      feedback, with that level;
+def _view_names(text: str) -> bool:
+    """True when this text (one of _views) is an owner-feedback heading:
+    - a line in a heading form (_heading_form) that names owner and
+      feedback;
     - a line that starts with a run of # whose first six words after it,
-      without their markup, name them (a # lead-in), with the run's length
-      up to 6;
+      without their markup, name them (a # lead-in);
     - a line of at most six words once its tags and emphasis markers are
       gone that names them, whatever its markup;
     - a line whose spans name them (a span lead-in, _span_text);
     - a line whose text before a separator names them (a label lead-in,
-      _label_names, with or without its tags);
-    the last three with level 7, or the length of a run of # it starts with.
+      _label_names, with or without its tags).
     Any other line, such as a longer one that names them only after its
     lead-in, is prose."""
-    level = _heading_level(text)
-    if level is not None and _names_owner_feedback(text):
-        return level
+    if _heading_form(text) and _names_owner_feedback(text):
+        return True
     hashes = _HASHES_RE.match(text)
     if hashes and any(_names_owner_feedback(bare[:_word_end(bare, 6)])
                       for bare in _bares(text[hashes.end():])):
-        return min(len(hashes.group()), 6)
+        return True
     bares = _bares(text)
-    if ((_word_end(bares[0], 6) == len(bares[0]) and _names_owner_feedback(text))
+    return ((_word_end(bares[0], 6) == len(bares[0]) and _names_owner_feedback(text))
             or _names_owner_feedback(_span_text(text))
-            or any(_label_names(bare) for bare in bares)):
-        return min(len(hashes.group()), 6) if hashes else 7
-    return None
+            or any(_label_names(bare) for bare in bares))
 
 
-def _owner_level(text: str) -> Optional[int]:
-    """The level of an owner-feedback heading with this text, or None: the
-    lowest of its views' (_view_level)."""
-    levels = [level for level in map(_view_level, _views(text)) if level is not None]
-    return min(levels) if levels else None
+def _owner_heading(text: str) -> bool:
+    """True when either view of this text (_views) is an owner-feedback
+    heading (_view_names)."""
+    return any(map(_view_names, _views(text)))
 
 
 def _paragraph_starts(lines: List[_Line]) -> List[Optional[int]]:
@@ -455,95 +433,36 @@ def _paragraph_starts(lines: List[_Line]) -> List[Optional[int]]:
     return starts
 
 
-def _fenced(lines: List[_Line]) -> List[bool]:
-    """For each line, True when it is in a code fence, its own lines
-    included. A fence opens at three or more backticks or tildes after at
-    most three spaces and the container prefixes, and closes at a line of
-    the same character, at least as many and nothing else, or at the end.
-    An HTML <pre>, <script>, <style> or <textarea> block, or an HTML
-    comment, counts as a fence up to the line that holds its end tag."""
-    inside: List[bool] = []
-    fence: Optional[str] = None  # a code fence's opening run
-    html_end: Optional[str] = None  # the end tag an HTML block waits for
-    for line in lines:
-        if html_end is not None:
-            inside.append(True)
-            if html_end in line.text:
-                html_end = None
-            continue
-        if fence is not None:
-            inside.append(True)
-            if (line.indent <= 3 and line.text.startswith(fence)
-                    and line.text == fence[0] * len(line.text)):
-                fence = None
-            continue
-        block = _HTML_BLOCK_RE.match(line.text) if line.indent <= 3 else None
-        if block:
-            end = "</%s>" % block.group(1) if block.group(1) else "-->"
-            html_end = None if end in line.text[block.end():] else end
-            inside.append(True)
-            continue
-        match = _FENCE_RE.fullmatch(line.text) if line.indent <= 3 else None
-        if match:
-            fence = match.group(1) or match.group(2)
-        inside.append(match is not None)
-    return inside
-
-
-def _owner_units(lines: List[_Line], starts: List[Optional[int]]
-                 ) -> List[Optional[Tuple[int, int]]]:
-    """For each line, (last line, level) of the owner-feedback heading it is
-    part of, or None. A heading is a line, inside a code fence too, or a
-    part of one between line separators that Markdown does not break at
-    (such as U+2028), or a paragraph read as one line (its line breaks as
-    spaces), or a paragraph over an underline (= level 1, - level 2). Where
-    headings overlap, the lowest level and the furthest last line count."""
-    units: List[Optional[Tuple[int, int]]] = [None] * len(lines)
-
-    def mark(first: int, last: int, level: int) -> None:
-        for k in range(first, last + 1):
-            old = units[k]
-            units[k] = (max(last, old[0]), min(level, old[1])) if old else (last, level)
-
+def _owner_start(lines: List[_Line], starts: List[Optional[int]]) -> Optional[int]:
+    """The first line of the first owner-feedback heading, or None. A
+    heading is a line, inside a code fence too, or a part of one between
+    line separators that Markdown does not break at (such as U+2028), or a
+    paragraph read as one line (its line breaks as spaces), or a paragraph
+    over an underline; a paragraph's heading starts at its first line."""
+    found: List[int] = []
     for i, line in enumerate(lines):
         parts = line.raw.splitlines()
         texts = [line.shown] + ([_read_line(part).shown for part in parts]
                                 if len(parts) > 1 else [])
-        levels = [level for level in map(_owner_level, texts) if level is not None]
-        if levels:
-            mark(i, i, min(levels))
+        if any(map(_owner_heading, texts)):
+            found.append(i)
+            break
     for first in sorted({start for start in starts if start is not None}):
         last = first
         while last + 1 < len(lines) and starts[last + 1] == first:
             last += 1
         text = " ".join(line.shown for line in lines[first:last + 1])
-        level = _owner_level(text) if last > first else None
-        if level is not None:
-            mark(first, last, level)
         under = lines[last + 1].text if last + 1 < len(lines) else ""
-        if _UNDERLINE_RE.fullmatch(under) and any(map(_names_owner_feedback, _views(text))):
-            mark(first, last, 1 if under[0] == "=" else 2)
-    return units
-
-
-def _end_level(lines: List[_Line], fenced: List[bool], i: int) -> Optional[int]:
-    """The level of the top-level heading that line i is, which ends an
-    owner section of that level or a deeper one, or None. Only the raw line
-    counts, outside code fences and HTML blocks (_fenced): a run of one to
-    six # at its very start followed by a space, a tab or its end, or an
-    <h1> to <h6> tag (any case) that starts it, with a space or a tab
-    before any attributes. Nothing else ends a section: no underline, no
-    heading after a blockquote marker, a list marker or a space, no bold or
-    label line, no heading tag later in the line or with other whitespace
-    after its name, and no character that only normalises to #."""
-    match = None if fenced[i] else _SECTION_END_RE.match(lines[i].raw)
-    if match is None:
-        return None
-    return len(match.group(1)) if match.group(1) else int(match.group(2))
+        if ((last > first and _owner_heading(text))
+                or (_UNDERLINE_RE.fullmatch(under)
+                    and any(map(_names_owner_feedback, _views(text))))):
+            found.append(first)
+            break
+    return min(found, default=None)
 
 
 def _section_text(raws: List[str]) -> str:
-    """A section's lines as written, each right-stripped, runs of blank
+    """The lines `raws` as written, each right-stripped, runs of blank
     lines as one and no blank line around them, joined by \\n."""
     out: List[str] = []
     for raw in raws:
@@ -555,48 +474,30 @@ def _section_text(raws: List[str]) -> str:
     return "\n".join(out)
 
 
-def owner_feedback(body: str) -> List[str]:
-    """The owner-feedback sections of `body`, in order (_section_text). A
-    section starts at an owner-feedback heading (_owner_units) and runs to
-    the next top-level heading of its level or a higher one (_end_level),
-    or to the end. Lines end where Markdown ends them: at \\n, \\r\\n or a
-    lone \\r."""
+def owner_feedback_tail(body: str) -> Optional[str]:
+    """The tail of `body`: its lines from the first line of its first
+    owner-feedback heading (_owner_start) to its end, as _section_text gives
+    them, or None when it has no such heading. Lines end where Markdown ends
+    them: at \\n, \\r\\n or a lone \\r."""
     raws = _LINE_BREAK_RE.split(body)
     lines = [_read_line(raw) for raw in raws]
-    fenced = _fenced(lines)
-    units = _owner_units(lines, _paragraph_starts(lines))
-    sections: List[str] = []
-    current: Optional[List[str]] = None
-    level, last = 0, -1
-    for i, raw in enumerate(raws):
-        if current is not None and i > last:
-            end = _end_level(lines, fenced, i)
-            if end is not None and end <= level:
-                sections.append(_section_text(current))
-                current = None
-        if current is None:
-            unit = units[i]
-            if unit is not None:
-                (last, level), current = unit, [raw]
-            continue
-        current.append(raw)
-    if current is not None:
-        sections.append(_section_text(current))
-    return sections
+    first = _owner_start(lines, _paragraph_starts(lines))
+    return None if first is None else _section_text(raws[first:])
 
 
 def owner_feedback_refusal(kind: str, body: str, issue_body: Optional[str]) -> Optional[str]:
-    """Why a draft's `body` must not be written, for its owner-feedback
-    sections, or None. Only the owner writes such a section, and a rereview
-    takes its instructions from it, so a draft never adds, changes or drops
-    one: a create's body has none, and an update's or a rereview's has
-    exactly those of the issue it was given (`issue_body`, whose key line
-    does not count), as owner_feedback gives them."""
-    sections = owner_feedback(body)
+    """Why a draft's `body` must not be written, for the owner's feedback,
+    or None. Only the owner writes it, and a rereview takes its
+    instructions from it, so a draft never adds, changes or drops any of
+    it: a create's body has no owner-feedback heading, and an update's or a
+    rereview's has the tail (owner_feedback_tail) of the issue it was given
+    (`issue_body`, whose key line does not count), or none when that issue
+    has none. Every change goes above the issue's first such heading."""
+    tail = owner_feedback_tail(body)
     if kind == "create":
-        return "the body has an Owner feedback heading" if sections else None
-    if sections != owner_feedback(review.strip_key(issue_body or "")):
-        return "the body does not keep the issue's Owner feedback as it was"
+        return "the body has an Owner feedback heading" if tail is not None else None
+    if tail != owner_feedback_tail(review.strip_key(issue_body or "")):
+        return "the body does not keep the issue's text from its first Owner feedback heading on"
     return None
 
 
