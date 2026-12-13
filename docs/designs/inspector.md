@@ -266,7 +266,8 @@ that bypasses review; the owner can add the label on GitHub directly.
   line, as a reader who takes it for a blank line reads them.
   Each line and each paragraph is read twice, as written and as GitHub
   shows it (character references and backslash escapes decoded, a
-  comment's words counted, its markers read as spaces and a quote or list
+  decimal reference with more than seven digits after its leading zeros
+  as U+FFFD, as any value above U+10FFFF, a comment's words counted, its markers read as spaces and a quote or list
   marker after them stripped, `<!-->` and `<!--->` taken as whole
   comments), and is such a heading when either reading is one; an http or
   https URL's words do not count, and a URL ends at a space, a
@@ -286,9 +287,12 @@ that bypasses review; the owner can add the label on GitHub directly.
   it the way GitHub does would take a CommonMark-exact block parser
   (fences, HTML blocks, containers). A new issue's body has no
   owner-feedback heading, and an update or a re-review keeps everything
-  from the issue's first one to the end of the body, compared apart from
-  trailing spaces and runs of blank lines, and adds none to an issue
-  without one; every change goes above that heading. So that the session
+  from the issue's first one to the end of the body, compared without the
+  key marker (its line goes only when nothing but spaces and tabs is
+  left, so the owner's text on that line stays) and apart from trailing
+  spaces and runs of blank lines (lines of only spaces and tabs; a line
+  of other whitespace, such as U+00A0 or U+3000, is kept as text), and
+  adds none to an issue without one; every change goes above that heading. So that the session
   knows where that text starts, an update's or a re-review's input.json
   holds it as `owner_feedback_tail` (null when the issue has none), read
   as the program compares it, in UTF-8 with each character as itself, not

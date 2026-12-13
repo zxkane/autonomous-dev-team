@@ -753,6 +753,28 @@ class ProposalTests(DailyCase):
         self.assertIn("owner_feedback_tail", data)
         self.assertIsNone(data["owner_feedback_tail"])
 
+    def test_update_snapshot_keeps_the_owners_text_on_the_key_markers_line(self):
+        # S5i: the issue's key marker shares a line with the owner's
+        # heading; the session's copy of the body keeps the heading without
+        # the marker, and input.json gives the tail from it
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.bodies[(ALPHA, 30)] = (
+            "Advisories: GHSA-9999-8888-7777\n\n## Owner feedback "
+            "<!-- inspector-key: cveissue:%s -->\nPlease keep it small." % ALPHA)
+        draft, snapshots = drafts_issue(), []
+
+        def keep(world, sess):
+            with open(os.path.join(sess["cwd"], "draft", "body.md"), encoding="utf-8") as fh:
+                snapshots.append(fh.read())
+            draft(world, sess)
+        self.world.on_session = keep
+        self.run_outcome()
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
+        self.assertIn("## Owner feedback", snapshots[0])
+        self.assertNotIn("inspector-key", snapshots[0])
+        self.assertEqual(self.world.sessions[0]["input"]["owner_feedback_tail"],
+                         "## Owner feedback\nPlease keep it small.")
+
     def test_update_input_keeps_a_non_ascii_tail_as_written(self):
         # S5e: input.json holds the tail's characters themselves, not \u
         # escapes, so the session can copy them verbatim, and it reads back

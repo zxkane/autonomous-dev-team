@@ -193,6 +193,7 @@ _EMPHASIS_WRAP_RE = re.compile(r"([*_]{1,3})(.+)\1")
 _UNDERLINE_RE = re.compile(r"=+|-+")  # a setext underline (_breaks)
 _FENCE_RE = re.compile(r"`{3,}[^`]*|~{3,}.*")  # a code fence's own line
 _ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")  # a backslash before ASCII punctuation
+_DECIMAL_REF_RE = re.compile(r"&#([0-9]+)")  # a decimal character reference's digits
 _COMMENT_MARK_RE = re.compile(r"<!--|-->")
 # A URL runs over printable ASCII other than ( ) < > [ ]: a space, a
 # non-ASCII character or a bracket ends it (casefolded text).
@@ -309,16 +310,32 @@ def _breaks(written: str) -> Tuple[bool, bool, bool]:
     return not marks, rule, underline
 
 
+def _short_reference(match: "re.Match[str]") -> str:
+    """A decimal reference (_DECIMAL_REF_RE) with its value unchanged and at
+    most seven digits: without its leading zeros, and as 65533 (U+FFFD)
+    when more than seven are left, a value above U+10FFFF, which
+    html.unescape decodes as U+FFFD."""
+    digits = match.group(1).lstrip("0") or "0"
+    return "&#" + (digits if len(digits) <= 7 else "65533")
+
+
+def _unescape(text: str) -> str:
+    """`text` with its character references decoded as html.unescape decodes
+    them, but no decimal reference reaches its int() with more than seven
+    digits (_short_reference): int() refuses more than 4300."""
+    return html.unescape(_DECIMAL_REF_RE.sub(_short_reference, text))
+
+
 def _read_line(raw: str) -> _Line:
     """Read `raw` normalised (_flat, then _containers), and once more as
     GitHub shows it for `shown`: its character references decoded first
-    (html.unescape, so &#101; is an e and &shy; a format character), then
+    (_unescape, so &#101; is an e and &shy; a format character), then
     normalised with each backslash that escapes ASCII punctuation dropped.
     Whether it is blank, a thematic break or an underline is read as
     written, as on GitHub (_breaks): a line of format characters, Hangul
     fillers or other spaces, whose `text` is empty, is not blank."""
     text, quotes, listed = _containers(_flat(raw))
-    shown = _containers(_ESCAPE_RE.sub(r"\1", _flat(html.unescape(raw))))[0]
+    shown = _containers(_ESCAPE_RE.sub(r"\1", _flat(_unescape(raw))))[0]
     blank, rule, underline = _breaks(raw.expandtabs(4))
     return _Line(raw, text, shown, quotes, listed, blank, rule, underline)
 
@@ -737,10 +754,13 @@ def _owner_start(lines: List[_Line], starts: List[Optional[int]]) -> Optional[in
 
 def _section_text(raws: List[str]) -> str:
     """The lines `raws` as written, each right-stripped, runs of blank
-    lines as one and no blank line around them, joined by \\n."""
+    lines as one and no blank line around them, joined by \\n. A line of
+    other whitespace (such as U+00A0 or U+3000) is no blank line, as it is
+    none to _read_line: it is kept with only its spaces and tabs stripped
+    from its end."""
     out: List[str] = []
     for raw in raws:
-        line = raw.rstrip()
+        line = raw.rstrip() or raw.rstrip(" \t")
         if line or (out and out[-1]):
             out.append(line)
     while out and not out[-1]:

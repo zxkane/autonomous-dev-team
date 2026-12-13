@@ -573,5 +573,16 @@ def key_line(key: str) -> str:
 
 
 def strip_key(body: str) -> str:
-    return "".join(line for line in body.splitlines(keepends=True)
-                   if not github.MARKER_RE.search(line))
+    """`body` without its key markers (github.MARKER_RE). Each marker goes
+    from its line, and the line goes too, with its line ending, only when
+    nothing but spaces and tabs is left: any other text on it, before or
+    after the marker, stays in place, such as the owner's heading."""
+    out = []
+    for line in body.splitlines(keepends=True):
+        text = line.splitlines()[0]
+        kept = github.MARKER_RE.sub("", text)
+        if kept == text:
+            out.append(line)
+        elif kept.strip(" \t"):
+            out.append(kept + line[len(text):])
+    return "".join(out)

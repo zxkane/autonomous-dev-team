@@ -603,6 +603,22 @@ class TextTests(unittest.TestCase):
         self.assertIsNone(github.MARKER_RE.search(out))
         self.assertIn("middle", out)
 
+    def test_strip_key_keeps_the_text_on_a_markers_line(self):
+        # S5i: each marker goes from its line, and the line goes, with its
+        # line ending, only when nothing but spaces and tabs is left; other
+        # text before or after a marker stays in place
+        k = review.key_line("cve:o/r")
+        for name, text, expected in (
+                ("a heading before the marker", "## Owner feedback %s\nPlease keep it small." % k,
+                 "## Owner feedback \nPlease keep it small."),
+                ("a heading after the marker", "%s ## Owner feedback\r\nnext" % k,
+                 " ## Owner feedback\r\nnext"),
+                ("two markers", "a %s b %s c\n" % (k, k), "a  b  c\n"),
+                ("a marker alone, as before", "intro\n \t%s\t \nmiddle\n%s" % (k, k),
+                 "intro\nmiddle\n")):
+            with self.subTest(form=name):
+                self.assertEqual(review.strip_key(text), expected)
+
     def test_evidence_text_leaves_out_code_dir_and_caps(self):
         data = {"findings": [{"kind": "ci", "key": "ci:o/r:CI", "title": "CI is red",
                               "detail": "d", "url": "u", "severity": "high", "ids": ["X"]}],

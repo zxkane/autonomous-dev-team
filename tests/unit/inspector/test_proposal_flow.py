@@ -944,6 +944,52 @@ class OwnerFeedbackTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 10)
         self.assertIsNotNone(refusal)
 
+    # S5i: the owner's text on the line of the issue's key marker counts
+    KEY_ON_HEADING = ("Intro\n\n## Owner feedback <!-- inspector-key: cve:o/r -->\n"
+                      "Please keep it small.")
+
+    def test_issue_tail_keeps_the_owners_text_on_the_key_markers_line(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        with self.subTest(check="the tail"):
+            self.assertEqual(proposal_flow.issue_owner_feedback_tail(self.KEY_ON_HEADING),
+                             "## Owner feedback\nPlease keep it small.")
+        with self.subTest(check="an update that drops it"):
+            self.assertIsNotNone(refusal("update", "Intro revised\n", self.KEY_ON_HEADING))
+        with self.subTest(check="an update that ends with it"):
+            self.assertIsNone(refusal("update", "Intro revised\n\n## Owner feedback\n"
+                                      "Please keep it small.\n", self.KEY_ON_HEADING))
+
+    # S5j: a decimal reference with more digits than int() converts
+    OVERLONG_REFERENCE = "&#" + "1" * 4400 + ";"
+
+    def test_owner_feedback_reads_an_overlong_decimal_reference(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        with self.subTest(check="a create body of it"):
+            self.assertIsNone(refusal("create", self.OVERLONG_REFERENCE, None))
+        with self.subTest(check="leading zeros before 97"):
+            self.assertIsNotNone(refusal("create", "## Owner feedb&#" + "0" * 5000 + "97;ck",
+                                         None))
+        with self.subTest(check="an issue body with it"):
+            self.assertIsNone(proposal_flow.issue_owner_feedback_tail(
+                "Plan.\n\n%s\n" % self.OVERLONG_REFERENCE))
+
+    # S5k: a line of other whitespace in the owner's text is no blank line
+    # in the tail, as it is none in the reading
+    def test_issue_tail_keeps_a_line_of_other_whitespace(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, space in (("a no-break space", "\N{NO-BREAK SPACE}"),
+                            ("an ideographic space", "\N{IDEOGRAPHIC SPACE}")):
+            issue = "Intro\n\nOwner\n%s\nfeedback: Please keep the change small.\n" % space
+            tail = "Owner\n%s\nfeedback: Please keep the change small." % space
+            with self.subTest(form=name, check="the tail"):
+                self.assertEqual(proposal_flow.issue_owner_feedback_tail(issue), tail)
+            with self.subTest(form=name, check="a verbatim copy of the tail it gives"):
+                given = proposal_flow.issue_owner_feedback_tail(issue)
+                self.assertIsNone(refusal("update", "Intro revised\n\n%s\n" % given, issue))
+            with self.subTest(form=name, check="an empty line in its place"):
+                self.assertIsNotNone(refusal(
+                    "update", "Intro revised\n\n%s\n" % tail.replace(space, ""), issue))
+
     def test_create_body_with_owner_feedback_is_refused(self):
         refusal = proposal_flow.owner_feedback_refusal
         self.assertIsNone(refusal(
