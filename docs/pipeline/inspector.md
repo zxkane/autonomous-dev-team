@@ -6,7 +6,7 @@ It has three jobs:
 
 | Job | Runs on | What it does |
 |---|---|---|
-| `daily` | the inspector host | Collects CI failures, stalled issues, idle pipeline issues, dispatcher health and known vulnerabilities (OSV scan); reconciles them with its ledger; posts one Slack report; asks a model session to open a `proposal` issue for each finding that deserves one. |
+| `daily` | the inspector host | Collects CI failures, stalled issues, idle pipeline issues, dispatcher health and known vulnerabilities (OSV scan); reconciles them with its ledger; posts one Slack report; for each finding that deserves a `proposal` issue, has a model session draft and review the issue, and files it itself after the review passes. |
 | `weekly` | the inspector host | Closes proposals nobody answered for `limits.proposal_expiry_days`, collects a week of pipeline metrics, has a model session write the report from them, posts it, and files up to `limits.weekly_suggestions` suggestions through the same proposal flow. |
 | `watchdog` | a second host | Checks over AWS SSM that the daily job's `last-success` file on the inspector host is fresh, and alerts the Slack channel when it is stale, missing or unreachable, or when its time lies more than 10 minutes ahead of the second host's clock (the two hosts' clocks differ; up to 10 minutes ahead counts as fresh). |
 
@@ -131,7 +131,7 @@ Each entry of `projects`:
 
 Two labels are used before the pipeline sees an issue. The dispatcher reads neither; only an issue labeled `autonomous` enters the pipeline ([`state-machine.md`](state-machine.md#pre-pipeline-proposal-labels-inspector)).
 
-1. A model session drafts the issue locally and cannot write to GitHub. Only after its review passes (see step 2) does the inspector program open the issue with `proposal`, under the session App's identity, with a write token it mints for that write. The body ends with a hidden `inspector-key` marker, written by the program, that ties it to the finding.
+1. A model session drafts the issue locally and cannot write to GitHub. Only after its review passes (see step 2) does the inspector program open the issue with `proposal`, under the session App's identity, with the one write token it mints for the action, which makes all of the action's writes: the issue and its comments. The body ends with a hidden `inspector-key` marker, written by the program, that ties it to the finding.
 2. The session reviews its draft (plan-eng-review plus the llm-team panel, at most two rounds) and keeps each round's result in its work directory. The program checks those files and posts one `inspector-review` marker comment per round.
    - Only the markers of passing rounds can lead to `proposal-reviewed`: the inspector itself, using the host's `gh`, swaps `proposal` for `proposal-reviewed` after the program's own comments carry a passing marker.
    - If that swap fails, the next daily run makes it without a session and reports it as a review result, unless the body was edited after the passing review (then the issue is reviewed again).

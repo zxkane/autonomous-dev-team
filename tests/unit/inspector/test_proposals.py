@@ -803,14 +803,17 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(text.count("never ask a question"), 1)
         rules = self.rules(text)
         for rule in (
-                "- Write only under /work/d. Skip any optional skill step that saves files "
-                "outside /work/d (review and decision logs, test plans, task files, telemetry, "
-                "upgrades), and decline upgrade, onboarding and consent offers.",
+                # Every such step: plan-eng-review calls its review log required.
+                "- Write only under /work/d. Skip every skill step that saves files outside "
+                "/work/d, even one the skill calls required (review and decision logs, test "
+                "plans, task files, telemetry, upgrades), and decline upgrade, onboarding and "
+                "consent offers.",
                 "- Use the create-issue skill only for the body's structure: ask nothing and run "
                 "none of the commands it suggests.",
                 "- Never change anything on GitHub: do not merge, close, reopen, lock or delete "
                 "anything, add or remove a label, or post a comment."):
             self.assertIn(rule, rules)
+        self.assertNotIn("optional skill step", text)
 
     def test_prompt_restores_the_body_rules(self):
         # The old prompt's rules for a new issue's body, and the Dependabot

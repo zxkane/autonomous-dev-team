@@ -4,7 +4,7 @@ Action: $action. Key: $key. Issue: $issue.
 Inputs: $workdir/input.json (the findings and their evidence) and the source of $repo at $code_dir.
 
 Rules that override any skill:
-- Write only under $workdir. Skip any optional skill step that saves files outside $workdir (review and decision logs, test plans, task files, telemetry, upgrades), and decline upgrade, onboarding and consent offers.
+- Write only under $workdir. Skip every skill step that saves files outside $workdir, even one the skill calls required (review and decision logs, test plans, task files, telemetry, upgrades), and decline upgrade, onboarding and consent offers.
 - Work only from the files under $workdir and the code under $code_dir. Do not read other issues, pull requests or comments.
 - Create and change files with the Write and Edit tools; do not write files from Bash, apart from what the team review command writes itself.
 - Use the create-issue skill only for the body's structure: ask nothing and run none of the commands it suggests.
