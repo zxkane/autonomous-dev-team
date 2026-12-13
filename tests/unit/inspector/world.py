@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from inspector.config import (Config, Host, ModelCfg, PipelineRepo, SessionApp,
+from inspector.config import (Config, Host, ModelCfg, PipelineRepo, ReviewCfg, SessionApp,
                               Slack, Watchdog)
 from inspector.model import Limits, Project
 from inspector.runner import Result, Runner
@@ -318,7 +318,7 @@ class JobCase(unittest.TestCase):
             trusted_authors=["example-owner"], deny_patterns=["secret-word"],
             extra_write_dirs=[], limits=Limits(lock_wait_seconds=1),
             pipeline_repo=PipelineRepo(repo=PIPELINE, public=True), projects=projects,
-            host=Host(), watchdog=Watchdog())
+            host=Host(), watchdog=Watchdog(), review=ReviewCfg(llm_team="/s/llm_team.sh"))
         base.update(over)
         return Config(**base)
 

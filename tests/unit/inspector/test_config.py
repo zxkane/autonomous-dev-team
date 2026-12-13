@@ -44,7 +44,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(lim.root_message_lines, 10)
         self.assertEqual(lim.weekly_suggestions, 3)
         self.assertEqual(lim.weekly_window_days, 7)
-        self.assertEqual(lim.session_timeout_seconds, 1800)
+        self.assertEqual(lim.session_timeout_seconds, 3600)
         self.assertEqual(lim.lock_wait_seconds, 7200)
         self.assertEqual(lim.retry_limit, 2)
         self.assertEqual(cfg.watchdog.stale_hours, 26)
@@ -54,6 +54,48 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(cfg.projects)
         for job in ("daily", "weekly", "watchdog"):
             cfg.require(job)
+
+    def test_review_defaults_when_section_missing(self):
+        data = _example()
+        del data["review"]
+        cfg = config.load_config(self._write(data))
+        self.assertEqual(cfg.review, config.ReviewCfg())
+        self.assertEqual(cfg.review.team, "inspector")
+        self.assertEqual(cfg.review.min_responders, 3)
+        self.assertEqual(cfg.review.timeout_seconds, 900)
+        self.assertEqual(cfg.review.llm_team, "")
+
+    def test_review_section_validated(self):
+        data = _example()
+        data["review"]["extra"] = 1
+        with self.assertRaises(config.ConfigError) as ctx:
+            config.load_config(self._write(data))
+        self.assertIn("unknown key(s): extra", str(ctx.exception))
+        for key in ("min_responders", "timeout_seconds"):
+            data = _example()
+            data["review"][key] = 0
+            with self.subTest(key=key):
+                with self.assertRaises(config.ConfigError) as ctx:
+                    config.load_config(self._write(data))
+                self.assertIn("review." + key, str(ctx.exception))
+
+    def test_review_llm_team_required_for_daily_and_weekly(self):
+        data = _example()
+        data["review"]["llm_team"] = ""
+        cfg = config.load_config(self._write(data))
+        for job in ("daily", "weekly"):
+            with self.subTest(job=job):
+                with self.assertRaises(config.ConfigError) as ctx:
+                    cfg.require(job)
+                self.assertIn("review.llm_team", str(ctx.exception))
+        cfg.require("watchdog")
+
+    def test_review_llm_team_path_expanded(self):
+        data = _example()
+        data["review"]["llm_team"] = "~/x"
+        cfg = config.load_config(self._write(data))
+        self.assertEqual(cfg.review.llm_team, os.path.expanduser("~/x"))
+        self.assertFalse(cfg.review.llm_team.startswith("~"))
 
     def test_unknown_top_level_key_rejected(self):
         data = _example()

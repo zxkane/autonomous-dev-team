@@ -2776,6 +2776,50 @@ class ReviewSessionTests(GuardCase):
         ])
 
 
+class ReadOnlySessionTests(GuardCase):
+    def test_background_bash_denied(self):
+        allowed, reason = guard.decide(
+            "Bash", {"command": "ls", "run_in_background": True}, self.cfg, cwd=self.w)
+        self.assertFalse(allowed)
+        self.assertIn("foreground", reason)
+        for extra in ({"run_in_background": False}, {}):
+            with self.subTest(extra=extra):
+                allowed, reason = guard.decide(
+                    "Bash", dict(command="ls", **extra), self.cfg, cwd=self.w)
+                self.assertTrue(allowed, reason)
+
+    def test_review_command_allowed(self):
+        cfg = self.make_cfg(write_repos=[])
+        allowed, reason = guard.decide(
+            "Bash", {"command": "python3 -I /pkg/inspector/team_review.py /w/panel-0.json 1",
+                     "timeout": 1200000}, cfg, cwd=self.w)
+        self.assertTrue(allowed, reason)
+
+    def test_issue_writes_denied_without_write_repos(self):
+        cfg = self.make_cfg(write_repos=[])
+        for command in ("gh issue create -R o/pub --title t --body x --label proposal",
+                        "gh issue comment 5 -R o/pub --body x",
+                        "gh issue edit 5 -R o/pub --title t"):
+            with self.subTest(command=command):
+                self.assertFalse(self.bash(command, cfg=cfg)[0])
+
+    def test_check_post(self):
+        def post(text, repo="o/pub", public=True, secrets=()):
+            return guard.check_post("the body", text, repo=repo, public=public,
+                                    deny_patterns=["secretproj"], secrets=secrets)
+        self.assertTrue(post(guard.RESERVED_MARKERS[0] + " x"))
+        self.assertTrue(post("<!-- inspector-key: x -->"))
+        self.assertTrue(post("see INSPECTOR-REVIEW here"))
+        self.assertTrue(post("token ghs_" + "A" * 36))
+        self.assertTrue(post("has hunter2 inside", secrets=("hunter2",)))
+        self.assertTrue(post("about secretproj"))
+        self.assertIsNone(post("about secretproj", repo="o/priv", public=False))
+        self.assertIsNone(post("clean text"))
+        self.assertIsNone(post("clean text", secrets=("", "  ")))
+        reason = post("has hunter2 inside", secrets=("hunter2",))
+        self.assertNotIn("hunter2", reason)
+
+
 class FileToolTests(GuardCase):
     def test_write_outside_write_dirs_denied(self):
         inside = os.path.join(self.w, "issue-body.md")

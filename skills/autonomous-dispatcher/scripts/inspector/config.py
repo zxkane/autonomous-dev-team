@@ -62,6 +62,15 @@ class Watchdog:
 
 
 @dataclasses.dataclass(frozen=True)
+class ReviewCfg:
+    """The llm-team panel that reviews a draft before it reaches GitHub."""
+    llm_team: str = ""
+    team: str = "inspector"
+    min_responders: int = 3
+    timeout_seconds: int = 900
+
+
+@dataclasses.dataclass(frozen=True)
 class Config:
     timezone: str
     state_dir: str
@@ -77,6 +86,7 @@ class Config:
     projects: List[Project]
     host: Host
     watchdog: Watchdog
+    review: ReviewCfg = dataclasses.field(default_factory=ReviewCfg)
 
     def require(self, job: str) -> None:
         """Raise ConfigError unless everything `job` needs is present."""
@@ -108,6 +118,7 @@ class Config:
             need("session_app.token_script", self.session_app.token_script)
             need("trusted_authors", self.trusted_authors)
             need("pipeline_repo.repo", self.pipeline_repo.repo)
+            need("review.llm_team", self.review.llm_team)
             if job == "daily":
                 need("osv_binary", self.osv_binary)
         if missing:
@@ -221,6 +232,10 @@ def load_config(path: str) -> Config:
     # A path on the remote host: never expanded with the local home.
     if watchdog.last_success_path and not watchdog.last_success_path.startswith("/"):
         raise ConfigError("watchdog.last_success_path must be an absolute path")
+    review = _fields(ReviewCfg, _obj(data, "review"), "review", path_fields=("llm_team",))
+    for key in ("min_responders", "timeout_seconds"):
+        if getattr(review, key) < 1:
+            raise ConfigError("review.%s must be at least 1" % key)
     state_dir = _path(data.get("state_dir", "~/.local/state/pa-inspector"), "state_dir")
     # A relative one would put the state in whatever directory a job starts in.
     # An empty one is left to require(), which names it as missing.
@@ -243,4 +258,5 @@ def load_config(path: str) -> Config:
         host=_fields(Host, _obj(data, "host"), "host", path_list_fields=("disk_paths",),
                     path_fields=("state_glob",)),
         watchdog=watchdog,
+        review=review,
     )

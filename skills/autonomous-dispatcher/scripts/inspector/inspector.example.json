@@ -18,6 +18,7 @@
     "login": "example-app[bot]",
     "token_script": "~/example/scripts/gh-app-token.sh"
   },
+  "review": {"llm_team": "~/.claude/skills/llm-team/scripts/llm_team.sh", "team": "inspector"},
   "trusted_authors": ["example-owner", "example-app[bot]", "dependabot[bot]"],
   "deny_patterns": [],
   "extra_write_dirs": [],

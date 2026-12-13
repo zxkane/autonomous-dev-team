@@ -26,7 +26,7 @@ class Limits:
     root_message_lines: int = 10
     weekly_suggestions: int = 3
     weekly_window_days: int = 7
-    session_timeout_seconds: int = 1800
+    session_timeout_seconds: int = 3600
     lock_wait_seconds: int = 7200
     retry_limit: int = 2
 
