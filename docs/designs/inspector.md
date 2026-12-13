@@ -144,8 +144,10 @@ Findings and weekly suggestions that need a code change share one flow.
    whichever of a key's open issues it is, after the program has read it
    again and only while it still has `proposal`, no passing marker and no
    pipeline label; an update planned for it runs first. The close comes
-   before the comment that explains it. A weekly suggestion is not proposed
-   again, and its comment says how to go ahead with it anyway. A close
+   before the comment that explains it. The daily job does not propose a
+   weekly suggestion again, though a later weekly report may suggest it
+   again, through review; its comment says so and how to go ahead with it
+   now. A close
    counts no failed attempt only when the key has several open issues and
    the closed one is not the ledger's. While an issue of the key stays open
    after the run's closes, the comment of such a close instead says it is a

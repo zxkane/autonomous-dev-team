@@ -1700,7 +1700,7 @@ class RereviewTests(DailyCase):
             ("%s#%d" % (PIPELINE, carrier), carrier, "closed-suggestion"),
             ("%s#%d" % (PIPELINE, duplicate), duplicate, "closed-duplicate")]))
         lines = "\n".join(p["text"] for p in self.posts)
-        self.assertEqual(lines.count("周建议不会自动重提"), 1, lines)
+        self.assertEqual(lines.count("日巡检不会重提周建议"), 1, lines)
         self.assertIn("#%d 复评：没有通过的评审记录，同一发现另有 issue，已按重复关闭" % duplicate, lines)
 
     def test_unreviewed_suggestion_issues_closed_together_carry_its_wording_once(self):
@@ -1772,9 +1772,11 @@ class RereviewTests(DailyCase):
         self.assertEqual(after.attempts, {})
         self.assertEqual(out.rereviews, [])
 
-    def test_closing_unreviewed_suggestion_says_it_is_not_reproposed(self):
-        # C13: nothing proposes a weekly suggestion again, so its close says so
-        # and names the owner's override; the wording is the requirement
+    def test_closing_unreviewed_suggestion_says_who_may_suggest_it_again(self):
+        # C13, S5l: the daily job does not propose a weekly suggestion again,
+        # but a later weekly report may suggest it again through review, so
+        # its close says both and names the owner's override; the wording is
+        # the requirement
         key = "suggestion:%s:one" % PIPELINE
         self.world.marked[PIPELINE] = [{"number": 41, "author": {"login": "app/example-app"},
                                         "body": "b\n<!-- inspector-key: %s -->" % key}]
@@ -1784,12 +1786,14 @@ class RereviewTests(DailyCase):
         self.assertEqual(self.world.closes, [(PIPELINE, 41)])
         self.assertEqual(self.world.issue_comments, [(PIPELINE, 41, (
             "Closed by the inspector: this issue has no passing review record. Proposals are "
-            "filed only after their review passes, and a weekly suggestion is not proposed "
-            "again automatically. To go ahead with it anyway, reopen it and replace its "
-            "proposal label with autonomous."))])
+            "filed only after their review passes. The daily job does not propose a weekly "
+            "suggestion again; a later weekly report may suggest it again, through review. "
+            "To go ahead with it now, reopen it and replace its proposal label with "
+            "autonomous."))])
         self.assertEqual([(p["text"], p.get("thread_ts")) for p in self.posts],
-                         [("#41 复评：没有通过的评审记录，已关闭；周建议不会自动重提，要做的话重新打开它，"
-                           "把 proposal 标签换成 autonomous", "1699999999.000100")])
+                         [("#41 复评：没有通过的评审记录，已关闭；日巡检不会重提周建议，之后的周报可能经评审再提；"
+                           "现在要做的话重新打开它，把 proposal 标签换成 autonomous",
+                           "1699999999.000100")])
 
     def test_rereview_result_goes_to_stored_thread(self):
         state = self._unreviewed_proposal()

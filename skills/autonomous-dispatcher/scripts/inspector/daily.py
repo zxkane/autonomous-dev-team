@@ -335,8 +335,9 @@ class _Run:
 
     def _close_unreviewed(self, action: proposals.Action) -> None:
         """Close a proposal that has no passing review record as not planned,
-        unbind its findings so that they are proposed again through review (a
-        weekly suggestion is not, and its comment says so), count one failed
+        unbind its findings so that they are proposed again through review
+        (the daily job does not propose a weekly suggestion again, though a
+        later weekly report may, and its comment says so), count one failed
         attempt, then say why in a comment.
 
         The issue is read again first. One that is closed, in the pipeline, no

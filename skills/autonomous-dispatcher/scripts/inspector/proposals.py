@@ -25,13 +25,14 @@ REVIEW_RETRY_DAYS = 7
 UNREVIEWED_COMMENT = (
     "Closed by the inspector: this issue has no passing review record. Proposals are "
     "filed only after their review passes; the finding will be proposed again through review.")
-# Nothing proposes a weekly suggestion again (the daily job does not collect
-# them), so its close names the owner's override instead.
+# The daily job does not propose a weekly suggestion again (it does not
+# collect them); only a later weekly report may suggest it again, through
+# review. So its close says that and names the owner's override.
 UNREVIEWED_SUGGESTION_COMMENT = (
     "Closed by the inspector: this issue has no passing review record. Proposals are "
-    "filed only after their review passes, and a weekly suggestion is not proposed again "
-    "automatically. To go ahead with it anyway, reopen it and replace its proposal label "
-    "with autonomous.")
+    "filed only after their review passes. The daily job does not propose a weekly "
+    "suggestion again; a later weekly report may suggest it again, through review. To go "
+    "ahead with it now, reopen it and replace its proposal label with autonomous.")
 # A duplicate's close: its finding stays with the other issue, so neither
 # text above fits, and for a suggestion the advice to relabel it would put a
 # second issue for the suggestion into the pipeline.

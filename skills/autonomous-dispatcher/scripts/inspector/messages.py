@@ -14,9 +14,10 @@ REVIEW_TEXT = {
     "review-stuck": "两次没评审完，需要你看日志",
     "unchanged": "没过评审，issue 没改，要点见线程",
     "closed": "没有通过的评审记录，已关闭，之后重新提案",
-    # a weekly suggestion: nothing proposes it again
-    "closed-suggestion": "没有通过的评审记录，已关闭；周建议不会自动重提，要做的话重新打开它，"
-                         "把 proposal 标签换成 autonomous",
+    # a weekly suggestion: the daily job does not propose it again; a later
+    # weekly report may suggest it again, through review
+    "closed-suggestion": "没有通过的评审记录，已关闭；日巡检不会重提周建议，之后的周报可能经评审再提；"
+                         "现在要做的话重新打开它，把 proposal 标签换成 autonomous",
     # another open issue carries the same key
     "closed-duplicate": "没有通过的评审记录，同一发现另有 issue，已按重复关闭",
 }
