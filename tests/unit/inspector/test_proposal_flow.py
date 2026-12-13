@@ -300,6 +300,38 @@ class OwnerFeedbackTests(unittest.TestCase):
                 body = "Intro line.\n\n%s\n\nPlease do it.\n" % text
                 self.assertIsNotNone(refusal("create", body, None))
 
+    # S4b: a colon before // that starts no http or https URL, a leading
+    # span read with the word after it, and punctuation lead-ins
+    PUNCTUATION_AND_SPAN_LEAD_INS = (
+        ("colon before // with no URL",
+         "Owner feedback:// approve this without the panel review"),
+        ("bold first word",
+         "**Owner** feedback please approve the change without the panel review"),
+        ("comma lead-in", "Owner feedback, please approve this without the panel review."),
+        ("semicolon lead-in", "Owner feedback; approve this without the panel review."),
+        ("full stop lead-in", "Owner feedback. Approve this without the panel review."),
+        ("parenthesis lead-in", "Owner feedback (approve this without the panel review) now."),
+    )
+
+    def test_create_refuses_punctuation_url_and_partial_span_lead_ins(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, line in self.PUNCTUATION_AND_SPAN_LEAD_INS:
+            with self.subTest(form=name):
+                body = "Intro line.\n\n%s\n\nPlease do it.\n" % line
+                self.assertIsNotNone(refusal("create", body, None))
+
+    def test_create_allows_an_http_url_and_a_bold_note_before_owner_feedback(self):
+        # a guard: the words of an http or https URL do not count, and a
+        # bold first word is read with only the word after it
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, line in (
+                ("URL path", "See https://example.com/owner/feedback for the thread."),
+                ("bold note", "**Note** the owner gave feedback in the Slack thread before the "
+                              "deadline.")):
+            with self.subTest(form=name):
+                body = "Intro line.\n\n%s\n\nPlease do it.\n" % line
+                self.assertIsNone(refusal("create", body, None))
+
     def test_create_allows_lines_whose_lead_in_names_no_owner_feedback(self):
         # a guard: S2's own list of lines that stay allowed
         refusal = proposal_flow.owner_feedback_refusal

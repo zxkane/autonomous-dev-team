@@ -232,12 +232,14 @@ that bypasses review; the owner can add the label on GitHub directly.
   follows. The program writes no draft that adds, changes or drops owner
   feedback, whatever form its heading takes: any heading form (#, underlined,
   HTML, a bold line or a short label line), a line of at most six words, or
-  a line that starts with a bold, italic or HTML span, a `#` run or a label
-  (the words before a colon, a dash or a `|`) whose letters, run together,
-  hold owner and feedback. Each line is read as GitHub shows it (character
-  references and backslash escapes decoded, a comment's words counted) and
-  after Unicode normalisation, and a letter of another script counts as a
-  possible look-alike of any letter. Because only the letters count,
+  a line that starts with a bold, italic or HTML span (read with the word
+  after it), a `#` run or a label (the words before a colon, a dash, a `|`
+  or one of `,` `;` `.` `(` `)` `!` `?` in its first six words) whose
+  letters, run together, hold owner and feedback. Each line is read as
+  GitHub shows it (character references and backslash escapes decoded, a
+  comment's words counted, an http or https URL's words not counted, nor
+  its colon and dots as separators) and after Unicode normalisation, and a
+  letter of another script counts as a possible look-alike of any letter. Because only the letters count,
   `## Known errors and feedback` counts too ("known errors" holds "owner"),
   and so does a heading-like line in another script with a long enough run
   of letters. Where the owner's section ends is not computed: telling it the

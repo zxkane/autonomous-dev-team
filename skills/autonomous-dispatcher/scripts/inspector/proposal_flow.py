@@ -195,15 +195,15 @@ _RULE_RE = re.compile(r"[-=*_ ]+")  # an underline or a thematic break
 _FENCE_RE = re.compile(r"`{3,}[^`]*|~{3,}.*")  # a code fence's own line
 _ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")  # a backslash before ASCII punctuation
 _COMMENT_MARK_RE = re.compile(r"<!--|-->")
-_URL_RE = re.compile(r"://[^\s()<>\[\]]*")
+_URL_RE = re.compile(r"https?://[^\s()<>\[\]]*")  # casefolded text
 _SPAN_START_RE = re.compile(r"(\*{1,3}|_{1,3})|<[^\W\d_]")
 _CLOSING_TAG_RE = re.compile(r"</[^<>]*>")
 _SPACES_RE = re.compile(r" *")
 _WORD_RE = re.compile(r"\S+")
-_SEPARATOR_RE = re.compile(  # a colon or a look-alike NFKC keeps, a dash, a | or hyphens
+_SEPARATOR_RE = re.compile(  # a colon or a look-alike, a dash, |, , ; . ( ) ! ? or hyphens
     "[:\N{RATIO}\N{MODIFIER LETTER COLON}\N{MODIFIER LETTER TRIANGULAR COLON}"
     "\N{MODIFIER LETTER RAISED COLON}\N{ARMENIAN FULL STOP}\N{HEBREW PUNCTUATION SOF PASUQ}"
-    "\N{TWO DOT PUNCTUATION}](?!//)|[\N{EN DASH}\N{EM DASH}|]| -+(?= |$)")
+    "\N{TWO DOT PUNCTUATION}\N{EN DASH}\N{EM DASH}|,;.()!?]| -+(?= |$)")
 _OWNER_RE, _FEEDBACK_RE = (re.compile(r"\?*".join("[%s?]" % ch for ch in word))
                            for word in ("owner", "feedback"))
 
@@ -264,8 +264,9 @@ def _letters_name(text: str) -> bool:
 
 def _names_owner_feedback(text: str) -> bool:
     """True when `text` names owner and feedback (_letters_name) without
-    its URLs (each from :// to the next space or bracket): read without its
-    HTML tags, or with each < and > as a space, so the words of a tag count."""
+    its http and https URLs (each from http:// or https:// to the next space
+    or bracket): read without its HTML tags, or with each < and > as a
+    space, so the words of a tag count."""
     text = _URL_RE.sub(" ", text)
     return (_letters_name(_TAG_RE.sub(" ", text))
             or _letters_name(text.replace("<", " ").replace(">", " ")))
@@ -320,12 +321,14 @@ def _views(text: str) -> Tuple[str, str]:
 
 def _span_text(text: str) -> str:
     """The text of the spans `text` starts with, one after another with only
-    spaces between them, run together. A span runs from an emphasis run (*
-    to ***, _ to ___) to the next identical run, where an _ run that a letter
-    or a digit follows is inside a word and does not count, or from an HTML
-    tag (< and a letter, so not a comment) to its first closing tag; when
-    there is none, to the end."""
+    spaces between them, and of the word after them (_word_end), run
+    together; "" when it starts with none. A span runs from an emphasis run
+    (* to ***, _ to ___) to the next identical run, where an _ run that a
+    letter or a digit follows is inside a word and does not count, or from
+    an HTML tag (< and a letter, so not a comment) to its first closing tag;
+    when there is none, to the end."""
     parts: List[str] = []
+    pos = 0
     match = _SPAN_START_RE.match(text)
     while match:
         run = match.group(1)
@@ -340,22 +343,29 @@ def _span_text(text: str) -> str:
             start, stop = match.start(), close.start() if close else -1
             after = close.end() if close else -1
         if stop == -1:
-            parts.append(text[start:])
-            break
+            return " ".join(parts + [text[start:]])
         parts.append(text[start:stop])
-        match = _SPAN_START_RE.match(text, _SPACES_RE.match(text, after).end())
+        pos = _SPACES_RE.match(text, after).end()
+        match = _SPAN_START_RE.match(text, pos)
+    if parts:
+        rest = text[pos:]
+        word = _WORD_RE.match(rest, _word_end(rest, 0))
+        if word:
+            parts.append(word.group())
     return " ".join(parts)
 
 
 def _label_names(bare: str) -> bool:
     """True when the text of `bare` before a separator has at most six words
     (_word_end) and names owner and feedback. A separator is a colon, or a
-    colon look-alike that NFKC keeps, unless // follows it; an en or em dash;
-    a |; or a run of hyphens with a space before it and a space or the end
-    after it. Only the last separator in reach is tried: a longer text names
-    whatever a shorter one does."""
+    colon look-alike that NFKC keeps; an en or em dash; a |; one of , ; . (
+    ) ! ?; or a run of hyphens with a space before it and a space or the
+    end after it; none counts inside an http or https URL. Only the last
+    separator in reach is tried: a longer text names whatever a shorter one
+    does."""
     reach, last = _word_end(bare, 6), -1
-    for separator in _SEPARATOR_RE.finditer(bare):
+    unlinked = _URL_RE.sub(lambda url: " " * len(url.group()), bare)  # the same positions
+    for separator in _SEPARATOR_RE.finditer(unlinked):
         if separator.start() > reach:
             break
         last = separator.start()
@@ -392,7 +402,8 @@ def _view_names(text: str) -> bool:
       without their markup, name them (a # lead-in);
     - a line of at most six words once its tags and emphasis markers are
       gone that names them, whatever its markup;
-    - a line whose spans name them (a span lead-in, _span_text);
+    - a line whose leading spans, read with the word after them, name them
+      (a span lead-in, _span_text);
     - a line whose text before a separator names them (a label lead-in,
       _label_names, with or without its tags).
     Any other line, such as a longer one that names them only after its

@@ -852,8 +852,9 @@ class PromptTests(unittest.TestCase):
                 "feedback heading to the end of the body exactly as it is, and make every change "
                 "above that heading. Never write the words \"owner\" and \"feedback\" together "
                 "in a heading, in a bold, italic, HTML or code span, in an HTML comment, in a "
-                "line of six words or fewer, or before a colon or a dash, in any script or form; "
-                "mention owner feedback only inside a longer sentence."):
+                "line of six words or fewer, or before a punctuation mark in the first six words "
+                "of a line, in any script or form; mention owner feedback only inside a longer "
+                "sentence."):
             self.assertIn(rule, rules)
 
     def test_prompt_update_step_adds_advisories_above_owner_feedback(self):
