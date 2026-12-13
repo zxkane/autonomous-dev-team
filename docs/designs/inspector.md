@@ -39,7 +39,8 @@ Non-goals (a run that does any of these has failed, even if it completes):
   write access.
 - The inspector stopping without anyone knowing.
 - Merging pull requests, adding the `autonomous` label, deleting anything.
-  The only close the inspector performs is on a proposal that has expired.
+  The inspector closes only its own proposals: one that has expired, and one
+  without a passing review record (see the issue flow below).
 - Managing host OS patches, changing CI runners, or touching other projects'
   dispatchers.
 
@@ -139,7 +140,12 @@ Findings and weekly suggestions that need a code change share one flow.
    thread, and the finding waits (see the limits below). If the review comment
    cannot be posted, the program closes the new issue as not planned, unbinds
    its finding and counts a failed attempt, so the finding is proposed again.
-   A proposal found without a passing review marker is closed the same way.
+   A proposal found without a passing review marker is closed the same way,
+   whichever of a key's open issues it is, after the program has read it
+   again and only while it still has `proposal`, no passing marker and no
+   pipeline label; an update planned for it runs first. The close comes
+   before the comment that explains it. A weekly suggestion is not proposed
+   again, and its comment says how to go ahead with it anyway.
 4. The chat message links the issue and states the replies understood: OK adds
    `autonomous`, "no" closes it.
 5. A `proposal` or `proposal-reviewed` issue with no reply after 14 days is

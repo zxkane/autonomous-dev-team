@@ -1199,6 +1199,18 @@ class SuggestionTests(WeeklyCase):
         self.assertEqual(self.run_weekly(now=NOW + 7 * day), 0)
         self.assertEqual(self.world.count("cc"), 5)
 
+    def test_new_suggestion_closed_after_a_failed_review_comment_says_it_is_not_reproposed(self):
+        # C13: the new issue is closed because its review comment could not be
+        # posted. Nothing proposes a weekly suggestion again, and the comment says so.
+        self.use([suggestion("one", title="一")])
+        self.world.fail_comment = True  # the App's comments fail; the host's go through
+        self.assertEqual(self.run_weekly(), 0)
+        self.assertEqual(self.world.closes, [(ALPHA, 77)])
+        (_, _, text), = self.world.issue_comments
+        self.assertIn("a weekly suggestion is not proposed again automatically", text)
+        self.assertIn("reopen it and replace its proposal label with autonomous", text)
+        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
+
     def test_failed_creation_is_counted_and_the_weekly_reset_clears_it(self):
         self.use([suggestion("one", title="一")], create=lambda w, s: None)
         key = "suggestion:%s:one" % ALPHA

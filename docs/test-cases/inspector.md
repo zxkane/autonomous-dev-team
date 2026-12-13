@@ -70,3 +70,13 @@ test channel); not part of CI.
 | TC-INS-048 | `test_key_refusal_refuses_what_breaks_the_key_line` | A key with a control character (newline included), a line separator, `--`, `<` or `>`, surrounding spaces or the `inspector-key` marker is refused |
 | TC-INS-049 | `test_key_refusal_accepts_the_keys_the_inspector_makes` | CI, CVE and suggestion keys, with spaces, `&`, parentheses or Chinese text, pass in a public repository |
 | TC-INS-050 | `test_key_refusal_applies_the_checks_of_every_posted_text` | The key gets `check_post`'s checks: deny patterns in a public repository only, registered secrets and token shapes, with no token in the reason |
+| TC-INS-051 | `test_close_skips_issue_moved_into_pipeline_after_planning` | A proposal planned for closing is read again first; one the owner moved into the pipeline meanwhile gets no close, no comment and no failed attempt, and stays bound |
+| TC-INS-052 | `test_failed_close_posts_no_close_comment` | A close that fails posts no comment and changes nothing; the next run tries again |
+| TC-INS-053 | `test_comment_failure_after_close_still_detaches` | A comment that fails after the close is only logged: the issue is unbound and counted, and the next run does not take it for a decline |
+| TC-INS-054 | `test_close_that_reports_an_error_but_took_effect_counts_as_closed` | A close that reports an error although the issue is closed counts as a close: unbound, counted and commented |
+| TC-INS-055 | `test_unreviewed_cve_proposal_closed_when_its_update_fails_review` | An unreviewed CVE proposal whose planned update fails its review is closed after the update's session |
+| TC-INS-056 | `test_unreviewed_cve_proposal_kept_when_its_update_passes` | An unreviewed CVE proposal whose update passes its review is kept: the close finds the passing review and leaves it alone |
+| TC-INS-057 | `test_find_rereviews_closes_unreviewed_duplicate` | Every open issue of a key is checked for a passing review, and one without it is closed (as a duplicate when the key has several); promote and re-review stay with the key's first issue |
+| TC-INS-058 | `test_unreviewed_duplicate_is_closed_without_counting_against_the_key` | A duplicate that is not the ledger's issue for its key is closed without touching the key's attempts or its record |
+| TC-INS-059 | `test_closing_unreviewed_suggestion_says_it_is_not_reproposed` | Closing an unreviewed weekly suggestion says, in its comment and its Slack line, that it is not proposed again and how the owner goes ahead with it anyway |
+| TC-INS-060 | `test_new_suggestion_closed_after_a_failed_review_comment_says_it_is_not_reproposed` | A new suggestion issue closed because its review comment could not be posted gets the same comment |

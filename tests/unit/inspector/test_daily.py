@@ -559,6 +559,41 @@ class ProposalTests(DailyCase):
         self.run_daily()
         self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
 
+    def _unreviewed_cve_issue(self):
+        """#30, the open CVE proposal, carries `proposal` and no review marker,
+        and a new advisory plans its update."""
+        self._seed_cve_issue(status(("proposal",)))
+        self.world.marked[ALPHA] = [{"number": 30, "author": {"login": "app/example-app"},
+                                     "body": self.world.bodies[(ALPHA, 30)]}]
+
+    def test_unreviewed_cve_proposal_closed_when_its_update_fails_review(self):
+        # C14: the close waits for the update, then finds the issue still
+        # without a passing review
+        self._unreviewed_cve_issue()
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        out = self.run_outcome()
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
+        self.assertEqual(self.world.closes, [(ALPHA, 30)])
+        calls = self.world.calls
+        session_at = next(i for i, c in enumerate(calls) if c["argv"][0] == "cc")
+        close_at = next(i for i, c in enumerate(calls) if c["argv"][1:3] == ["issue", "close"])
+        self.assertLess(session_at, close_at)
+        self.assertEqual(self.world.issue_comments, [(ALPHA, 30, proposals.UNREVIEWED_COMMENT)])
+        self.assertNotIn("cveissue:" + ALPHA, self.state().findings)  # a closed CVE issue's record goes
+        self.assertIn(("%s#30" % ALPHA, 30, "closed"), out.rereviews)
+
+    def test_unreviewed_cve_proposal_kept_when_its_update_passes(self):
+        # C14: the update reviewed the issue, so the close that waited for it
+        # finds a passing review and leaves the issue alone
+        self._unreviewed_cve_issue()
+        self.world.on_session = drafts_issue()
+        out = self.run_outcome()
+        self.assertEqual(self.world.closes, [])
+        self.assertEqual([e[1:] for e in self.world.edits],
+                         [(ALPHA, 30, ["proposal-reviewed"], ["proposal"])])
+        self.assertEqual(self.state().findings["cveissue:" + ALPHA].issue, "%s#30" % ALPHA)
+        self.assertEqual(out.rereviews, [])
+
     def _update_goes_hands_off(self, during_session, drafts=None):
         """An update of #30 for an advisory posted earlier; `during_session` is
         #30's status from the update session on. The session first does
@@ -1164,12 +1199,103 @@ class RereviewTests(DailyCase):
         self.assertEqual(self.world.closes, [(ALPHA, 40)])
         self.assertIsNone(self.state().findings[key].issue)
 
-    def test_unreviewed_issue_whose_comment_fails_is_not_closed(self):
+    def test_failed_close_posts_no_close_comment(self):
+        # Q4: the comment comes after the close, so it never claims a close that failed
+        StateStore(self.state_dir).save(self._proposal([]))
+        self.world.fail.add((ALPHA, "close"))
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.issue_comments, [])
+        self.assertEqual(self.state().findings[CI_KEY].issue, "%s#40" % ALPHA)
+        self.assertEqual(self.state().attempts, {})
+
+    def test_comment_failure_after_close_still_detaches(self):
+        # Q4: a failed comment after the close is only logged. Left bound, the
+        # closed issue would read as the owner's decline on the next run.
         StateStore(self.state_dir).save(self._proposal([]))
         self.world.fail.add((ALPHA, "issue comment"))
+        with self.assertLogs("inspector.daily", "WARNING") as logs:
+            out = self.run_outcome()
+        self.assertIn("cannot say why", "\n".join(logs.output))
+        self.assertEqual(self.world.closes, [(ALPHA, 40)])
+        self.assertEqual(self.world.issue_comments, [])
+        after = self.state()
+        self.assertIsNone(after.findings[CI_KEY].issue)
+        self.assertEqual(after.attempts, {CI_KEY: 1})
+        self.assertEqual(out.rereviews, [("%s#40" % ALPHA, 40, "closed")])
+        self.run_daily(now=NOW + datetime.timedelta(days=1))
+        rec = self.state().findings.get(CI_KEY)
+        self.assertTrue(rec is None or rec.status != "declined", rec)
+
+    def test_close_that_reports_an_error_but_took_effect_counts_as_closed(self):
+        # M5's re-read: gh reports an error, but GitHub closed the issue
+        StateStore(self.state_dir).save(self._proposal([]))
+        real = self.world._gh
+
+        def closes_then_fails(argv, stdout_path, env=None, input=None):
+            result = real(argv, stdout_path, env, input)
+            return Result(1, "", "HTTP 502\n") if argv[1:3] == ["issue", "close"] else result
+
+        with mock.patch.object(self.world, "_gh", side_effect=closes_then_fails):
+            out = self.run_outcome()
+        self.assertEqual(self.world.closes, [(ALPHA, 40)])
+        self.assertEqual(self.world.issue_comments, [(ALPHA, 40, proposals.UNREVIEWED_COMMENT)])
+        after = self.state()
+        self.assertIsNone(after.findings[CI_KEY].issue)
+        self.assertEqual(after.attempts, {CI_KEY: 1})
+        self.assertEqual(out.rereviews, [("%s#40" % ALPHA, 40, "closed")])
+
+    def test_close_skips_issue_moved_into_pipeline_after_planning(self):
+        # C4: the owner swaps proposal for autonomous while the run plans
+        StateStore(self.state_dir).save(self._proposal([]))
+        unreviewed = status(created="2026-12-11T20:00:00Z")
+        self.world.status[(ALPHA, 40)] = [
+            unreviewed, unreviewed,  # the status sync, find_rereviews
+            status(("autonomous",), created="2026-12-11T20:00:00Z")]  # the close's own read
         self.assertEqual(self.run_daily(), 0)
         self.assertEqual(self.world.closes, [])
-        self.assertEqual(self.state().attempts, {})
+        self.assertEqual(self.world.issue_comments, [])
+        after = self.state()
+        self.assertEqual(after.findings[CI_KEY].issue, "%s#40" % ALPHA)
+        self.assertEqual(after.attempts, {})
+        self.assertEqual(self.posts, [])
+
+    def test_unreviewed_duplicate_is_closed_without_counting_against_the_key(self):
+        # C15: #40 is the ledger's issue for the key, reviewed and passed; #44
+        # is a second open issue with the key and no passing review
+        state = self._proposal([bot_comment(PASS2, "2026-12-11T20:30:00Z")])
+        state.attempts[CI_KEY] = 1
+        StateStore(self.state_dir).save(state)
+        self.world.status[(ALPHA, 40)] = status(("proposal-reviewed",),
+                                                created="2026-12-11T20:00:00Z")
+        self.world.marked[ALPHA].append({"number": 44, "author": {"login": "app/example-app"},
+                                         "body": "c\n<!-- inspector-key: %s -->" % CI_KEY})
+        self.world.status[(ALPHA, 44)] = status(created="2026-12-11T22:00:00Z")
+        out = self.run_outcome()
+        self.assertEqual(self.world.closes, [(ALPHA, 44)])
+        self.assertEqual(self.world.issue_comments, [(ALPHA, 44, proposals.UNREVIEWED_COMMENT)])
+        after = self.state()
+        self.assertEqual(after.findings[CI_KEY].issue, "%s#40" % ALPHA)
+        self.assertEqual(after.attempts, {CI_KEY: 1})
+        self.assertEqual(out.rereviews, [("%s#44" % ALPHA, 44, "closed")])
+
+    def test_closing_unreviewed_suggestion_says_it_is_not_reproposed(self):
+        # C13: nothing proposes a weekly suggestion again, so its close says so
+        # and names the owner's override; the wording is the requirement
+        key = "suggestion:%s:one" % PIPELINE
+        self.world.marked[PIPELINE] = [{"number": 41, "author": {"login": "app/example-app"},
+                                        "body": "b\n<!-- inspector-key: %s -->" % key}]
+        self.world.status[(PIPELINE, 41)] = status(created="2026-12-11T20:00:00Z")
+        StateStore(self.state_dir).save(State(threads={"%s#41" % PIPELINE: "1699999999.000100"}))
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.closes, [(PIPELINE, 41)])
+        self.assertEqual(self.world.issue_comments, [(PIPELINE, 41, (
+            "Closed by the inspector: this issue has no passing review record. Proposals are "
+            "filed only after their review passes, and a weekly suggestion is not proposed "
+            "again automatically. To go ahead with it anyway, reopen it and replace its "
+            "proposal label with autonomous."))])
+        self.assertEqual([(p["text"], p.get("thread_ts")) for p in self.posts],
+                         [("#41 复评：没有通过的评审记录，已关闭；周建议不会自动重提，要做的话重新打开它，"
+                           "把 proposal 标签换成 autonomous", "1699999999.000100")])
 
     def test_rereview_result_goes_to_stored_thread(self):
         state = self._unreviewed_proposal()

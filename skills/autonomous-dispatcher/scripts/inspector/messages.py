@@ -14,6 +14,9 @@ REVIEW_TEXT = {
     "review-stuck": "两次没评审完，需要你看日志",
     "unchanged": "没过评审，issue 没改，要点见线程",
     "closed": "没有通过的评审记录，已关闭，之后重新提案",
+    # a weekly suggestion: nothing proposes it again
+    "closed-suggestion": "没有通过的评审记录，已关闭；周建议不会自动重提，要做的话重新打开它，"
+                         "把 proposal 标签换成 autonomous",
 }
 NOT_WRITTEN = {
     "review": "卡在 %(stage)s；证据不变时 %(retry)s 再试",

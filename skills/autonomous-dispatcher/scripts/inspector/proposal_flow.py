@@ -563,7 +563,7 @@ class ProposalRunner:
                 writer.comment(action.repo, number, text)
         except GhError as exc:
             logger.warning("cannot post the review of the new issue %s: %s", ref, error_text(exc))
-            self._close_new(action.repo, number)
+            self._close_new(action, number)
             self._failed(action, "github", title)
             return
         proposals.record_created(self.state, action, ref, self.now, body=body)
@@ -582,14 +582,15 @@ class ProposalRunner:
             logger.warning("cannot look for the issue of %s: %s", action.key, error_text(exc))
             return None
 
-    def _close_new(self, repo: str, number: int) -> None:
+    def _close_new(self, action: proposals.Action, number: int) -> None:
         """Close a new issue whose review comments are not all there, as not
         planned, then say why (the comment comes second, so it never claims a
         close that failed). Errors are only logged: an open issue without a
         passing review marker is closed by the next daily run."""
+        repo = action.repo
         try:
             self.gh.close_not_planned(repo, number)
-            self.gh.comment(repo, number, proposals.UNREVIEWED_COMMENT)
+            self.gh.comment(repo, number, proposals.unreviewed_comment(action.key))
         except GhError as exc:
             logger.warning("cannot close the unreviewed issue %s#%d: %s", repo, number,
                            error_text(exc))

@@ -264,15 +264,21 @@ class _Run:
         updating = {(a.repo, a.issue_no) for a in actions if a.kind == "update"}
         found = []
         for project in cfg.projects:
-            # An update's review is that issue's review for this run.
-            found.extend(self._rereviews(project.repo, project.id, updating))
+            found.extend(self._rereviews(project.repo, project.id))
         # The pipeline repo takes proposals too (the weekly suggestions); an edit
         # to one is reviewed again like any other.
         pipeline = cfg.pipeline_repo.repo
         if pipeline and pipeline not in {p.repo for p in cfg.projects}:
-            found.extend(self._rereviews(pipeline, pipeline, set()))
+            found.extend(self._rereviews(pipeline, pipeline))
+        after_updates = []
         for action in found:
-            if action.kind == "promote":
+            if (action.repo, action.issue_no) in updating:
+                # An update's review is that issue's review for this run. A
+                # close waits for the update; its own read of the issue then
+                # leaves alone an issue that the update reviewed.
+                if action.kind == "close":
+                    after_updates.append(action)
+            elif action.kind == "promote":
                 self._promote(action)
             elif action.kind == "close":
                 self._close_unreviewed(action)
@@ -285,6 +291,8 @@ class _Run:
         for repo in runner.fetch_sources(a.repo for a in todo if a.repo not in project_repos):
             out.failed.append(Item("fetch_failed", repo, stage="source"))
         runner.run(todo)
+        for action in after_updates:
+            self._close_unreviewed(action)
 
     def _promote(self, action: proposals.Action) -> None:
         """Make the label swap that an earlier run could not make after a
@@ -302,36 +310,77 @@ class _Run:
 
     def _close_unreviewed(self, action: proposals.Action) -> None:
         """Close a proposal that has no passing review record as not planned,
-        with a comment saying why, and unbind its findings so that they are
-        proposed again through review. One failed attempt is counted. A failed
-        comment or close changes nothing: the next run tries again."""
-        n, ref = action.issue_no, "%s#%d" % (action.repo, action.issue_no)
-        try:
-            self.gh.comment(action.repo, n, proposals.UNREVIEWED_COMMENT)
-            self.gh.close_not_planned(action.repo, n)
-        except GhError as exc:
-            logger.warning("cannot close the unreviewed proposal %s: %s", ref, error_text(exc))
-            return
-        self.state.detach_issue(ref)
-        # Restart the count: earlier attempts were the closed issue's own review,
-        # and keeping them would leave the key stuck instead of proposed again.
-        self.state.attempts.pop(action.key, None)
-        proposals.record_failure(self.state, action.key, self.cfg.limits.retry_limit)
-        self.outcome.rereviews.append((ref, n, "closed"))
+        unbind its findings so that they are proposed again through review (a
+        weekly suggestion is not, and its comment says so), count one failed
+        attempt, then say why in a comment.
 
-    def _rereviews(self, repo: str, label: str, skip: Set[Tuple[str, int]]) -> list:
-        """Re-review, promote and close actions for `repo`, minus those on
-        issues in `skip`; a failed lookup is recorded as a fetch failure under
-        `label`."""
+        The issue is read again first. One that is closed, in the pipeline, no
+        longer labelled `proposal`, or whose latest review marker now passes,
+        or that cannot be read, is left alone and nothing is counted. When the
+        close fails, the status is read once more: an issue that is closed all
+        the same counts as closed; otherwise nothing changes and the next run
+        tries again. The comment comes last and a failed one is only logged,
+        so it never claims a close that failed, and a closed issue is never
+        left bound, where the next run would take it for a decline. A
+        duplicate that is not the ledger's issue for its key is closed without
+        touching the key's attempts, which belong to the ledger's issue."""
+        repo, n = action.repo, action.issue_no
+        ref = "%s#%d" % (repo, n)
         try:
-            found = proposals.find_rereviews(
+            if not proposals.still_unreviewed(self.gh, repo, n, self.cfg.session_app.login):
+                logger.info("%s changed since it was planned for closing; left alone", ref)
+                return
+        except GhError as exc:
+            logger.warning("cannot read the unreviewed proposal %s again: %s", ref,
+                           error_text(exc))
+            return
+        try:
+            self.gh.close_not_planned(repo, n)
+        except GhError as exc:
+            if not self._closed_all_the_same(repo, n):
+                logger.warning("cannot close the unreviewed proposal %s: %s", ref,
+                               error_text(exc))
+                return
+            logger.warning("closing %s reported an error, but it is closed: %s", ref,
+                           error_text(exc))
+        rec = self.state.findings.get(action.key)
+        counted = not action.duplicate or (rec is not None and rec.issue == ref)
+        self.state.detach_issue(ref)
+        if counted:
+            # Restart the count: earlier attempts were the closed issue's own
+            # review, and keeping them would leave the key stuck instead of
+            # proposed again.
+            self.state.attempts.pop(action.key, None)
+            proposals.record_failure(self.state, action.key, self.cfg.limits.retry_limit)
+        suggestion = action.key.startswith(proposals.SUGGESTION_PREFIX)
+        self.outcome.rereviews.append((ref, n, "closed-suggestion" if suggestion else "closed"))
+        try:
+            self.gh.comment(repo, n, proposals.unreviewed_comment(action.key))
+        except GhError as exc:
+            logger.warning("closed %s but cannot say why in a comment: %s", ref,
+                           error_text(exc))
+
+    def _closed_all_the_same(self, repo: str, n: int) -> bool:
+        """After a close that reported an error: True when the issue is closed
+        now (the close took effect and only its reply was lost)."""
+        try:
+            return self.gh.issue_status(repo, n).state != "OPEN"
+        except GhError as exc:
+            logger.warning("cannot read %s#%d after its close failed: %s", repo, n,
+                           error_text(exc))
+            return False
+
+    def _rereviews(self, repo: str, label: str) -> list:
+        """Re-review, promote and close actions for `repo`; a failed lookup is
+        recorded as a fetch failure under `label`."""
+        try:
+            return proposals.find_rereviews(
                 self.gh, repo, self.cfg.session_app.login, self.state, self.now,
                 retry_limit=self.cfg.limits.retry_limit, tz=self.cfg.timezone)
         except GhError as exc:
             logger.warning("%s: cannot look for re-reviews: %s", label, error_text(exc))
             self.outcome.failed.append(Item("fetch_failed", label, stage="rereview"))
             return []
-        return [a for a in found if (a.repo, a.issue_no) not in skip]
 
     def _cve_labels(self, propose: List[Finding],
                     marked: Dict[str, Dict[str, int]]) -> Dict[str, List[str]]:

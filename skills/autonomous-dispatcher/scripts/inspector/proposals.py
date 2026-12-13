@@ -16,6 +16,7 @@ from .state import Record, ReviewFailure, State, local_day
 logger = logging.getLogger("inspector.proposals")
 
 CVE_PREFIX = "cveissue:"
+SUGGESTION_PREFIX = "suggestion:"  # the key of a weekly suggestion
 PIPELINE_LABELS = ("autonomous", "in-progress", "pending-review", "reviewing",
                    "pending-dev", "stalled")
 OPEN_PROPOSAL_LABELS = ("proposal", "proposal-reviewed")
@@ -23,6 +24,13 @@ REVIEW_RETRY_DAYS = 7
 UNREVIEWED_COMMENT = (
     "Closed by the inspector: this issue has no passing review record. Proposals are "
     "filed only after their review passes; the finding will be proposed again through review.")
+# Nothing proposes a weekly suggestion again (the daily job does not collect
+# them), so its close names the owner's override instead.
+UNREVIEWED_SUGGESTION_COMMENT = (
+    "Closed by the inspector: this issue has no passing review record. Proposals are "
+    "filed only after their review passes, and a weekly suggestion is not proposed again "
+    "automatically. To go ahead with it anyway, reopen it and replace its proposal label "
+    "with autonomous.")
 PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "proposal.md")
 PUBLIC_RULE = ('- $repo is public: write only facts about this repository. Call any other '
                'project "a downstream project". Never mention private repository names, '
@@ -31,15 +39,25 @@ PUBLIC_RULE = ('- $repo is public: write only facts about this repository. Call 
 
 @dataclasses.dataclass
 class Action:
-    kind: str  # "create" | "update" | "rereview" | "promote" (a label swap, no session)
+    # "create" | "update" | "rereview" | "promote" (a label swap, no session)
+    # | "close" (a proposal without a passing review, no session)
+    kind: str
     repo: str
     key: str
     findings: List[Finding] = dataclasses.field(default_factory=list)
     issue_no: Optional[int] = None
+    duplicate: bool = False  # a close: another open issue carries the same key
 
 
 def cve_issue_key(repo: str) -> str:
     return CVE_PREFIX + repo
+
+
+def unreviewed_comment(key: str) -> str:
+    """The comment that says why a proposal without a passing review was closed."""
+    if key.startswith(SUGGESTION_PREFIX):
+        return UNREVIEWED_SUGGESTION_COMMENT
+    return UNREVIEWED_COMMENT
 
 
 def _ref(repo: str, n: int) -> str:
@@ -289,34 +307,53 @@ def last_review_at(gh, repo: str, n: int, app_login: str) -> Optional[datetime.d
     return markers[-1][0] if markers else None
 
 
+def _passed(markers) -> bool:
+    """True when the latest of _bot_markers' markers passed both parts."""
+    return bool(markers) and markers[-1][2] and markers[-1][3]
+
+
+def still_unreviewed(gh, repo: str, n: int, app_login: str) -> bool:
+    """Read issue n again, right before it is closed for want of a review:
+    True only while find_rereviews would still close it, that is while it is
+    open, out of the pipeline, labelled `proposal` and without a passing
+    latest review marker of the app."""
+    st = gh.issue_status(repo, n)
+    if _hands_off(st) or "proposal" not in st.labels:
+        return False
+    return not _passed(_bot_markers(gh, repo, n, app_login))
+
+
 def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.datetime,
                    *, retry_limit: int = 2, tz: str = "UTC") -> List[Action]:
     """For each open proposal of the app that carries `proposal` and is not
     in the pipeline: a close action when it has no passing review record (no
-    marker, or the latest one did not pass), whatever its age and attempts;
-    otherwise, while the key is under retry_limit, a rereview action when its
-    body was edited after the passing marker (unless a failed re-review is
-    still being waited out, see review_waiting), or a promote action when no
-    edit followed it. Then only the swap to `proposal-reviewed` is missing (it
-    failed on an earlier run), and making it needs no session."""
+    marker, or the latest one did not pass), whatever its age and attempts.
+    Every open issue of a key is looked at for that; a close of one of
+    several issues with the same key is marked `duplicate`. Otherwise, for
+    the key's first issue only and while the key is under retry_limit: a
+    rereview action when its body was edited after the passing marker
+    (unless a failed re-review is still being waited out, see
+    review_waiting), or a promote action when no edit followed it. Then only
+    the swap to `proposal-reviewed` is missing (it failed on an earlier run),
+    and making it needs no session."""
     actions = []
     for key, numbers in gh.marked_issue_numbers(repo, app_login).items():
-        n = numbers[0]
-        st = gh.issue_status(repo, n)
-        if _hands_off(st) or "proposal" not in st.labels:
-            continue
-        markers = _bot_markers(gh, repo, n, app_login)
-        if not markers or not (markers[-1][2] and markers[-1][3]):
-            actions.append(Action("close", repo, key, [], n))
-            continue
-        if state.attempts.get(key, 0) >= retry_limit:
-            continue
-        created = markers[-1][0]
-        if st.last_edited_at is not None and st.last_edited_at > created:
-            if not review_waiting(state, key, (), now, tz, edited=st.last_edited_at):
-                actions.append(Action("rereview", repo, key, [], n))
-        else:
-            actions.append(Action("promote", repo, key, [], n))
+        for n in numbers:
+            st = gh.issue_status(repo, n)
+            if _hands_off(st) or "proposal" not in st.labels:
+                continue
+            markers = _bot_markers(gh, repo, n, app_login)
+            if not _passed(markers):
+                actions.append(Action("close", repo, key, [], n, duplicate=len(numbers) > 1))
+                continue
+            if n != numbers[0] or state.attempts.get(key, 0) >= retry_limit:
+                continue
+            created = markers[-1][0]
+            if st.last_edited_at is not None and st.last_edited_at > created:
+                if not review_waiting(state, key, (), now, tz, edited=st.last_edited_at):
+                    actions.append(Action("rereview", repo, key, [], n))
+            else:
+                actions.append(Action("promote", repo, key, [], n))
     return actions
 
 

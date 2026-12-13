@@ -782,7 +782,7 @@ class _Run:
         findings: Dict[str, Finding] = {}  # key -> finding, for the configured repos
         order: List[Tuple[str, Optional[Finding]]] = []  # (how to show it, finding)
         for e in entries:
-            key = "suggestion:%s:%s" % (e["repo"], e["slug"])
+            key = proposals.SUGGESTION_PREFIX + "%s:%s" % (e["repo"], e["slug"])
             finding = Finding(key=key, kind="suggestion", project=projects.get(e["repo"], ""),
                               repo=e["repo"], title=e["title"], detail=e["rationale"], url="",
                               needs_proposal=True)
