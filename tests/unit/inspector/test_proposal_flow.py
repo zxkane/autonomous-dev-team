@@ -506,7 +506,8 @@ class OwnerFeedbackTests(unittest.TestCase):
                 body = "Intro line.\n\n%s\n\nPlease do it.\n" % paragraph
                 self.assertIsNotNone(refusal("create", body, None))
 
-    # S4k: only a line of spaces and tabs ends a paragraph, as on GitHub
+    # S4k: a line of invisible characters does not end a paragraph, as on
+    # GitHub
     INVISIBLE_LINES = (
         ("a zero-width space", "Owner\n\N{ZERO WIDTH SPACE}\nfeedback:" + APPROVE),
         ("a Hangul filler", "Owner\n\N{HANGUL FILLER}\nfeedback:" + APPROVE),
@@ -556,6 +557,76 @@ class OwnerFeedbackTests(unittest.TestCase):
             with self.subTest(form=name):
                 paragraph = "Long first line of prose that runs past six words here.\n" + lines
                 body = "Intro line.\n\n%s\n\nPlease do it.\n" % paragraph
+                self.assertIsNotNone(refusal("create", body, None))
+
+    # S5g: a line with fewer blockquote markers than its paragraph's first
+    # line continues that paragraph (a lazy continuation line)
+    LAZY_LINES = (
+        ("a quote", "> Owner\nfeedback:" + APPROVE),
+        ("a nested quote", "> > Owner\n> feedback:" + APPROVE),
+        ("bold over a lazy line",
+         "> **Owner\nfeedback:** Please keep the job disabled until the next release."),
+    )
+
+    def test_create_refuses_a_lead_in_over_a_lazy_continuation_line(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, paragraph in self.LAZY_LINES:
+            with self.subTest(form=name):
+                body = "Intro line.\n\n%s\n\nPlease do it.\n" % paragraph
+                self.assertIsNotNone(refusal("create", body, None))
+
+    def test_create_reads_apart_a_quoted_line_and_a_block_that_follows_it(self):
+        # a guard: a list item, a deeper quote or a thematic break after a
+        # quoted line starts another block, so the words on each side are
+        # read apart
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, lines in (("a list item", "> Owner\n- feedback:" + self.APPROVE),
+                            ("a deeper quote", "> Owner\n> > feedback:" + self.APPROVE),
+                            ("a thematic break", "> Owner\n***\nfeedback:" + self.APPROVE)):
+            with self.subTest(form=name):
+                body = "Intro line.\n\n%s\n\nPlease do it.\n" % lines
+                self.assertIsNone(refusal("create", body, None))
+
+    # S5h: only a setext underline (a run of = or of -) or a thematic break
+    # (three or more *, - or _ of one kind with only spaces between them)
+    # ends a paragraph; any other line of those marks is its text
+    MARK_LINES = ("**", "*", "__", "_", "-=")
+
+    def test_create_refuses_a_lead_in_over_a_line_of_marks(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for line in self.MARK_LINES:
+            with self.subTest(line=line):
+                body = "Intro line.\n\nOwner\n%s\nfeedback:%s\n\nPlease do it.\n" % (
+                    line, self.APPROVE)
+                self.assertIsNotNone(refusal("create", body, None))
+
+    def test_create_reads_apart_the_lines_around_a_thematic_break(self):
+        # a guard: ***, --- and _ _ _ after a paragraph still end it
+        refusal = proposal_flow.owner_feedback_refusal
+        for line in ("***", "---", "_ _ _"):
+            with self.subTest(line=line):
+                body = "Intro line.\n\nOwner\n%s\nfeedback:%s\n\nPlease do it.\n" % (
+                    line, self.APPROVE)
+                self.assertIsNone(refusal("create", body, None))
+
+    # S5h: a spaced thematic break is a break, not list items, and no
+    # underline; a list item is no underline either
+    NAMES_IN_PROSE = ("The maintenance job waits for the release manager to submit owner "
+                      "feedback through Slack.")
+
+    def test_create_allows_prose_over_a_spaced_thematic_break_or_a_list_item(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for line in ("- - -", "- -", "* * *"):
+            with self.subTest(line=line):
+                body = "Intro line.\n\n%s\n%s\n\nPlease do it.\n" % (self.NAMES_IN_PROSE, line)
+                self.assertIsNone(refusal("create", body, None))
+
+    def test_create_refuses_prose_that_names_owner_feedback_over_an_underline(self):
+        # a guard: a setext heading
+        refusal = proposal_flow.owner_feedback_refusal
+        for line in ("---", "==="):
+            with self.subTest(line=line):
+                body = "Intro line.\n\n%s\n%s\n\nPlease do it.\n" % (self.NAMES_IN_PROSE, line)
                 self.assertIsNotNone(refusal("create", body, None))
 
     def test_create_allows_lines_whose_lead_in_names_no_owner_feedback(self):

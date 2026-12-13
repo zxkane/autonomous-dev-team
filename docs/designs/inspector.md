@@ -250,9 +250,17 @@ that bypasses review; the owner can add the label on GitHub directly.
   invisible characters, a blank Braille pattern) costs that reading
   nothing, and starts one only when it could open a lead-in (with a `#`
   run, a `*` or `_` run, or a tag or a comment) and is the last line of
-  that kind above the next words. A paragraph ends only at a line
-  that holds nothing but spaces and tabs after its container prefixes, as
-  on GitHub, so a line of invisible characters does not end it; the
+  that kind above the next words. Paragraphs are read as GitHub reads
+  them: a paragraph ends before a blank line (nothing but spaces and tabs
+  after its container prefixes), a thematic break (three or more `*`, `-`
+  or `_` of one kind, with only spaces and tabs between them, such as
+  `***` or `- - -`, also after a list marker), a setext underline under
+  it at its blockquote depth (a run of `=` or of `-` on a line without a
+  list marker), each as written and indented at most three spaces, an
+  ATX heading, a code fence's own line, a list item, or a line quoted
+  deeper than its first line. Any other line is its text: a line such
+  as `*`, `**`, `__` or `-=`, a line of invisible characters or no-break
+  spaces, and a line quoted less deeply (a lazy continuation line). The
   lines after a line whose text is empty (invisible characters, no-break
   spaces) are also read as a paragraph of their own, up to the next such
   line, as a reader who takes it for a blank line reads them.

@@ -190,8 +190,7 @@ _HASHES_RE = re.compile(r"#+")
 _HTML_HEADING_RE = re.compile(r"<h[1-6](?:\s[^<>]*)?>")
 _TAG_RE = re.compile(r"<[^<>]*>")
 _EMPHASIS_WRAP_RE = re.compile(r"([*_]{1,3})(.+)\1")
-_UNDERLINE_RE = re.compile(r"=+|-+")
-_RULE_RE = re.compile(r"[-=*_ ]+")  # an underline or a thematic break
+_UNDERLINE_RE = re.compile(r"=+|-+")  # a setext underline (_breaks)
 _FENCE_RE = re.compile(r"`{3,}[^`]*|~{3,}.*")  # a code fence's own line
 _ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")  # a backslash before ASCII punctuation
 _COMMENT_MARK_RE = re.compile(r"<!--|-->")
@@ -236,6 +235,8 @@ class _Line:
     quotes: int  # the blockquote markers among those prefixes
     listed: bool  # True when a list marker is among them
     blank: bool  # True when only spaces and tabs follow its container prefixes as written
+    rule: bool  # True when it is a thematic break as written (_breaks)
+    underline: bool  # True when it is a setext underline as written (_breaks)
 
 
 def _flat(line: str) -> str:
@@ -271,19 +272,55 @@ def _containers(line: str) -> Tuple[str, int, bool]:
     return line[pos:].strip(), quotes, listed
 
 
+def _breaks(written: str) -> Tuple[bool, bool, bool]:
+    """Whether the line `written` (tabs expanded) is blank, a thematic break
+    and a setext underline, as GitHub reads them:
+    - blank: only spaces after its container prefixes (_prefixes);
+    - a thematic break: three or more *, - or _ of one kind, with only
+      spaces between and after them and at most three before them, after
+      its blockquote markers or after a list marker, since a list item may
+      hold one; so `- - -` and `* * *` are breaks, not list markers;
+    - an underline: a run of = or of - after its container prefixes, none of
+      them a list marker, with at most three spaces before it and only
+      spaces after it.
+    It reads the prefixes once and the line from its end once, so it runs
+    in linear time."""
+    bounds, listed = [0], False  # where each container prefix ends
+    match = _CONTAINER_RE.match(written)
+    while match:
+        listed = listed or not match.group(1)
+        bounds.append(match.end())
+        match = _CONTAINER_RE.match(written, match.end())
+    rest = written[bounds[-1]:]
+    marks = rest.strip(" ")
+    underline = (not listed and _UNDERLINE_RE.fullmatch(marks) is not None
+                 and len(rest) - len(rest.lstrip(" ")) <= 3)
+    rule = False
+    if marks[-1:] in ("*", "-", "_"):
+        # A break starts at the first prefix end in the tail of the line that
+        # holds only that mark and spaces.
+        mark, start = marks[-1], len(written)
+        while start and written[start - 1] in (mark, " "):
+            start -= 1
+        at = next((bound for bound in bounds if bound >= start), None)
+        if at is not None:
+            tail = written[at:]
+            rule = len(tail) - len(tail.lstrip(" ")) <= 3 and tail.count(mark) >= 3
+    return not marks, rule, underline
+
+
 def _read_line(raw: str) -> _Line:
     """Read `raw` normalised (_flat, then _containers), and once more as
     GitHub shows it for `shown`: its character references decoded first
     (html.unescape, so &#101; is an e and &shy; a format character), then
     normalised with each backslash that escapes ASCII punctuation dropped.
-    It is blank, as on GitHub, only when nothing but spaces and tabs follows
-    its container prefixes as written: a line of format characters, Hangul
-    fillers or other spaces, whose `text` is empty, is not."""
+    Whether it is blank, a thematic break or an underline is read as
+    written, as on GitHub (_breaks): a line of format characters, Hangul
+    fillers or other spaces, whose `text` is empty, is not blank."""
     text, quotes, listed = _containers(_flat(raw))
     shown = _containers(_ESCAPE_RE.sub(r"\1", _flat(html.unescape(raw))))[0]
-    written = raw.expandtabs(4)
-    blank = not written[_prefixes(written)[0]:].strip(" ")
-    return _Line(raw, text, shown, quotes, listed, blank)
+    blank, rule, underline = _breaks(raw.expandtabs(4))
+    return _Line(raw, text, shown, quotes, listed, blank, rule, underline)
 
 
 def _east_asian(ch: str) -> bool:
@@ -517,18 +554,27 @@ def _owner_heading(text: str) -> bool:
 
 def _paragraph_starts(lines: List[_Line]) -> List[Optional[int]]:
     """For each line, the first line of its paragraph, or None for a line in
-    none: a blank line (_read_line: only spaces and tabs after its container
-    prefixes, as written), an ATX heading, an underline or thematic break, or
-    a code fence's own line. A list item or another blockquote depth starts a
-    new paragraph."""
+    none, as GitHub reads them. A line is in none when it is:
+    - blank, a thematic break, or an underline at the blockquote depth of
+      the paragraph it follows, each as written (_breaks): only spaces and
+      tabs after the container prefixes; three or more *, - or _ of one
+      kind with only spaces and tabs between them; a run of = or of -;
+    - an ATX heading or a code fence's own line.
+    Any other line is text, such as *, **, __ or -=, a line of invisible
+    characters or no-break spaces, or a run of = or of - that follows no
+    paragraph line at its depth. A text line continues the paragraph of the
+    line before it unless it is a list item or quoted deeper than that
+    paragraph's first line; one quoted less deeply continues it (a lazy
+    continuation line)."""
     starts: List[Optional[int]] = []
     for i, line in enumerate(lines):
-        if line.blank or (_ATX_RE.match(line.text) or _RULE_RE.fullmatch(line.text)
-                          or _FENCE_RE.fullmatch(line.text)):
+        first = starts[i - 1] if i else None
+        depth = None if first is None else lines[first].quotes
+        if (line.blank or line.rule or (line.underline and line.quotes == depth)
+                or _ATX_RE.match(line.text) or _FENCE_RE.fullmatch(line.text)):
             starts.append(None)
-        elif (i and starts[i - 1] is not None and not line.listed
-              and line.quotes == lines[i - 1].quotes):
-            starts.append(starts[i - 1])
+        elif first is not None and not line.listed and line.quotes <= depth:
+            starts.append(first)
         else:
             starts.append(i)
     return starts
@@ -630,13 +676,14 @@ def _paragraph_heading(lines: List[_Line], first: int, last: int) -> bool:
     """True when the lines `first` to `last`, as a paragraph, are an
     owner-feedback heading: read as one line (their line breaks as spaces)
     when there are several, or over an underline (the line after them a
-    run of = or of -), in either reading."""
+    setext underline at the blockquote depth of the first, _breaks), in
+    either reading."""
     paragraph = lines[first:last + 1]
     texts = {" ".join(each.text for each in paragraph),
              " ".join(each.shown for each in paragraph)}
-    under = lines[last + 1].text if last + 1 < len(lines) else ""
+    under = lines[last + 1] if last + 1 < len(lines) else None
     return bool((last > first and any(map(_owner_heading, texts)))
-                or (_UNDERLINE_RE.fullmatch(under)
+                or (under is not None and under.underline and under.quotes == lines[first].quotes
                     and any(_names_owner_feedback(view) for text in texts for view in _views(text))))
 
 
