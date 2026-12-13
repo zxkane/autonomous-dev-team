@@ -119,6 +119,50 @@ class KeyTests(unittest.TestCase):
         self.assertNotIn("Z9y8X7w6", reason)
 
 
+class OwnerFeedbackTests(unittest.TestCase):
+    """The owner's section of an issue body, which no draft may write."""
+
+    def test_owner_feedback_headings(self):
+        for line in ("## Owner feedback", "###### owner FEEDBACK", "## Owner feedback  ",
+                     "   ## Owner feedback", "## Owner feedback ##", "##\tOwner  feedback:",
+                     "### Owner feedback："):
+            with self.subTest(line=line):
+                self.assertEqual(len(proposal_flow.owner_feedback("Plan.\n%s\n- y\n" % line)), 1)
+        for line in ("# Owner feedback", "####### Owner feedback", "##Owner feedback",
+                     "    ## Owner feedback", "## Owner feedback notes", "Owner feedback"):
+            with self.subTest(line=line):
+                self.assertEqual(proposal_flow.owner_feedback("Plan.\n%s\n- y\n" % line), [])
+
+    def test_owner_feedback_section_runs_to_the_next_heading_of_its_level(self):
+        body = ("Plan.\n\n## Owner feedback\n- one\n\n### Details\n- two\n\n## Next\n- three\n"
+                "\n### Owner feedback\r\n- four\r\n#### Deeper\r\n- five\r\n### Last\r\n- six\n")
+        self.assertEqual(proposal_flow.owner_feedback(body), [
+            "## Owner feedback\n- one\n\n### Details\n- two",
+            "### Owner feedback\n- four\n#### Deeper\n- five"])
+
+    def test_create_body_with_owner_feedback_is_refused(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        self.assertIsNone(refusal("create", "Plan.\n\nOwner feedback is welcome.\n", None))
+        self.assertIsNotNone(refusal("create", "Plan.\n\n## owner feedback\n- go\n", None))
+
+    def test_update_and_rereview_keep_the_issues_owner_feedback(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        issue = "Old.\n\n## Owner feedback\n- shorter\n\n<!-- inspector-key: k -->\n"
+        for kind in ("update", "rereview"):
+            with self.subTest(kind=kind):
+                # the same section, with other line endings and whitespace around it
+                self.assertIsNone(refusal(
+                    kind, "New.\r\n\r\n## Owner feedback\r\n- shorter\r\n\r\n", issue))
+                for body in ("New.\n",  # dropped
+                             "New.\n\n## Owner feedback\n- longer\n",  # changed
+                             "New.\n\n## Owner feedback\n- shorter\n\nMore.\n",  # added under it
+                             "New.\n\n## Owner feedback\n- shorter\n\n## Owner feedback\n- go\n"):
+                    self.assertIsNotNone(refusal(kind, body, issue), body)
+                # an issue without the section: the draft adds none
+                self.assertIsNone(refusal(kind, "New.\n", "Old.\n"))
+                self.assertIsNotNone(refusal(kind, "New.\n\n## Owner feedback\n- go\n", "Old.\n"))
+
+
 class ReviewCommandTests(unittest.TestCase):
     def test_review_commands_quote_their_paths(self):
         one, two = proposal_flow.review_commands("/work/a dir/panel-0.json")

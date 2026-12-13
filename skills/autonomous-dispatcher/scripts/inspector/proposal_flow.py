@@ -171,6 +171,52 @@ def _normal(text: str) -> str:
     return text.replace("\r\n", "\n").strip()
 
 
+# A line that Markdown renders as an "Owner feedback" heading of level 2 to 6:
+# up to three spaces before it, any case, a colon, a closing run of # and
+# trailing spaces allowed. _HEADING_RE matches any heading line.
+_OWNER_FEEDBACK_RE = re.compile(
+    r" {0,3}(#{2,6})[ \t]+owner[ \t]+feedback[ \t]*[:：]?(?:[ \t]+#+)?[ \t]*", re.I)
+_HEADING_RE = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
+
+
+def owner_feedback(body: str) -> List[str]:
+    """The "Owner feedback" sections of `body`, in order. Each runs from its
+    heading to the next heading with as many # or fewer, or to the end, and
+    is given with \\r\\n line endings as \\n and no surrounding whitespace."""
+    sections: List[str] = []
+    current: Optional[List[str]] = None
+    level = 0
+    for line in body.replace("\r\n", "\n").split("\n"):
+        heading = _HEADING_RE.match(line)
+        if current is not None and heading and len(heading.group(1)) <= level:
+            sections.append("\n".join(current).strip())
+            current = None
+        if current is None:
+            match = _OWNER_FEEDBACK_RE.fullmatch(line)
+            if match:
+                current, level = [line], len(match.group(1))
+            continue
+        current.append(line)
+    if current is not None:
+        sections.append("\n".join(current).strip())
+    return sections
+
+
+def owner_feedback_refusal(kind: str, body: str, issue_body: Optional[str]) -> Optional[str]:
+    """Why a draft's `body` must not be written, for its "Owner feedback"
+    sections, or None. Only the owner writes such a section, and a rereview
+    takes its instructions from it, so a draft never adds, changes or drops
+    one: a create's body has none, and an update's or a rereview's has
+    exactly those of the issue it was given (`issue_body`, whose key line
+    does not count)."""
+    sections = owner_feedback(body)
+    if kind == "create":
+        return "the body has an Owner feedback heading" if sections else None
+    if sections != owner_feedback(review.strip_key(issue_body or "")):
+        return "the body does not keep the issue's Owner feedback as it was"
+    return None
+
+
 def _same_text(draft: review.Draft, snapshot: Tuple[str, str]) -> bool:
     """True when a rereview's draft is the issue it was given: the same title,
     and the same body once the key line is gone, both stripped."""
@@ -554,6 +600,11 @@ class ProposalRunner:
             if reason:
                 logger.warning("%s %s: %s; nothing written", action.kind, action.key, reason)
                 return self._failed(action, "check", self._fallback_title(action, snapshot))
+        reason = owner_feedback_refusal(action.kind, draft.body,
+                                        snapshot[1] if snapshot is not None else None)
+        if reason:
+            logger.warning("%s %s: %s; nothing written", action.kind, action.key, reason)
+            return self._failed(action, "check", self._fallback_title(action, snapshot))
         if action.kind == "update" and (
                 len(proposals.in_body(action.findings, draft.body)) < len(action.findings)):
             logger.warning("update %s: the draft leaves out a new advisory; nothing written",

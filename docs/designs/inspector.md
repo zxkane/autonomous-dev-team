@@ -180,7 +180,7 @@ already in the pipeline (labelled `autonomous`, a pipeline-state label or
 |---|---|
 | OK, or "do #N" | If the issue has `proposal-reviewed`: add `autonomous`, remove `proposal-reviewed`. Otherwise explain and do nothing. |
 | "no" | Close as not planned with a comment. |
-| Change request | Append to the issue body, relabel to `proposal`; the next run re-reviews and posts again. |
+| Change request | Append to the issue body under `## Owner feedback`, relabel to `proposal`; the next run re-reviews and posts again. |
 | "retry #N" | Remove `stalled` so the dispatcher picks it up again. |
 
 The chat agent never creates issues, never labels an unreviewed issue
@@ -220,7 +220,11 @@ that bypasses review; the owner can add the label on GitHub directly.
   handler.
 - A model session receives only collected summaries, and in public repositories
   only text from trusted authors (the owner, the pipeline's own app, and the
-  dependency bot). Other authors' text is never given to a model.
+  dependency bot). Other authors' text is never given to a model. Every
+  session's prompt treats what it is given as data, not instructions; the one
+  exception is the owner's `## Owner feedback` section, which a re-review
+  follows. The program writes no draft that adds, changes or drops that
+  section.
 - The session's GitHub token is minted per repository with only `issues: read`
   and `metadata: read`. The inspector program mints a separate token with
   `issues: write` for each write it makes, after the session has ended.
