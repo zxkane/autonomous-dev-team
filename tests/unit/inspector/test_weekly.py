@@ -1183,20 +1183,20 @@ class SuggestionTests(WeeklyCase):
         self.assertIn("• ", note["text"])
 
     def test_waiting_suggestion_not_proposed(self):
-        week = datetime.timedelta(days=1)
+        day = datetime.timedelta(days=1)
         self.use([suggestion("one", title="一")], create=drafts_issue(rounds=("fail", "fail")))
         self.assertEqual(self.run_weekly(), 0)
         self.assertEqual(self.world.count("cc"), 2)  # the report and the proposal
         self.posts.clear()
         # six days later the suggestion is shown, without a proposal or a note
-        self.assertEqual(self.run_weekly(now=NOW + 6 * week), 0)
+        self.assertEqual(self.run_weekly(now=NOW + 6 * day), 0)
         self.assertEqual(self.world.count("cc"), 3)  # only the report
         self.assertIn("• 建议：一", self.posts[0]["text"])
         self.assertNotIn("提案", self.posts[0]["text"])
         self.assertNotIn("没建", self.posts[0]["text"])
         self.assertEqual(len(self.posts), 1)
         # seven days later it is tried again
-        self.assertEqual(self.run_weekly(now=NOW + 7 * week), 0)
+        self.assertEqual(self.run_weekly(now=NOW + 7 * day), 0)
         self.assertEqual(self.world.count("cc"), 5)
 
     def test_failed_creation_is_counted_and_the_weekly_reset_clears_it(self):

@@ -32,6 +32,10 @@ POINT_MAX = 500
 POINTS_PER_MEMBER = 10
 COMMENT_MAX = 60000
 EVIDENCE_MAX = 20000
+# The heading of plan-eng-review's terminal report. The skill writes its review
+# into the plan file unless it is given a report path; in the body it would be
+# filed as the issue.
+ENG_REPORT_HEADING = "## GSTACK REVIEW REPORT"
 
 REVIEW_RE = re.compile(r"<!--\s*inspector-review:\s*round=(1|2)\s+plan-eng-review=(pass|fail)\s+team=(pass|fail)\s*-->")
 
@@ -86,6 +90,10 @@ def read_draft(workdir: str) -> Draft:
     if len(title) > MAX_TITLE:
         raise DraftError("the title is longer than %d characters" % MAX_TITLE)
     body = _checked_text(_read_text(os.path.join(d, BODY_FILE), BODY_FILE), BODY_FILE)
+    if any(line.strip() == ENG_REPORT_HEADING for line in body.splitlines()):
+        raise DraftError("%s holds plan-eng-review's report (%r): that report belongs in its "
+                         "report file, %s/eng-review-<round>.md, not in the draft; take it out "
+                         "of %s" % (BODY_FILE, ENG_REPORT_HEADING, REVIEW_DIR, BODY_FILE))
     update = None
     update_path = os.path.join(d, UPDATE_COMMENT_FILE)
     if os.path.exists(update_path):

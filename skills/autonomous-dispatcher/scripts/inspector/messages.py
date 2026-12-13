@@ -301,7 +301,9 @@ def stuck_at(title: str, stage: str) -> str:
 def review_note(title: str, *, created: bool, code: str, points: Sequence[str] = (),
                 **values) -> str:
     """The thread text for a draft that was not written: one line with the
-    reason, then up to POINTS_MAX review points."""
+    reason, then up to POINTS_MAX review points. The title and the points are
+    cleaned here; `values` fill the reason as they are, so they must be
+    program text (counts, stage names, dates), never text a model wrote."""
     reason = NOT_WRITTEN[code] % values
     lines = ["「%s」%s：%s" % (_clean_cut(title, TITLE_MAX), "没建" if created else "没改", reason)]
     lines += ["• " + _clean_cut(p, POINT_MAX) for p in points[:POINTS_MAX]]

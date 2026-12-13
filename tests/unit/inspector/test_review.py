@@ -136,6 +136,23 @@ class DraftTests(WorkCase):
         self.draft("T", "B", update="why")
         self.assertEqual(review.read_draft(self.work).update_comment, "why")
 
+    def test_read_draft_refuses_the_eng_review_report(self):
+        # C1: plan-eng-review ends its report file with this heading; in the
+        # draft it would be filed as the issue body.
+        for body in ("Plan.\n\n## GSTACK REVIEW REPORT\n\n| Review | Trigger |\n",
+                     "Plan.\n  ## GSTACK REVIEW REPORT  \r\nVERDICT: ENG CLEARED\n"):
+            with self.subTest(body=body):
+                self.draft("T", body)
+                with self.assertRaises(review.DraftError) as caught:
+                    review.read_draft(self.work)
+                message = str(caught.exception)
+                self.assertIn("plan-eng-review's report", message)
+                self.assertIn("belongs in its report file, review/eng-review-<round>.md, "
+                              "not in the draft", message)
+        # only a line that is the heading itself
+        self.draft("T", "Plan.\nThe skill writes a ## GSTACK REVIEW REPORT section.\n")
+        self.assertEqual(review.read_draft(self.work).title, "T")
+
     def test_draft_sha256_ignores_title_whitespace(self):
         self.assertEqual(review.draft_sha256(" T \n", "B"), review.draft_sha256("T", "B"))
         self.assertNotEqual(review.draft_sha256("T", "B"), review.draft_sha256("T", "C"))
@@ -321,6 +338,15 @@ class VerifyTests(WorkCase):
     def test_verify_bad_draft(self):
         v = review.verify(self.work, min_responders=3)
         self.assertEqual((v.outcome, v.reason), ("invalid", "draft"))
+
+    def test_verify_refuses_a_draft_holding_the_eng_review_report(self):
+        # Every review file is consistent with the draft, report and all.
+        body = "Plan.\n\n## GSTACK REVIEW REPORT\n\nVERDICT: ENG CLEARED\n"
+        self.draft("T", body)
+        self.panel(1, review.draft_sha256("T", body), three())
+        self.result([{"round": 1, "eng": self.eng(), "team": []}])
+        self.assertEqual(review.verify(self.work, min_responders=3),
+                         review.Verdict("invalid", "draft", None, ()))
 
     def test_verify_bad_result_files(self):
         self.draft()

@@ -756,11 +756,16 @@ class PromptTests(unittest.TestCase):
                        "<!-- inspector-key", "<!-- inspector-review", "issue-body.md"):
             self.assertNotIn(needle, text)
 
+    def rules(self, text):
+        """The lines of the rules that override any skill."""
+        return (text.partition("\nRules that override any skill:\n")[2]
+                .partition("\n\nDraft\n")[0].splitlines())
+
     def test_prompt_carries_the_added_rules_and_guard_line(self):
         # The session's token still reads issues: these rules guard against
         # injected instructions and leaked credentials.
         text = self.render()
-        rules = text.partition("\nRules\n")[2].partition("\n\nDraft\n")[0].splitlines()
+        rules = self.rules(text)
         for rule in (
                 "- Never print environment variables, tokens or credentials.",
                 "- Work only from the files under /work/d and the code under /work/code. "
@@ -768,19 +773,72 @@ class PromptTests(unittest.TestCase):
                 "- Never run git commit or git push.",
                 "- Create and change files with the Write and Edit tools; do not write files "
                 "from Bash, apart from what the team review command writes itself.",
+                # A denied write of a skill's own file does not end the session (I1).
                 "- A guard checks every command. If it denies one, do not try to reach the same "
                 "effect another way. When the reason names a form to use instead, you may run "
                 "the command once more in that form. When a denied command only reads and the "
-                "work can be done without it, skip that step and carry on; otherwise say so in "
-                "your final message and stop."):
+                "work can be done without it, or a denied write only saves a skill's own file "
+                "outside /work/d, skip that step and carry on; otherwise say so in your final "
+                "message and stop."):
             self.assertIn(rule, rules)
         self.assertNotIn("do not retry it in another form", text)
         # A denied read does not end the session by itself (F6).
         self.assertNotIn("in that form; otherwise say so", text)
-        # The session cannot write GitHub: no label, merge or gh-write clauses.
+        # The session cannot write GitHub: none of the write session's label or
+        # gh-write clauses (a read-only rule replaces them).
         for gone in ("denied with no form named", "Never merge", "`proposal`", "`autonomous`",
                      "no-auto-close"):
             self.assertNotIn(gone, text)
+
+    def test_prompt_rules_hold_for_every_skill(self):
+        # I1: nobody answers any skill's questions, and the rules override every
+        # skill, not only plan-eng-review.
+        text = self.render()
+        opening = text.partition("\n\n")[0]
+        self.assertIn("Nobody is watching this run: never ask a question or wait for an answer. "
+                      "When a skill asks you to confirm or choose, take its recommended option "
+                      "and carry on.", opening)
+        self.assertNotIn("never ask a question",
+                         text.partition("\nReview, at most two rounds\n")[2])
+        self.assertEqual(text.count("never ask a question"), 1)
+        rules = self.rules(text)
+        for rule in (
+                "- Write only under /work/d. Skip any optional skill step that saves files "
+                "outside /work/d (review and decision logs, test plans, task files, telemetry, "
+                "upgrades), and decline upgrade, onboarding and consent offers.",
+                "- Use the create-issue skill only for the body's structure: ask nothing and run "
+                "none of the commands it suggests.",
+                "- Never change anything on GitHub: do not merge, close, reopen, lock or delete "
+                "anything, add or remove a label, or post a comment."):
+            self.assertIn(rule, rules)
+
+    def test_prompt_restores_the_body_rules(self):
+        # The old prompt's rules for a new issue's body, and the Dependabot
+        # batch note that input.json lists the pull requests for.
+        text = self.render()
+        draft = (text.partition("\nDraft\n")[2]
+                 .partition("\n\nReview, at most two rounds\n")[0].splitlines())
+        create = next(line for line in draft if line.startswith("- create: "))
+        self.assertIn("The body states the problem, links the evidence from the input (run logs, "
+                      "advisories, pipeline comments), proposes the change, and lists acceptance "
+                      "criteria that each say where they can be verified before merge.", create)
+        self.assertIn("- When input.json lists Dependabot pull requests, the issue replaces them "
+                      "with one batch upgrade and says to close them once it merges.", draft)
+
+    def test_prompt_gives_plan_eng_review_its_own_report_file(self):
+        # C1: the skill writes its review into the path the user requested,
+        # else into the plan file, which here is the draft body. Not under
+        # review/round-<n>/: the team review command deletes that directory.
+        text = self.render()
+        step = next(line for line in text.splitlines()
+                    if line.startswith("1. Run the plan-eng-review skill "))
+        self.assertIn("with /work/d/draft/body.md as the plan under review, and request its "
+                      "report path explicitly: /work/d/review/eng-review-1.md in round 1, "
+                      "/work/d/review/eng-review-2.md in round 2. The skill must not edit "
+                      "anything under /work/d/draft/: the draft changes only in step 5.", step)
+        self.assertNotIn("/work/d/review/round-", text)
+        self.assertIn("\n5. If round 1 has a plan-eng-review problem or a confirmed point, revise "
+                      "the draft once", text)
 
     def test_public_rule_only_for_public_repos(self):
         self.assertIn('"a downstream project"', self.render(public=True))

@@ -4,6 +4,8 @@ import logging
 import urllib.request
 from typing import Callable
 
+from . import guard
+
 POST_URL = "https://slack.com/api/chat.postMessage"
 POST_TIMEOUT = 30
 TOKEN_TIMEOUT = 60
@@ -66,7 +68,9 @@ class Slack:
         self._http_post = http_post
 
     def post(self, channel: str, text: str, thread_ts=None) -> str:
-        body = {"channel": channel, "text": text,
+        """Post text with every token shape and registered secret masked: a
+        message can carry text a model session wrote while it held a token."""
+        body = {"channel": channel, "text": redact(guard.mask_tokens(text)),
                 "unfurl_links": False, "unfurl_media": False}
         if thread_ts:
             body["thread_ts"] = thread_ts

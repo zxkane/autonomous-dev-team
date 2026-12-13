@@ -93,7 +93,8 @@ class Outcome:
     sessions: int = 0
     # action key -> what the root line says about a draft that was not filed
     root_notes: Dict[str, str] = dataclasses.field(default_factory=dict)
-    # (issue ref, or None for a new issue; text) per draft that was not written
+    # (issue ref, or None for a new issue; text) per draft that was not written.
+    # The text is messages.review_note's, already escaped for Slack: post it as it is.
     thread_notes: List[Tuple[Optional[str], str]] = dataclasses.field(default_factory=list)
 
 
@@ -343,11 +344,10 @@ class ProposalRunner:
         nothing and say why. A create's or an update's findings are reported
         whatever happened, unless they are held."""
         verdict = review.verify(workdir, min_responders=self.cfg.review.min_responders)
-        held = False
         if verdict.outcome == "pass":
             held = self._write(action, verdict, token, snapshot, public)
         else:
-            self._not_passed(action, verdict, snapshot)
+            held = self._not_passed(action, verdict, snapshot)
         if action.kind in ("create", "update") and not held:
             self.outcome.acted.extend(action.findings)
 
@@ -366,8 +366,35 @@ class ProposalRunner:
                                           messages.review_note(title, created=created, code=code,
                                                                points=points, **values)))
 
-    def _failed(self, action: proposals.Action, code: str, title: str, **values) -> None:
-        """Nothing (more) is written: count a failed attempt and say why."""
+    def _left_alone(self, action: proposals.Action) -> bool:
+        """For an update or a rereview that writes nothing: True when its
+        issue, read once more, is no longer the inspector's. That is closed or
+        in the pipeline, or for an update a state begin_update would hold (its
+        findings are then held). Nothing is then recorded or reported. A read
+        error is a warning and gives False."""
+        if action.kind not in ("update", "rereview"):
+            return False
+        try:
+            st = self.gh.issue_status(action.repo, action.issue_no)
+        except GhError as exc:
+            logger.warning("cannot read %s again: %s", self._ref(action), error_text(exc))
+            return False
+        if action.kind == "update" and (st.state != "OPEN" or proposals._holds(st.labels)):
+            logger.info("%s is no longer open for an update; held", action.key)
+            self.outcome.held.update(f.key for f in action.findings)
+            return True
+        if action.kind == "rereview" and proposals._hands_off(st):
+            logger.info("%s left the proposal flow during its re-review; left alone",
+                        self._ref(action))
+            return True
+        return False
+
+    def _failed(self, action: proposals.Action, code: str, title: str, **values) -> bool:
+        """Nothing (more) is written: count a failed attempt and say why.
+        Returns True, with nothing counted or said, when the issue of an update
+        or a rereview is no longer the inspector's (see _left_alone)."""
+        if self._left_alone(action):
+            return True
         out = self.outcome
         stuck = proposals.record_failure(self.state, action.key, self.cfg.limits.retry_limit)
         if action.kind == "rereview":
@@ -376,29 +403,33 @@ class ProposalRunner:
         else:
             out.states[action.key] = "%s-%s" % (action.kind, "stuck" if stuck else "retry")
         self._note(action, title, code, **values)
+        return False
 
     def _not_passed(self, action: proposals.Action, verdict: review.Verdict,
-                    snapshot: Optional[Tuple[str, str]]) -> None:
+                    snapshot: Optional[Tuple[str, str]]) -> bool:
+        """Say why nothing is written. Returns True when the issue turned out
+        to be no longer the inspector's (see _left_alone)."""
         if verdict.outcome == "fail":
-            self._review_failed(action, verdict)
-            return
+            return self._review_failed(action, verdict)
         title = (verdict.draft.title if verdict.draft is not None
                  else self._fallback_title(action, snapshot))
         if verdict.outcome == "unavailable":
             panel = verdict.rounds[-1].panel
             logger.warning("%s %s: the review panel had %d of %d answers needed; nothing written",
                            action.kind, action.key, panel.responded, panel.min_responders)
-            self._failed(action, "unavailable", title, responded=panel.responded,
-                         needed=panel.min_responders)
-        else:
-            logger.warning("%s %s: the review files are not usable (%s); nothing written",
-                           action.kind, action.key, verdict.reason)
-            self._failed(action, "invalid", title)
+            return self._failed(action, "unavailable", title, responded=panel.responded,
+                                needed=panel.min_responders)
+        logger.warning("%s %s: the review files are not usable (%s); nothing written",
+                       action.kind, action.key, verdict.reason)
+        return self._failed(action, "invalid", title)
 
-    def _review_failed(self, action: proposals.Action, verdict: review.Verdict) -> None:
+    def _review_failed(self, action: proposals.Action, verdict: review.Verdict) -> bool:
         """The draft did not pass: write nothing, remember the evidence it
         covered (review_waiting holds the key until it is worth another try)
-        and say where it stuck, with the points of its last round."""
+        and say where it stuck, with the points of its last round. Returns
+        True, with nothing remembered or said, as _failed does."""
+        if self._left_alone(action):
+            return True
         out, cfg = self.outcome, self.cfg
         last = verdict.rounds[-1]
         cve = action.key.startswith(proposals.CVE_PREFIX)
@@ -423,12 +454,14 @@ class ProposalRunner:
         logger.info("%s %s: the draft did not pass its review (%s); nothing written",
                     action.kind, action.key, stage)
         self._note(action, title, code, points=points, stage=stage, retry=retry)
+        return False
 
     def _write(self, action: proposals.Action, verdict: review.Verdict, token: str,
                snapshot: Optional[Tuple[str, str]], public: bool) -> bool:
         """File a draft that passed its review. Every text is checked before
         anything is written, and the write token is minted only then. Returns
-        True when the update's issue turned out to be held."""
+        True when the issue turned out to be no longer the inspector's (an
+        update's findings are then held)."""
         cfg, draft = self.cfg, verdict.draft
         unchanged = action.kind == "rereview" and _same_text(draft, snapshot)
         texts = [] if unchanged else [("the title", draft.title), ("the body", draft.body)]
@@ -436,8 +469,7 @@ class ProposalRunner:
             if draft.update_comment is None:
                 logger.warning("update %s: the draft has no update comment; nothing written",
                                action.key)
-                self._failed(action, "invalid", draft.title)
-                return False
+                return self._failed(action, "invalid", draft.title)
             texts.append(("the update comment", draft.update_comment))
         total = len(verdict.rounds)
         comments = [review.comment_body(rnd, total) for rnd in verdict.rounds]
@@ -449,14 +481,12 @@ class ProposalRunner:
                                       deny_patterns=deny, secrets=[token])
             if reason:
                 logger.warning("%s %s: %s; nothing written", action.kind, action.key, reason)
-                self._failed(action, "check", self._fallback_title(action, snapshot))
-                return False
+                return self._failed(action, "check", self._fallback_title(action, snapshot))
         if action.kind == "update" and (
                 len(proposals.in_body(action.findings, draft.body)) < len(action.findings)):
             logger.warning("update %s: the draft leaves out a new advisory; nothing written",
                            action.key)
-            self._failed(action, "advisories", draft.title)
-            return False
+            return self._failed(action, "advisories", draft.title)
         try:
             write_token = session.mint_token(self.deps.runner, cfg.session_app, action.repo,
                                              session.TOKEN_PERMISSIONS)
@@ -560,8 +590,7 @@ class ProposalRunner:
             # An edit without its new marker is reviewed again later; an issue
             # left as it was gets proposal-reviewed back when its review covers it.
             self._apply_review(repo, n)
-            self._failed(action, failure, draft.title)
-            return False
+            return self._failed(action, failure, draft.title)
         proposals.record_updated(self.state, action, self._ref(action))
         proposals.record_reviewed(self.state, action.key)
         out.updated += 1

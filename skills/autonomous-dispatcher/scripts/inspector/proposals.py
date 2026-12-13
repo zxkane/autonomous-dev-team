@@ -343,9 +343,10 @@ def apply_review(gh, repo: str, n: int, app_login: str) -> str:
 
 
 def begin_update(gh, repo: str, n: int) -> bool:
-    """Right before an update session: False when the issue is closed or in a
-    state plan_actions would hold; otherwise make sure it carries `proposal`,
-    not `proposal-reviewed`, so no label claims a review the new body lacks."""
+    """Right before the program writes an update whose draft passed its
+    review: False when the issue is closed or in a state plan_actions would
+    hold; otherwise make sure it carries `proposal`, not `proposal-reviewed`,
+    so no label claims a review the new body lacks."""
     st = gh.issue_status(repo, n)
     if st.state != "OPEN" or _holds(st.labels):
         return False

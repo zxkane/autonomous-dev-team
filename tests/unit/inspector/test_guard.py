@@ -611,7 +611,9 @@ class GhWriteTests(GuardCase):
                 self.check([("gh issue comment 5 -R o/pub --body-file %s" % b, True)])
 
     def test_inspector_markers_pass(self):
-        # Sessions must write these two (P7).
+        # The dispatcher never reads these two, so the guard does not reserve
+        # them (P7). Only the program writes them; check_post refuses them in
+        # model text (test_check_post).
         for text in ("Problem.\n<!-- inspector-key: ci:o/pub:CI -->\n",
                      "Advisories.\n<!-- inspector-key: cveissue:o/pub -->\n",
                      "Brief.\n<!-- inspector-key: suggestion:o/pub:speed-up-ci -->\n",
@@ -2815,7 +2817,8 @@ class ReadOnlySessionTests(GuardCase):
         self.assertTrue(post("about secretproj"))
         self.assertIsNone(post("about secretproj", repo="o/priv", public=False))
         self.assertIsNone(post("clean text"))
-        self.assertIsNone(post("clean text", secrets=("", "  ")))
+        # An empty or blank secret is no secret: the text holds both, and passes.
+        self.assertIsNone(post("clean  text", secrets=("", "  ")))
         reason = post("has hunter2 inside", secrets=("hunter2",))
         self.assertNotIn("hunter2", reason)
 
