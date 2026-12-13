@@ -238,12 +238,19 @@ that bypasses review; the owner can add the label on GitHub directly.
   HTML, a bold line or a short label line), a line of at most six words, or
   a line that starts with a bold, italic or HTML span (an HTML span runs
   to the first closing tag after its text; spans are read with the word
-  after them), a `#` run or a label (the words before a punctuation mark
-  or a symbol in its first six words, other than an apostrophe or a
-  hyphen or dash between two letters, so code spans, links and
-  strikethroughs count too) whose letters, run together, hold owner and
-  feedback. Such a lead-in may also start on a later line of a paragraph,
-  read with as many of the lines after it as its first six words need.
+  after them), a `#` run or a label (the words before a punctuation mark,
+  a symbol or a letter that looks like a colon, a bar or an exclamation
+  mark, such as U+02D0 or U+01C0, in its first six words, other than an
+  apostrophe or a hyphen (`-`, U+2010 or U+2011) between two letters, so
+  code spans, links, strikethroughs and every other dash count too) whose
+  letters, run together, hold owner and feedback. Such a lead-in may also
+  start on a later line of a paragraph, read with the lines after it
+  until they hold seven words. A line without words (empty tags,
+  invisible characters, a blank Braille pattern) costs that reading
+  nothing, and starts one only when it could open a lead-in and is the
+  last such line above the next words. A paragraph ends only at a line
+  that holds nothing but spaces and tabs after its container prefixes, as
+  on GitHub, so a line of invisible characters does not end it.
   Each line and each paragraph is read twice, as written and as GitHub
   shows it (character references and backslash escapes decoded, a
   comment's words counted, its markers read as spaces and a quote or list

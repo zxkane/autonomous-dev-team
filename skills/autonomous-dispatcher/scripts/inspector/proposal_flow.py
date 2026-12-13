@@ -202,6 +202,14 @@ _SPAN_START_RE = re.compile(r"(\*{1,3}|_{1,3})|<[^\W\d_]")
 _SPACES_RE = re.compile(r" *")
 _WORD_RE = re.compile(r"\S+")
 _APOSTROPHES = "'\N{RIGHT SINGLE QUOTATION MARK}"
+_HYPHENS = "-\N{HYPHEN}\N{NON-BREAKING HYPHEN}"  # the dashes that may join two letters
+# Characters that look like a colon, a bar or an exclamation mark, letters
+# among them: each is always a separator.
+_LOOK_ALIKES = frozenset(
+    "\N{RATIO}\N{MODIFIER LETTER COLON}\N{MODIFIER LETTER TRIANGULAR COLON}"
+    "\N{MODIFIER LETTER RAISED COLON}\N{ARMENIAN FULL STOP}\N{HEBREW PUNCTUATION SOF PASUQ}"
+    "\N{TWO DOT PUNCTUATION}\N{MODIFIER LETTER HALF TRIANGULAR COLON}"
+    "\N{LISU LETTER TONE MYA JEU}\N{LATIN LETTER DENTAL CLICK}\N{LATIN LETTER RETROFLEX CLICK}")
 _OWNER_RE, _FEEDBACK_RE = (re.compile(r"\?*".join("[%s?]" % ch for ch in word))
                            for word in ("owner", "feedback"))
 _FILLERS = frozenset("\N{HANGUL CHOSEONG FILLER}\N{HANGUL JUNGSEONG FILLER}"
@@ -218,6 +226,7 @@ class _Line:
     shown: str  # the same as GitHub shows it, the second reading for owner-feedback headings
     quotes: int  # the blockquote markers among those prefixes
     listed: bool  # True when a list marker is among them
+    blank: bool  # True when only spaces and tabs follow its container prefixes as written
 
 
 def _flat(line: str) -> str:
@@ -228,13 +237,10 @@ def _flat(line: str) -> str:
                    if unicodedata.category(ch) != "Cf" and ch not in _FILLERS)
 
 
-def _containers(line: str) -> Tuple[str, int, bool]:
-    """`line` with a tab as the spaces to the next multiple of four, every
-    other whitespace character as a space and casefolded, less its leading
-    spaces, blockquote markers and list markers and its surrounding spaces;
-    with the number of blockquote markers and whether a list marker is
-    among them."""
-    line = re.sub(r"\s", " ", line.expandtabs(4)).casefold()
+def _prefixes(line: str) -> Tuple[int, int, bool]:
+    """Where the text of `line` starts after its leading spaces, blockquote
+    markers and list markers; with the number of blockquote markers and
+    whether a list marker is among them."""
     quotes, listed, pos = 0, False, 0
     match = _CONTAINER_RE.match(line)
     while match:
@@ -242,6 +248,17 @@ def _containers(line: str) -> Tuple[str, int, bool]:
         listed = listed or not match.group(1)
         pos = match.end()
         match = _CONTAINER_RE.match(line, pos)
+    return pos, quotes, listed
+
+
+def _containers(line: str) -> Tuple[str, int, bool]:
+    """`line` with a tab as the spaces to the next multiple of four, every
+    other whitespace character as a space and casefolded, less its leading
+    spaces, blockquote markers and list markers (_prefixes) and its
+    surrounding spaces; with the number of blockquote markers and whether a
+    list marker is among them."""
+    line = re.sub(r"\s", " ", line.expandtabs(4)).casefold()
+    pos, quotes, listed = _prefixes(line)
     return line[pos:].strip(), quotes, listed
 
 
@@ -249,10 +266,15 @@ def _read_line(raw: str) -> _Line:
     """Read `raw` normalised (_flat, then _containers), and once more as
     GitHub shows it for `shown`: its character references decoded first
     (html.unescape, so &#101; is an e and &shy; a format character), then
-    normalised with each backslash that escapes ASCII punctuation dropped."""
+    normalised with each backslash that escapes ASCII punctuation dropped.
+    It is blank, as on GitHub, only when nothing but spaces and tabs follows
+    its container prefixes as written: a line of format characters, Hangul
+    fillers or other spaces, whose `text` is empty, is not."""
     text, quotes, listed = _containers(_flat(raw))
     shown = _containers(_ESCAPE_RE.sub(r"\1", _flat(html.unescape(raw))))[0]
-    return _Line(raw, text, shown, quotes, listed)
+    written = raw.expandtabs(4)
+    blank = not written[_prefixes(written)[0]:].strip(" ")
+    return _Line(raw, text, shown, quotes, listed, blank)
 
 
 def _letters(text: str) -> str:
@@ -393,13 +415,16 @@ def _span_text(text: str) -> str:
 
 def _separator(text: str, i: int) -> bool:
     """True when text[i] is a separator: a punctuation mark or a symbol
-    (Unicode category P or S), but not an apostrophe, nor a hyphen or a
-    dash (Pd) between two letters."""
+    (Unicode category P or S), but not an apostrophe, nor a hyphen
+    (_HYPHENS) between two letters; any other dash separates, also between
+    two letters. A character that looks like a colon, a bar or an
+    exclamation mark (_LOOK_ALIKES) separates too, a letter among them."""
     ch = text[i]
-    category = unicodedata.category(ch)
-    if category[0] not in "PS" or ch in _APOSTROPHES:
+    if ch in _LOOK_ALIKES:
+        return True
+    if unicodedata.category(ch)[0] not in "PS" or ch in _APOSTROPHES:
         return False
-    return not (category == "Pd" and 0 < i < len(text) - 1
+    return not (ch in _HYPHENS and 0 < i < len(text) - 1
                 and text[i - 1].isalpha() and text[i + 1].isalpha())
 
 
@@ -476,13 +501,14 @@ def _owner_heading(text: str) -> bool:
 
 def _paragraph_starts(lines: List[_Line]) -> List[Optional[int]]:
     """For each line, the first line of its paragraph, or None for a line in
-    none: a blank line, an ATX heading, an underline or thematic break, or a
-    code fence's own line. A list item or another blockquote depth starts a
+    none: a blank line (_read_line: only spaces and tabs after its container
+    prefixes, as written), an ATX heading, an underline or thematic break, or
+    a code fence's own line. A list item or another blockquote depth starts a
     new paragraph."""
     starts: List[Optional[int]] = []
     for i, line in enumerate(lines):
-        if not line.text or (_ATX_RE.match(line.text) or _RULE_RE.fullmatch(line.text)
-                             or _FENCE_RE.fullmatch(line.text)):
+        if line.blank or (_ATX_RE.match(line.text) or _RULE_RE.fullmatch(line.text)
+                          or _FENCE_RE.fullmatch(line.text)):
             starts.append(None)
         elif (i and starts[i - 1] is not None and not line.listed
               and line.quotes == lines[i - 1].quotes):
@@ -497,21 +523,56 @@ def _count_words(text: str) -> int:
     return sum(1 for word in text.split() if any(ch.isalnum() for ch in word))
 
 
-def _windows(lines: List[_Line], counts: List[Tuple[int, int]], i: int, last: int) -> Set[str]:
-    """Line i of a paragraph whose last line is `last`, joined with as many
-    of the paragraph's following lines as its first six words need, at most
-    seven, once as written and once as GitHub shows it (`counts` holds each
-    line's words in both readings). A reading that needs no following line
-    is left out: the line is read alone already."""
-    texts: Set[str] = set()
+def _window_words(text: str) -> int:
+    """The words of `text` (_count_words) as a window counts them: without
+    its tags and emphasis markers (_bares), so a line of empty tags adds
+    none."""
+    return _count_words(_bares(text)[0])
+
+
+def _may_open(text: str) -> bool:
+    """True when a line without words (_window_words) may still open a
+    lead-in: either view of it (_views) starts with #, *, _ or <, or it
+    holds a letter or a digit (in a tag or a comment)."""
+    return (any(view.startswith(("#", "*", "_", "<")) for view in _views(text))
+            or any(ch.isalnum() for ch in text))
+
+
+def _paragraph_windows(lines: List[_Line], words: List[Tuple[int, int]], first: int,
+                       last: int) -> Dict[int, Set[str]]:
+    """The windows of the paragraph from line `first` to line `last`, by
+    the later line each starts at: that line joined with the lines after it
+    until they hold seven words, once as written and once as GitHub shows
+    it (`words` holds each line's _window_words in both readings). A line
+    that adds no words costs nothing. Such a line starts a window only when
+    it may open a lead-in (_may_open) and no line between it and the next
+    line with words may, so a run of such lines is joined only into the
+    windows that reach it. A window with no line after its first is left
+    out: that line is read alone already. In each reading the end line
+    only moves down as the start line does (a two-pointer), and each line
+    is joined into at most fourteen windows: seven that start at a line
+    with words and seven that start above one."""
+    windows: Dict[int, Set[str]] = {}
     for k, name in enumerate(("text", "shown")):
-        j, words = i, counts[i][k]
-        while words < 7 and j < last and j - i < 7:
-            j += 1
-            words += counts[j][k]
-        if j > i:
-            texts.add(" ".join(getattr(line, name) for line in lines[i:j + 1]))
-    return texts
+        end, total = first, words[first][k]  # total: the words of lines i to end
+        opener: Optional[int] = None  # the last line since the last words that may open
+        for i in range(first + 1, last + 1):
+            total -= words[i - 1][k]
+            if end < i:
+                end, total = i, words[i][k]
+            while total < 7 and end < last:
+                end += 1
+                total += words[end][k]
+            if not words[i][k]:
+                if _may_open(getattr(lines[i], name)):
+                    opener = i
+                continue
+            for start in (i, opener):
+                if start is not None and end > start:
+                    windows.setdefault(start, set()).add(
+                        " ".join(getattr(line, name) for line in lines[start:end + 1]))
+            opener = None
+    return windows
 
 
 def _owner_start(lines: List[_Line], starts: List[Optional[int]]) -> Optional[int]:
@@ -522,29 +583,35 @@ def _owner_start(lines: List[_Line], starts: List[Optional[int]]) -> Optional[in
     - a paragraph read as one line (its line breaks as spaces), or a
       paragraph over an underline, starting at the paragraph's first line;
     - a lead-in (_lead_in) that starts at a later line of a paragraph, read
-      with the lines after it that its first six words need (_windows).
+      with the lines after it until they hold seven words
+      (_paragraph_windows).
     Each is read twice, as written (`text`) and as GitHub shows it
-    (`shown`), and is a heading when either reading is one. Every line is
-    read at most eight times, so this stays linear."""
+    (`shown`), and is a heading when either reading is one. A window's text
+    is read once, and each line is joined into at most fourteen windows in
+    each reading, so this stays linear."""
     ends: Dict[int, int] = {}
     for i in range(len(lines) - 1, -1, -1):
         if starts[i] is not None:
             ends.setdefault(starts[i], i)
-    counts = [(_count_words(line.text), _count_words(line.shown)) for line in lines]
+    words = [(_window_words(line.text), _window_words(line.shown)) for line in lines]
+    windows: Dict[int, Set[str]] = {}
+    read: Set[str] = set()  # the window texts read so far, none a heading
     for i, line in enumerate(lines):
         parts = line.raw.splitlines()
         reads = [line] + ([_read_line(part) for part in parts] if len(parts) > 1 else [])
-        if any(_owner_heading(text) for read in reads for text in {read.text, read.shown}):
+        if any(_owner_heading(text) for each in reads for text in {each.text, each.shown}):
             return i
         first = starts[i]
         if first is None:
             continue
         last = ends[first]
         if first != i:
-            if any(_lead_in(view) for text in _windows(lines, counts, i, last)
-                   for view in _views(text)):
+            texts = windows.get(i, set()) - read
+            if any(_lead_in(view) for text in texts for view in _views(text)):
                 return i
+            read |= texts
             continue
+        windows = _paragraph_windows(lines, words, i, last)
         paragraph = lines[i:last + 1]
         texts = {" ".join(each.text for each in paragraph),
                  " ".join(each.shown for each in paragraph)}
