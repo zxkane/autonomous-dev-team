@@ -8,19 +8,42 @@ import os
 import unittest
 from unittest import mock
 
-from inspector import cli, daily, proposal_flow, proposals, slack
+from inspector import cli, daily, proposal_flow, proposals, session, slack
 from inspector.model import Finding, Limits
-from inspector.runner import Deps
+from inspector.runner import Deps, Result
 from inspector.state import Record, State, StateStore
-from world import (ALPHA, BETA, GH_TOKEN, HERE, NOW, PASS2, PIPELINE, PRIVATE_PATTERNS, SLACK_TOKEN,
-                   JobCase, bot_comment, ci_run, creates_issue, owner_comment, stalled_issue,
-                   status)
+from world import (ALPHA, BETA, BOT, DRAFT_TITLE, GH_TOKEN, HERE, HOST, NOW, PASS2, PIPELINE,
+                   PRIVATE_PATTERNS, SLACK_TOKEN, JobCase, bot_comment, ci_run, drafts_issue,
+                   owner_comment, stalled_issue, status)
+
+CI_KEY = "ci:%s:CI" % ALPHA
+CI_TITLE = "CI failing on main: CI"  # the title of a CI finding for workflow CI
+# the root line of a failing CI run, up to its proposal suffix
+ALPHA_CI = "• alpha main 上「CI」失败（<https://github.com/%s/actions/runs/1|运行记录>）" % ALPHA
+BETA_CI = "• beta main 上「CI」失败（<https://github.com/%s/actions/runs/1|运行记录>）" % BETA
 
 
 class DailyCase(JobCase):
     def run_daily(self, now=NOW, dry_run=False, cfg=None):
         deps = Deps(self.world, self.http_post, lambda: now)
         return daily.run_daily(cfg or self.cfg, deps, now, dry_run)
+
+    def run_outcome(self, now=NOW, cfg=None):
+        """Run the daily job (it must succeed) and return its proposal Outcome."""
+        made = []
+
+        def make():
+            made.append(proposal_flow.Outcome())
+            return made[-1]
+
+        with mock.patch.object(daily, "Outcome", side_effect=make):
+            self.assertEqual(self.run_daily(now=now, cfg=cfg), 0)
+        self.assertEqual(len(made), 1)
+        return made[0]
+
+    def notes(self, out):
+        """The texts of the outcome's thread notes."""
+        return [text for _, text in out.thread_notes]
 
 
 def two_advisories():
@@ -86,7 +109,7 @@ class BasicRunTests(DailyCase):
 
     def test_ci_failure_in_one_stage_does_not_resolve_its_findings(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
-        self.world.on_session = creates_issue()
+        self.world.on_session = drafts_issue()
         self.run_daily()
         self.world.runs[ALPHA] = []
         self.world.fail.add((ALPHA, "run list"))
@@ -121,7 +144,7 @@ class BasicRunTests(DailyCase):
     def test_dry_run_writes_nothing(self):
         self.world.issues[ALPHA] = [stalled_issue(ALPHA)]
         self.world.runs[BETA] = [ci_run(BETA)]
-        self.world.on_session = creates_issue()
+        self.world.on_session = drafts_issue()
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(self.run_daily(dry_run=True), 0)
@@ -198,7 +221,7 @@ class CollectionTests(DailyCase):
     def test_medium_advisories_are_saved_for_the_weekly_report(self):
         with open(os.path.join(HERE, "fixtures", "osv.json"), encoding="utf-8") as fh:
             self.world.osv_reports["alpha"] = json.load(fh)
-        self.world.on_session = creates_issue()
+        self.world.on_session = drafts_issue()
         self.run_daily()
         with open(self.path("osv/alpha.json"), encoding="utf-8") as fh:
             saved = json.load(fh)
@@ -211,15 +234,15 @@ class ProposalTests(DailyCase):
     def test_create_runs_one_guarded_session_and_links_the_proposal(self):
         self.cfg = self.make_cfg(extra_write_dirs=[os.path.join(self.tmp, "extra")])
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
-        self.world.on_session = creates_issue()
+        self.world.on_session = drafts_issue()
         self.assertEqual(self.run_daily(), 0)
         self.assertEqual(len(self.world.sessions), 1)
         sess = self.world.sessions[0]
-        self.assertEqual(sess["env"]["GH_TOKEN"], GH_TOKEN)
+        self.assertTrue(sess["env"].get("GH_TOKEN") == GH_TOKEN, "the session gets the first token")
         self.assertEqual(sess["guard"], {
             "write_dirs": [sess["cwd"], os.path.join(self.tmp, "extra")],
-            "write_repos": [ALPHA], "public_repos": [BETA, PIPELINE],
-            "deny_patterns": PRIVATE_PATTERNS, "allowed_labels": ["proposal"],
+            "write_repos": [], "public_repos": [BETA, PIPELINE],
+            "deny_patterns": PRIVATE_PATTERNS, "allowed_labels": [],
             "dry_run": False})
         self.assertEqual(sess["input"]["repo"], ALPHA)
         self.assertEqual(sess["input"]["action"], "create")
@@ -230,8 +253,9 @@ class ProposalTests(DailyCase):
         self.assertTrue(sess["input"]["code_dir"].endswith("/alpha/src/alpha-main"))
         self.assertFalse(proposal_flow.inside(sess["guard_path"], sess["cwd"]))
         mint = [c for c in self.world.calls if c["argv"][0] == "bash"]
-        self.assertEqual(len(mint), 1)
-        self.assertEqual(mint[0]["argv"][-4:-1], ["/keys/app.pem", "example-org", "alpha"])
+        self.assertEqual(len(mint), 2)  # the session's token, then the write token
+        for call in mint:
+            self.assertEqual(call["argv"][-4:-1], ["/keys/app.pem", "example-org", "alpha"])
         text = self.posts[0]["text"]
         self.assertIn("<https://github.com/%s/issues/77|#77>（评审通过）" % ALPHA, text)
         self.assertIn("回 OK 加 autonomous", text)
@@ -257,17 +281,18 @@ class ProposalTests(DailyCase):
                          os.path.isdir(os.path.join(work, "beta")),
                          os.path.exists(os.path.join(work, "session-0")),
                          os.path.exists(os.path.join(work, "guard-0.json"))))
-            creates_issue()(world, sess)
+            drafts_issue()(world, sess)
 
         self.world.on_session = hook
         self.assertEqual(self.run_daily(), 0)
         self.assertEqual(seen, [(ALPHA, True, True, True, True),
                                 (BETA, False, True, False, False)])
+        self.assertEqual(sorted(c[0] for c in self.world.created), [ALPHA, BETA])
 
     def test_failed_private_cleanup_stops_public_sessions(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
         self.world.runs[BETA] = [ci_run(BETA)]
-        self.world.on_session = creates_issue()
+        self.world.on_session = drafts_issue()
         def refuse(path, **kw):  # the final best-effort cleanup passes ignore_errors
             if not kw.get("ignore_errors"):
                 raise OSError("busy")
@@ -281,7 +306,7 @@ class ProposalTests(DailyCase):
     def test_private_path_that_survives_deletion_stops_public_sessions(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
         self.world.runs[BETA] = [ci_run(BETA)]
-        self.world.on_session = creates_issue()
+        self.world.on_session = drafts_issue()
         with mock.patch.object(daily.shutil, "rmtree"):  # does nothing
             self.assertEqual(self.run_daily(), 0)
         self.assertEqual(len(self.world.sessions), 1)
@@ -289,7 +314,7 @@ class ProposalTests(DailyCase):
 
     def test_reviewed_proposal_is_not_announced_again(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
-        self.world.on_session = creates_issue()
+        self.world.on_session = drafts_issue()
         self.run_daily()
         self.run_daily()
         self.assertEqual(len(self.posts), 1)
@@ -297,12 +322,10 @@ class ProposalTests(DailyCase):
 
     def test_new_proposal_already_in_the_pipeline_is_linked_without_a_review_state(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
-
-        def created_then_taken(world, sess):
-            creates_issue()(world, sess)
-            world.status[(ALPHA, 77)] = status(("proposal", "autonomous"))
-
-        self.world.on_session = created_then_taken
+        self.world.on_session = drafts_issue()
+        # the owner moves the new issue into the pipeline right after it is made
+        self.world.on_create = lambda world, repo, n: world.status.__setitem__(
+            (repo, n), status(("proposal", "autonomous")))
         self.assertEqual(self.run_daily(), 0)
         text = self.posts[0]["text"]
         link = "→ 提案 <https://github.com/%s/issues/77|#77>" % ALPHA
@@ -311,31 +334,7 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.state().attempts, {})
         self.assertEqual(self.state().findings["ci:%s:CI" % ALPHA].issue, "%s#77" % ALPHA)
 
-    def test_failed_review_is_pending_then_the_next_run_closes_the_issue(self):
-        key = "ci:%s:CI" % ALPHA
-        self.world.runs[ALPHA] = [ci_run(ALPHA)]
-        self.world.on_session = creates_issue(
-            marker="<!-- inspector-review: round=2 plan-eng-review=fail team=pass -->")
-        self.run_daily()
-        self.assertIn("（评审未完成，明天重试）", self.posts[0]["text"])
-        self.assertNotIn("需要你决定", self.posts[0]["text"])
-        self.assertEqual(self.world.edits, [])
-        self.assertEqual(self.state().attempts, {key: 1})
-        self.world.on_session = None
-        self.run_daily()  # find_rereviews closes the proposal; no session runs
-        self.assertEqual(self.world.count("cc"), 1)
-        self.assertEqual(self.world.closes, [(ALPHA, 77)])
-        self.assertEqual(self.world.issue_comments, [(ALPHA, 77, proposals.UNREVIEWED_COMMENT)])
-        self.assertEqual(self.state().attempts, {key: 1})  # restarted: the close is one attempt
-        self.assertIsNone(self.state().findings[key].issue)
-        self.assertEqual(self.posts[1]["text"], "#77 复评：没有通过的评审记录，已关闭，之后重新提案")
-        # the next local day the finding is proposed again, not stuck
-        self.world.marked[ALPHA] = []  # the closed issue is no longer open
-        self.run_daily(now=NOW + datetime.timedelta(days=1))
-        self.assertEqual(self.world.count("cc"), 2)
-        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["create", "create"])
-
-    def test_missing_issue_after_the_session_retries_then_gets_stuck(self):
+    def test_session_that_leaves_no_draft_retries_then_gets_stuck(self):
         key = "ci:%s:CI" % ALPHA
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
         self.run_daily()
@@ -397,7 +396,7 @@ class ProposalTests(DailyCase):
         cfg = self.make_cfg(limits=Limits(lock_wait_seconds=1, new_proposals_per_day=1))
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
         self.world.runs[BETA] = [ci_run(BETA)]
-        self.world.on_session = creates_issue()
+        self.world.on_session = drafts_issue()
         self.run_daily(cfg=cfg)
         self.assertEqual(self.world.count("cc"), 1)
         self.assertIn("另有 1 个提案今天已达上限（1 个），明天继续", self.posts[0]["text"])
@@ -417,7 +416,7 @@ class ProposalTests(DailyCase):
             self.world.osv_reports["alpha"] = json.load(fh)
         self.world.dependabot[ALPHA] = [{"number": 9, "title": "Bump x",
                                          "url": "https://example.test/pr/9", "author": {}}]
-        self.world.on_session = creates_issue()
+        self.world.on_session = drafts_issue()
         self.run_daily()
         sess = self.world.sessions[0]
         self.assertEqual(sess["input"]["key"], "cveissue:%s" % ALPHA)
@@ -432,7 +431,7 @@ class ProposalTests(DailyCase):
         # and the next run's update adds it to the same issue.
         first, second = ("cve:%s:CVE-2099-0011" % ALPHA, "cve:%s:CVE-2099-0012" % ALPHA)
         self.world.osv_reports["alpha"] = two_advisories()
-        self.world.on_session = creates_issue(ids=["GHSA-4444-5555-6666"])
+        self.world.on_session = drafts_issue(body="Upgrade lib-two: GHSA-4444-5555-6666.\n")
         self.assertEqual(self.run_daily(), 0)
         self.assertEqual([f["key"] for f in self.world.sessions[0]["input"]["findings"]],
                          [first, second])
@@ -445,14 +444,12 @@ class ProposalTests(DailyCase):
         self.assertIn("• alpha 依赖有 2 个高危/严重漏洞 → 提案 <https://github.com/%s/issues/77|#77>"
                       "（评审通过）" % ALPHA, self.posts[0]["text"])
 
-        def adds_the_rest(world, sess):
-            world.bodies[(ALPHA, 77)] += "\nAlso GHSA-1111-2222-3333."
-
-        self.world.on_session = adds_the_rest
+        self.world.on_session = drafts_issue()  # adds the advisories of the update's findings
         self.assertEqual(self.run_daily(), 0)
         sess = self.world.sessions[1]
         self.assertEqual((sess["input"]["action"], sess["input"]["issue"]), ("update", 77))
         self.assertEqual([f["key"] for f in sess["input"]["findings"]], [first])
+        self.assertIn("GHSA-1111-2222-3333", self.world.body_of(ALPHA, 77))
         self.assertEqual(self.state().findings[first].issue, "%s#77" % ALPHA)
         self.assertEqual(self.state().created_today(NOW, "UTC"), 1)
 
@@ -461,7 +458,7 @@ class ProposalTests(DailyCase):
         # package, versions and severity still reach the session.
         with open(os.path.join(HERE, "fixtures", "osv.json"), encoding="utf-8") as fh:
             self.world.osv_reports["alpha"] = json.load(fh)
-        self.world.on_session = creates_issue()
+        self.world.on_session = drafts_issue()
         self.run_daily()
         finding = self.world.sessions[0]["input"]["findings"][0]
         self.assertTrue(finding["detail"].startswith("example-lib 1.0.0 ("), finding["detail"])
@@ -486,29 +483,28 @@ class ProposalTests(DailyCase):
             kind="cveissue", project="alpha", repo=ALPHA, status="active", first_seen=ts,
             last_seen=ts, status_changed=ts, issue="%s#30" % ALPHA)}))
         self.world.status[(ALPHA, 30)] = labels
+        self.world.bodies[(ALPHA, 30)] = (
+            "Advisories: GHSA-9999-8888-7777\n\n<!-- inspector-key: cveissue:%s -->" % ALPHA)
 
-    @staticmethod
-    def _edits_body(world, sess):
-        """An update session that folds the advisories in: new body and review."""
-        world.bodies[(ALPHA, 30)] = "Advisories: cve-2099-0001, GHSA-aaaa-bbbb-cccc"
-        world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-12T00:59:00Z")]
+    # an update draft that keeps the old advisory and adds none of the new ones
+    LEAVES_OUT = "Advisories: GHSA-9999-8888-7777\n"
 
-    @staticmethod
-    def _only_comments(world, sess):
-        world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-12T00:59:00Z")]
-
-    def test_update_starts_from_proposal_then_runs_one_session(self):
+    def test_update_swaps_to_proposal_only_after_its_session(self):
         self._seed_cve_issue(status(("proposal-reviewed",)))
-        self.world.on_session = self._edits_body
+        self.world.on_session = drafts_issue()
         self.run_daily()
         self.assertEqual(self.world.sessions[0]["input"]["action"], "update")
         self.assertEqual(self.world.sessions[0]["input"]["issue"], 30)
-        first, second = self.world.edits[0], self.world.edits[1]
+        first, second = self.world.edits
         self.assertEqual(first[1:], (ALPHA, 30, ["proposal"], ["proposal-reviewed"]))
         self.assertEqual(second[1:], (ALPHA, 30, ["proposal-reviewed"], ["proposal"]))
         session_at = next(i for i, c in enumerate(self.world.calls) if c["argv"][0] == "cc")
-        self.assertEqual(first[0], session_at)  # right before the session (len after append)
-        self.assertLess(session_at, second[0])
+        self.assertEqual(len(self.world.body_edits), 1)
+        edit_at = self.world.body_edits[0][0]
+        # the label stays until the draft has passed; the swap back follows the edit
+        self.assertLess(session_at, first[0])
+        self.assertLess(first[0], edit_at)
+        self.assertLess(edit_at, second[0])
         self.assertEqual(self.state().created_today(NOW, "UTC"), 0)  # updates are not creates
         self.assertEqual(self.state().findings["cve:%s:CVE-2099-0001" % ALPHA].issue,
                          "%s#30" % ALPHA)
@@ -517,35 +513,34 @@ class ProposalTests(DailyCase):
 
     def test_update_that_folds_the_advisories_counts_even_when_the_session_exits_nonzero(self):
         self._seed_cve_issue(status(("proposal-reviewed",)))
-        self.world.on_session = self._edits_body
+        self.world.on_session = drafts_issue()
         self.world.session_rc = 1
         self.run_daily()
         self.assertEqual(self.state().findings["cve:%s:CVE-2099-0001" % ALPHA].issue,
                          "%s#30" % ALPHA)
         self.assertEqual(self.state().attempts, {})
 
-    def test_update_that_only_comments_folds_nothing_and_is_retried(self):
+    def test_update_that_leaves_out_an_advisory_writes_nothing_and_is_retried(self):
         key = "cveissue:" + ALPHA
         self._seed_cve_issue(status(("proposal-reviewed",)))
         self.world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-12T00:10:00Z")]
-        self.world.on_session = self._only_comments
-        self.run_daily()
+        self.world.on_session = drafts_issue(body=self.LEAVES_OUT)
+        out = self.run_outcome()
         self.assertIsNone(self.state().findings["cve:%s:CVE-2099-0001" % ALPHA].issue)
         self.assertEqual(self.state().attempts, {key: 1})
         text = self.posts[0]["text"]
         self.assertIn("alpha 依赖有 1 个高危/严重漏洞 → 提案未更新，明天重试", text)
         self.assertNotIn("评审通过", text)
         self.assertNotIn("<https://github.com", text)
-        # begin_update's swap, then apply_review put the label back
-        self.assertEqual([e[3:] for e in self.world.edits],
-                         [(["proposal"], ["proposal-reviewed"]),
-                          (["proposal-reviewed"], ["proposal"])])
+        self.assertEqual(self.world.github_writes(), [])  # not even begin_update's swap
+        self.assertEqual(self.world.count("bash"), 1)  # and no write token
+        self.assertEqual(self.notes(out), ["「Proposal 30」没改：草稿没有写进全部新的 advisory"])
 
     def test_update_that_never_folds_gets_stuck_then_stops(self):
         key = "cveissue:" + ALPHA
         self._seed_cve_issue(status(("proposal-reviewed",)))
         self.world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-12T00:10:00Z")]
-        self.world.on_session = self._only_comments
+        self.world.on_session = drafts_issue(body=self.LEAVES_OUT)
         self.run_daily()
         self.run_daily()
         self.assertIn("提案两次没更新成，需要你看日志", self.posts[1]["text"])
@@ -560,13 +555,13 @@ class ProposalTests(DailyCase):
         self.world.marked[ALPHA] = [{"number": 30, "author": {"login": "app/example-app"},
                                      "body": "b\n<!-- inspector-key: cveissue:%s -->" % ALPHA}]
         self.world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-12T00:55:00Z")]
-        self.world.on_session = self._edits_body
+        self.world.on_session = drafts_issue()
         self.run_daily()
         self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
 
     def _update_goes_hands_off(self, during_session):
         """An update of #30 for an advisory posted earlier; `during_session` is
-        #30's status from the update session on. The session folds nothing."""
+        #30's status from the update session on. The draft passes its review."""
         with open(os.path.join(HERE, "fixtures", "osv.json"), encoding="utf-8") as fh:
             self.world.osv_reports["alpha"] = json.load(fh)
         ts = NOW - datetime.timedelta(days=2)
@@ -580,16 +575,20 @@ class ProposalTests(DailyCase):
             "cveissue:" + ALPHA: rec("cveissue", "%s#30" % ALPHA),
             "cve:%s:CVE-2099-0001" % ALPHA: rec("cve")}))
         self.world.status[(ALPHA, 30)] = status(("proposal-reviewed",))
-        self.world.on_session = lambda world, sess: world.status.__setitem__(
-            (ALPHA, 30), during_session)
+
+        def drafts_then_moves(world, sess):
+            drafts_issue()(world, sess)
+            world.status[(ALPHA, 30)] = during_session
+
+        self.world.on_session = drafts_then_moves
         self.assertEqual(self.run_daily(), 0)
         self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
         # No 提案未更新，明天重试 (no later run retries this update), no other
-        # line, no failed attempt, and no label change after the session.
+        # line, no failed attempt, and nothing written: begin_update finds the
+        # issue held after the draft passed, before any label change.
         self.assertEqual(self.posts, [])
         self.assertEqual(self.state().attempts, {})
-        self.assertEqual([e[1:] for e in self.world.edits],
-                         [(ALPHA, 30, ["proposal"], ["proposal-reviewed"])])  # begin_update's
+        self.assertEqual(self.world.github_writes(), [])
         self.assertIsNone(self.state().findings["cve:%s:CVE-2099-0001" % ALPHA].issue)
         self.assertTrue(self.runs()[-1]["ok"])
 
@@ -622,6 +621,326 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.world.count("cc"), 0)
         self.assertIn("alpha 又发现 1 个高危/严重漏洞，等 #30 关闭后再提", self.posts[0]["text"])
 
+    # -- only a passing review is written, and the program writes it --------
+
+    def test_create_after_pass_files_issue_and_comments(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(rounds=("fail", "pass"))
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.write_log(),
+                         ["create", "comment", "comment", "label +proposal-reviewed -proposal"])
+        (repo, number, title, body, labels, token), = self.world.created
+        self.assertEqual((repo, number, title, labels), (ALPHA, 77, DRAFT_TITLE, ["proposal"]))
+        self.assertTrue(token == self.world.tokens[-1], "the App files the issue with the write token")
+        self.assertEqual(body.splitlines()[-1], "<!-- inspector-key: %s -->" % CI_KEY)
+        self.assertEqual(body.count("inspector-key"), 1)
+        comments = self.world.comments[(ALPHA, 77)]
+        self.assertEqual([c["user"]["login"] for c in comments], [BOT, BOT])
+        self.assertTrue(comments[0]["body"].startswith(
+            "Review round 1 of 2: plan-eng-review pass, team review fail."), comments[0]["body"])
+        self.assertIn("- [m1 #1] Step 2 names the wrong job\n  Confirmed.", comments[0]["body"])
+        self.assertEqual(comments[0]["body"].splitlines()[-1],
+                         "<!-- inspector-review: round=1 plan-eng-review=pass team=fail -->")
+        self.assertEqual(comments[1]["body"].splitlines()[-1],
+                         "<!-- inspector-review: round=2 plan-eng-review=pass team=pass -->")
+        label = next(c for c in self.world.github_writes() if "--add-label" in c["argv"])
+        self.assertTrue(label["env"] is None, "the host's own gh swaps the label")
+        self.assertIn("→ 提案 <https://github.com/%s/issues/77|#77>（评审通过）" % ALPHA,
+                      self.posts[0]["text"])
+        state = self.state()
+        self.assertEqual(state.findings[CI_KEY].issue, "%s#77" % ALPHA)
+        self.assertEqual(state.attempts, {})
+        self.assertEqual(self.runs()[0]["created"], 1)
+
+    def test_session_token_read_only(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue()
+        self.assertEqual(self.run_daily(), 0)
+        calls = self.world.calls
+        mints = [i for i, c in enumerate(calls) if c["argv"][0] == "bash"]
+        self.assertEqual([calls[i]["argv"][-1] for i in mints],
+                         [session.SESSION_PERMISSIONS, session.TOKEN_PERMISSIONS])
+        session_at = next(i for i, c in enumerate(calls) if c["argv"][0] == "cc")
+        create_at = next(i for i, c in enumerate(calls)
+                         if c["argv"][:3] == ["gh", "issue", "create"])
+        self.assertLess(mints[0], session_at)
+        self.assertLess(session_at, mints[1])  # the write token is minted after the session
+        self.assertLess(mints[1], create_at)
+        first, second = self.world.tokens
+        self.assertTrue(self.world.sessions[0]["env"].get("GH_TOKEN") == first,
+                        "the session runs with the first, read-only token")
+        self.assertTrue(calls[create_at]["env"].get("GH_TOKEN") == second,
+                        "the issue is filed with the second, write token")
+
+    def test_write_token_failure_stops_the_run_and_writes_nothing(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA, "CI")]  # private: its session runs first
+        self.world.runs[BETA] = [ci_run(BETA, "Build")]
+        self.world.on_session = drafts_issue()
+        self.world.mints_left = 1  # only the first session's token
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.count("bash"), 2)
+        self.assertEqual(self.world.count("cc"), 1)  # the later session does not run
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertEqual(self.state().attempts, {})
+        self.assertIsNone(self.state().findings[CI_KEY].issue)
+        self.assertIn("提案会话没有运行：token_mint_failed", self.posts[0]["text"])
+        self.assertEqual(self.runs()[0]["session_error"], "token_mint_failed")
+
+    def test_failed_draft_files_nothing(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        out = self.run_outcome()
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertEqual(self.world.count("bash"), 1)  # no write token
+        self.assertIn(ALPHA_CI + " → 没建：「%s」卡在 team review，要点见线程" % DRAFT_TITLE,
+                      self.posts[0]["text"])
+        (ref, note), = out.thread_notes
+        self.assertIsNone(ref)
+        self.assertTrue(note.startswith(
+            "「%s」没建：卡在 team review；证据不变时 12-19 再试\n• [m1] Step 2 names the wrong job"
+            % DRAFT_TITLE), note)
+        state = self.state()
+        self.assertEqual(state.review_failures[CI_KEY].ids, ())
+        self.assertEqual(state.review_failures[CI_KEY].at, NOW)
+        self.assertEqual(state.created_today(NOW, "UTC"), 1)
+        self.assertEqual(state.attempts, {})
+        self.assertIsNone(state.findings[CI_KEY].issue)
+
+    def test_unavailable_panel_retries_then_stuck(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(answered=2)
+        out = self.run_outcome()
+        self.assertIn(ALPHA_CI + " → 提案未建成，明天重试", self.posts[0]["text"])
+        self.assertEqual(out.thread_notes,
+                         [(None, "「%s」没建：评审面板只有 2 个成员回复（至少要 3 个）" % DRAFT_TITLE)])
+        self.assertEqual(self.state().attempts, {CI_KEY: 1})
+        out = self.run_outcome(now=NOW + datetime.timedelta(days=1))
+        self.assertIn(ALPHA_CI + " → 提案两次没建成，需要你看日志", self.posts[1]["text"])
+        self.assertEqual(self.notes(out), ["「%s」没建：评审面板只有 2 个成员回复（至少要 3 个）"
+                                           % DRAFT_TITLE])
+        self.assertEqual(self.state().attempts, {CI_KEY: 2})
+        self.assertEqual(self.world.github_writes(), [])
+
+    def test_missing_result_is_invalid(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(result=False)
+        out = self.run_outcome()
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertIn(ALPHA_CI + " → 提案未建成，明天重试", self.posts[0]["text"])
+        self.assertEqual(out.thread_notes,
+                         [(None, "「%s」没建：会话没有留下完整的评审结果" % DRAFT_TITLE)])
+        self.assertEqual(self.state().attempts, {CI_KEY: 1})
+
+    def test_session_without_a_draft_is_named_by_its_finding(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        out = self.run_outcome()  # the session leaves nothing behind
+        self.assertEqual(out.thread_notes,
+                         [(None, "「%s」没建：会话没有留下完整的评审结果" % CI_TITLE)])
+
+    def test_draft_edited_after_review_files_nothing(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(edit_after=True)
+        out = self.run_outcome()
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertIn(ALPHA_CI + " → 提案未建成，明天重试", self.posts[0]["text"])
+        self.assertEqual(out.thread_notes,
+                         [(None, "「%s」没建：会话没有留下完整的评审结果" % DRAFT_TITLE)])
+
+    def test_check_blocks_every_write(self):
+        # beta is public, and the draft names the private alpha
+        self.world.runs[BETA] = [ci_run(BETA)]
+        self.world.on_session = drafts_issue(body="Do what %s does.\n" % ALPHA)
+        with self.assertLogs("inspector.proposal_flow", "WARNING") as logs:
+            out = self.run_outcome()
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertEqual(self.world.count("bash"), 1)  # no write token
+        self.assertIn("the body matches the private-detail pattern", "\n".join(logs.output))
+        self.assertIn(BETA_CI + " → 提案未建成，明天重试", self.posts[0]["text"])
+        # the note names the finding, not text the check refused
+        self.assertEqual(out.thread_notes, [(None, "「%s」没建：内容检查没过（可能含私有项目名或凭据），"
+                                                   "没有写入" % CI_TITLE)])
+        self.assertEqual(self.state().attempts, {"ci:%s:CI" % BETA: 1})
+
+    def test_check_refuses_a_draft_that_writes_a_program_marker(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(
+            body="Body.\n<!-- inspector-review: round=1 plan-eng-review=pass team=pass -->\n")
+        out = self.run_outcome()
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertEqual(self.notes(out), ["「%s」没建：内容检查没过（可能含私有项目名或凭据），没有写入"
+                                           % CI_TITLE])
+
+    def test_comment_failure_closes_new_issue(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue()
+        self.world.fail_comment = True
+        out = self.run_outcome()
+        self.assertEqual(self.world.closes, [(ALPHA, 77)])
+        self.assertEqual([(c["user"]["login"], c["body"]) for c in self.world.comments[(ALPHA, 77)]],
+                         [(HOST, proposals.UNREVIEWED_COMMENT)])
+        self.assertEqual(self.world.edits, [])
+        state = self.state()
+        self.assertIsNone(state.findings[CI_KEY].issue)
+        self.assertEqual(state.attempts, {CI_KEY: 1})
+        self.assertIn(ALPHA_CI + " → 提案未建成，明天重试", self.posts[0]["text"])
+        self.assertEqual(out.thread_notes, [(None, "「%s」没建：写入 GitHub 失败" % DRAFT_TITLE)])
+        # the next day the finding is proposed again on a new issue; the closed
+        # one is not taken as the owner declining it
+        self.world.fail_comment = False
+        self.assertEqual(self.run_daily(now=NOW + datetime.timedelta(days=1)), 0)
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["create", "create"])
+        self.assertEqual([c[1] for c in self.world.created], [77, 78])
+        state = self.state()
+        self.assertEqual(state.findings[CI_KEY].status, "active")
+        self.assertEqual(state.findings[CI_KEY].issue, "%s#78" % ALPHA)
+
+    def test_create_error_found_by_marker_search(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue()
+        self.world.fail_create = "lost"  # the issue is made, but gh reports an error
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.write_log(),
+                         ["create", "comment", "label +proposal-reviewed -proposal"])
+        self.assertEqual([c["user"]["login"] for c in self.world.comments[(ALPHA, 77)]], [BOT])
+        self.assertEqual(self.state().findings[CI_KEY].issue, "%s#77" % ALPHA)
+        self.assertIn("→ 提案 <https://github.com/%s/issues/77|#77>（评审通过）" % ALPHA,
+                      self.posts[0]["text"])
+
+    def test_create_error_with_no_issue_made_is_a_failure(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue()
+        self.world.fail_create = True
+        out = self.run_outcome()
+        self.assertEqual(self.world.write_log(), ["create"])
+        self.assertEqual(self.state().attempts, {CI_KEY: 1})
+        self.assertEqual(out.thread_notes, [(None, "「%s」没建：写入 GitHub 失败" % DRAFT_TITLE)])
+
+    def test_a_write_error_that_echoes_the_write_token_is_logged_masked(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue()
+        real = self.world._gh
+
+        def echoes(argv, stdout_path, env=None, input=None):
+            if argv[1:3] == ["issue", "create"]:
+                return Result(1, "", "HTTP 401: bad credentials %s\n" % (env or {}).get("GH_TOKEN"))
+            return real(argv, stdout_path, env, input)
+
+        with mock.patch.object(self.world, "_gh", side_effect=echoes), \
+                self.assertLogs("inspector.proposal_flow", "WARNING") as logs:
+            self.assertEqual(self.run_daily(), 0)
+        joined = "\n".join(logs.output)
+        self.assertIn("cannot create the issue of %s: create: HTTP 401: bad credentials ***"
+                      % CI_KEY, joined)
+        self.assertEqual(len(self.world.tokens), 2)
+        texts = joined + "\n".join(self.texts())
+        self.assertTrue(all(token not in texts for token in self.world.tokens),
+                        "a minted token reached the log or Slack")
+
+    def test_update_after_pass(self):
+        key = "cveissue:" + ALPHA
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.on_session = drafts_issue()
+        self.assertEqual(self.run_daily(), 0)
+        sess = self.world.sessions[0]
+        self.assertEqual((sess["input"]["action"], sess["input"]["issue"]), ("update", 30))
+        # the host's gh swaps back to proposal, the App edits and comments,
+        # and the host's gh swaps the label after the new review
+        self.assertEqual(self.world.write_log(), [
+            "label +proposal -proposal-reviewed", "edit", "comment", "comment",
+            "label +proposal-reviewed -proposal"])
+        (_, repo, number, title, body, token), = self.world.body_edits
+        self.assertEqual((repo, number, title), (ALPHA, 30, "Proposal 30"))
+        self.assertTrue(token == self.world.tokens[-1], "the App edits with the write token")
+        for advisory in ("GHSA-9999-8888-7777", "GHSA-aaaa-bbbb-cccc"):
+            self.assertIn(advisory, body)
+        self.assertEqual(body.count("inspector-key"), 1)
+        self.assertEqual(body.splitlines()[-1], "<!-- inspector-key: %s -->" % key)
+        update, round_one = self.world.comments[(ALPHA, 30)]
+        self.assertEqual((update["user"]["login"], update["body"]),
+                         (BOT, "Folds the new advisories."))
+        self.assertEqual(round_one["body"].splitlines()[-1],
+                         "<!-- inspector-review: round=1 plan-eng-review=pass team=pass -->")
+        state = self.state()
+        self.assertEqual(state.findings["cve:%s:CVE-2099-0001" % ALPHA].issue, "%s#30" % ALPHA)
+        self.assertEqual(state.attempts, {})
+        self.assertEqual(state.created_today(NOW, "UTC"), 0)  # updates are not creates
+        self.assertEqual(self.runs()[0]["updated"], 1)
+        self.assertIn("→ 提案 <https://github.com/%s/issues/30|#30>（评审通过）" % ALPHA,
+                      self.posts[0]["text"])
+
+    def test_update_session_gets_the_issue_without_its_key_line(self):
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        seen = []
+
+        def look(world, sess):
+            draft = os.path.join(sess["cwd"], "draft")
+            for name in ("title.txt", "body.md"):
+                with open(os.path.join(draft, name), encoding="utf-8") as fh:
+                    seen.append(fh.read())
+            drafts_issue()(world, sess)
+
+        self.world.on_session = look
+        self.run_daily()
+        self.assertEqual(seen, ["Proposal 30", "Advisories: GHSA-9999-8888-7777\n\n"])
+
+    def test_update_fail_leaves_issue(self):
+        key = "cveissue:" + ALPHA
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        out = self.run_outcome()
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertIn("alpha 依赖有 1 个高危/严重漏洞 → 提案 <https://github.com/%s/issues/30|#30>"
+                      "（没过评审，issue 没改，要点见线程）" % ALPHA, self.posts[0]["text"])
+        (ref, note), = out.thread_notes
+        self.assertEqual(ref, "%s#30" % ALPHA)
+        self.assertTrue(note.startswith(
+            "「Proposal 30」没改：卡在 team review；证据不变时 12-19 再试，出现新的 advisory 会提前\n"
+            "• [m1] Step 2 names the wrong job"), note)
+        state = self.state()
+        self.assertEqual(state.review_failures[key].ids, (
+            "CVE-2099-0001", "CVE-2099-0002", "GHSA-aaaa-bbbb-cccc", "OSV-2099-0001"))
+        self.assertIsNone(state.findings["cve:%s:CVE-2099-0001" % ALPHA].issue)
+        self.assertEqual(state.attempts, {})
+
+    def test_update_without_its_comment_is_invalid(self):
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.on_session = drafts_issue(update_comment=None)
+        out = self.run_outcome()
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertIn("→ 提案未更新，明天重试", self.posts[0]["text"])
+        self.assertEqual(out.thread_notes,
+                         [("%s#30" % ALPHA, "「Proposal 30」没改：会话没有留下完整的评审结果")])
+
+    def test_update_issue_changed_during_review(self):
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        owner_text = "The owner's text.\n\n<!-- inspector-key: cveissue:%s -->" % ALPHA
+
+        def edited_meanwhile(world, sess):
+            drafts_issue()(world, sess)
+            world.owner_edits(ALPHA, 30, owner_text)
+
+        self.world.on_session = edited_meanwhile
+        out = self.run_outcome()
+        # only begin_update's swap: no edit, no comment
+        self.assertEqual(self.world.write_log(), ["label +proposal -proposal-reviewed"])
+        self.assertEqual(self.world.body_of(ALPHA, 30), owner_text)
+        self.assertIn("alpha 依赖有 1 个高危/严重漏洞 → 提案未更新，明天重试", self.posts[0]["text"])
+        self.assertEqual(out.thread_notes,
+                         [("%s#30" % ALPHA, "「Proposal 30」没改：评审期间 issue 被改过，没有写回")])
+        self.assertEqual(self.state().attempts, {"cveissue:" + ALPHA: 1})
+
+    def test_update_whose_edit_fails_puts_the_label_back(self):
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-12T00:10:00Z")]
+        self.world.on_session = drafts_issue()
+        self.world.fail.add((ALPHA, "edit"))
+        out = self.run_outcome()
+        self.assertEqual(self.world.write_log(), [
+            "label +proposal -proposal-reviewed", "edit", "label +proposal-reviewed -proposal"])
+        self.assertEqual(self.world.issue_comments, [])
+        self.assertEqual(self.notes(out), ["「Proposal 30」没改：写入 GitHub 失败"])
+        self.assertEqual(self.state().attempts, {"cveissue:" + ALPHA: 1})
+
 
 EDITED = "2026-12-11T21:00:00Z"  # after the passing review of 20:30
 
@@ -640,10 +959,9 @@ class RereviewTests(DailyCase):
 
     def _unreviewed_proposal(self):
         """#40 passed its review at 20:30 and the owner edited the body at 21:00;
-        its re-review session posts a new passing marker."""
+        its re-review session keeps the text and its review passes."""
         state = self._proposal([bot_comment(PASS2, "2026-12-11T20:30:00Z")], edited=EDITED)
-        self.world.on_session = lambda w, s: w.comments.__setitem__(
-            (ALPHA, 40), [bot_comment(PASS2)])
+        self.world.on_session = drafts_issue()
         return state
 
     def test_unreviewed_issue_closed_and_detached(self):
@@ -714,8 +1032,7 @@ class RereviewTests(DailyCase):
         self.world.status[(PIPELINE, 41)] = status(created="2026-12-11T20:00:00Z",
                                                    edited="2026-12-12T00:58:00Z")
         self.world.comments[(PIPELINE, 41)] = [bot_comment(PASS2, "2026-12-12T00:50:00Z")]
-        self.world.on_session = lambda w, s: w.comments.__setitem__(
-            (PIPELINE, 41), [bot_comment(PASS2, "2026-12-12T00:59:30Z")])
+        self.world.on_session = drafts_issue()
         StateStore(self.state_dir).save(State(threads={"%s#41" % PIPELINE: "1699999999.000100"}))
 
     def test_pipeline_repo_proposal_is_re_reviewed_with_its_own_source(self):
@@ -728,7 +1045,7 @@ class RereviewTests(DailyCase):
         self.assertIn("/fetched/", sess["input"]["code_dir"])
         self.assertTrue(sess["input"]["code_dir"].endswith("/src/pipeline-main"))
         self.assertEqual(sess["add_dirs"], [sess["input"]["code_dir"]])
-        self.assertEqual(sess["guard"]["write_repos"], [PIPELINE])
+        self.assertEqual(sess["guard"]["write_repos"], [])
         self.assertEqual(self.posts[0]["text"], "#41 复评：评审通过")
         self.assertEqual(self.posts[0]["thread_ts"], "1699999999.000100")
         self.assertEqual(self.world.count("osv-scanner"), 2)  # the project repos only
@@ -815,15 +1132,96 @@ class RereviewTests(DailyCase):
         self._threaded_proposal()
         open_status = status(created="2026-12-11T20:00:00Z", edited=EDITED)
         self.world.status[(ALPHA, 40)] = [
-            open_status, open_status,  # the status sync, then find_rereviews
+            open_status, open_status, open_status,  # the status sync, find_rereviews, the snapshot
             status(("proposal", "autonomous"), created="2026-12-11T20:00:00Z",
-                   edited=EDITED)]  # apply_review
+                   edited=EDITED)]  # after the session
         self.assertEqual(self.run_daily(), 0)
-        self.assertEqual(self.world.count("cc"), 1)  # its session posted a passing marker
-        self.assertEqual(self.world.edits, [])  # but no label changes on it now
+        self.assertEqual(self.world.count("cc"), 1)  # its draft passed its review
+        self.assertEqual(self.world.github_writes(), [])  # but nothing is written to it now
         self.assertEqual(self.posts, [])  # no 复评 line: nothing is retried
         self.assertEqual(self.state().attempts, {})  # and no failed attempt
         self.assertTrue(self.runs()[-1]["ok"])
+
+    # -- a re-review writes only after its review passes ---------------------
+
+    def _edited_proposal(self):
+        """#40 passed its review at 20:30 and the owner edited it at 21:00."""
+        StateStore(self.state_dir).save(
+            self._proposal([bot_comment(PASS2, "2026-12-11T20:30:00Z")], edited=EDITED))
+
+    def test_rereview_pass_edits_then_comments(self):
+        self._edited_proposal()
+        self.world.on_session = drafts_issue(body="Revised.\n")
+        out = self.run_outcome()
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["rereview"])
+        self.assertEqual(self.world.write_log(),
+                         ["edit", "comment", "label +proposal-reviewed -proposal"])
+        (_, repo, number, title, body, token), = self.world.body_edits
+        self.assertEqual((repo, number, title, body),
+                         (ALPHA, 40, "Proposal 40", "Revised.\n\n<!-- inspector-key: %s -->" % CI_KEY))
+        self.assertTrue(token == self.world.tokens[-1], "the App edits with the write token")
+        self.assertEqual(self.world.comments[(ALPHA, 40)][-1]["user"]["login"], BOT)
+        self.assertEqual(out.rereviews, [("%s#40" % ALPHA, 40, "reviewed")])
+        self.assertEqual(self.posts[0]["text"], "#40 复评：评审通过")
+        self.assertEqual(self.state().attempts, {})
+
+    def test_rereview_unchanged_draft_only_comments(self):
+        self._edited_proposal()
+        self.world.on_session = drafts_issue()  # keeps the title and body it was given
+        out = self.run_outcome()
+        self.assertEqual(self.world.write_log(), ["comment", "label +proposal-reviewed -proposal"])
+        self.assertEqual(self.world.body_edits, [])
+        self.assertEqual(out.rereviews, [("%s#40" % ALPHA, 40, "reviewed")])
+        self.assertEqual(self.posts[0]["text"], "#40 复评：评审通过")
+
+    def test_rereview_fail_writes_nothing(self):
+        self._edited_proposal()
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        out = self.run_outcome()
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertEqual(out.rereviews, [("%s#40" % ALPHA, 40, "unchanged")])
+        (ref, note), = out.thread_notes
+        self.assertEqual(ref, "%s#40" % ALPHA)
+        self.assertTrue(note.startswith(
+            "「Proposal 40」没改：卡在 team review；正文再改过之后会重新评审，否则 12-19 再试\n"
+            "• [m1] Step 2 names the wrong job"), note)
+        self.assertEqual(self.posts[0]["text"], "#40 复评：没过评审，issue 没改，要点见线程")
+        self.assertIn(CI_KEY, self.state().review_failures)
+        self.assertEqual(self.state().attempts, {})
+
+    def test_rereview_whose_issue_changes_during_review_writes_nothing(self):
+        self._edited_proposal()
+
+        def edited_meanwhile(world, sess):
+            drafts_issue(body="Revised.\n")(world, sess)
+            world.owner_edits(ALPHA, 40, "Newer.\n<!-- inspector-key: %s -->" % CI_KEY)
+
+        self.world.on_session = edited_meanwhile
+        out = self.run_outcome()
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertEqual(out.rereviews, [("%s#40" % ALPHA, 40, "pending")])
+        self.assertEqual(self.notes(out), ["「Proposal 40」没改：评审期间 issue 被改过，没有写回"])
+        self.assertEqual(self.state().attempts, {CI_KEY: 1})
+
+    def test_key_line_once_after_owner_feedback(self):
+        self._edited_proposal()
+        body = ("Old plan.\n<!-- inspector-key: %s -->\n\n## Owner feedback\n- shorter" % CI_KEY)
+        self.world.marked[ALPHA][0]["body"] = body
+        self.world.bodies[(ALPHA, 40)] = body
+        seen = []
+
+        def revise(world, sess):
+            with open(os.path.join(sess["cwd"], "draft", "body.md"), encoding="utf-8") as fh:
+                seen.append(fh.read())
+            drafts_issue(body="Short plan.\n\n## Owner feedback\n- shorter\n")(world, sess)
+
+        self.world.on_session = revise
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(seen, ["Old plan.\n\n## Owner feedback\n- shorter"])
+        written = self.world.body_edits[0][4]
+        self.assertEqual(written.count("inspector-key"), 1)
+        self.assertEqual(written.splitlines()[-1], "<!-- inspector-key: %s -->" % CI_KEY)
+        self.assertTrue(written.startswith("Short plan.\n\n## Owner feedback\n- shorter\n\n"), written)
 
 
 class HelperTests(DailyCase):
@@ -845,6 +1243,15 @@ class HelperTests(DailyCase):
         self.assertEqual(item.issue_url, "https://github.com/%s/issues/12" % ALPHA)
         retry = daily.make_item(f, "%s#12" % ALPHA, "create-retry")
         self.assertIsNone(retry.issue_url)
+
+    def test_make_item_carries_the_note_of_a_draft_that_was_not_filed(self):
+        f = dataclasses.replace(self._finding("ci"), key="ci:%s:CI" % ALPHA)
+        item = daily.make_item(f, None, "review-failed", note="「t」卡在 team review")
+        self.assertEqual((item.state, item.note, item.issue_url),
+                         ("review-failed", "「t」卡在 team review", None))
+        # a draft that was not filed links nothing, whatever ref it is given
+        self.assertIsNone(daily.make_item(f, "%s#12" % ALPHA, "review-failed", note="n").issue_url)
+        self.assertIsNone(daily.make_item(f, "%s#12" % ALPHA, "reviewed").note)
 
     def test_logging_handlers_mask_registered_secrets(self):
         root = logging.getLogger("inspector")

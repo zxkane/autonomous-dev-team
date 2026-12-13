@@ -13,9 +13,8 @@ from inspector.config import Host
 from inspector.model import Limits
 from inspector.runner import Deps
 from inspector.state import Record, State, StateStore
-from world import (ALPHA, BETA, GH_TOKEN, NOW, PASS2, PIPELINE, PRIVATE_PATTERNS, SLACK_TOKEN,
-                   JobCase,
-                   bot_comment, creates_issue, status)
+from world import (ALPHA, BETA, DRAFT_TITLE, GH_TOKEN, NOW, PASS2, PIPELINE, PRIVATE_PATTERNS,
+                   SLACK_TOKEN, JobCase, bot_comment, drafts_issue, status)
 
 UTC = datetime.timezone.utc
 SINCE = NOW - datetime.timedelta(days=7)  # 2026-12-05 01:00 UTC
@@ -83,12 +82,13 @@ def report_session(summary=("• 本周合并 3 个 PR",), details=("细节一",
 
 
 def sessions(report, create=None):
-    """One on_session hook: the report session has no input.json."""
+    """One on_session hook: the report session has no input.json; a proposal
+    session drafts with `create`, by default a draft that passes its review."""
     def hook(world, sess):
         if sess["input"] is None:
             report(world, sess)
         else:
-            (create or creates_issue())(world, sess)
+            (create or drafts_issue())(world, sess)
     return hook
 
 
@@ -881,20 +881,11 @@ class ReportFlowTests(WeeklyCase):
 
 
 class SuggestionTests(WeeklyCase):
-    def numbered(self, first=70):
-        counter = {"n": first}
-
-        def hook(world, sess):
-            number = counter["n"]
-            counter["n"] += 1
-            creates_issue(number)(world, sess)
-        return hook
-
     def use(self, suggestions=None, raw=None, create=None, **kw):
         kw.setdefault("details", ())
         self.world.on_session = sessions(
             report_session(suggestions=suggestions, raw=raw, capture=self.captured, **kw),
-            create or self.numbered())
+            create or drafts_issue())
 
     def test_suggestions_capped_at_3_and_config_ones_not_proposed(self):
         self.use([suggestion("one", title="一"), suggestion("cfg", kind="config", title="只改配置"),
@@ -950,16 +941,17 @@ class SuggestionTests(WeeklyCase):
         self.assertEqual((finding["kind"], finding["key"], finding["detail"], finding["title"]),
                          ("suggestion", "suggestion:%s:one" % ALPHA, "Evidence and effect.", "一"))
         self.assertEqual(sess["input"]["action"], "create")
-        self.assertEqual(sess["env"]["GH_TOKEN"], GH_TOKEN)
-        self.assertEqual(sess["guard"]["write_repos"], [ALPHA])
-        self.assertEqual(sess["guard"]["allowed_labels"], ["proposal"])
+        self.assertTrue(sess["env"].get("GH_TOKEN") == GH_TOKEN, "the session gets the first token")
+        self.assertEqual(sess["guard"]["write_repos"], [])
+        self.assertEqual(sess["guard"]["allowed_labels"], [])
         state = self.state()
         rec = state.findings["suggestion:%s:one" % ALPHA]
-        self.assertEqual((rec.kind, rec.issue, rec.project), ("suggestion", "%s#70" % ALPHA, "alpha"))
+        self.assertEqual((rec.kind, rec.issue, rec.project), ("suggestion", "%s#77" % ALPHA, "alpha"))
         self.assertEqual(state.created_today(NOW, "UTC"), 1)
-        self.assertEqual(state.threads["%s#70" % ALPHA], "1700000000.000001")
+        self.assertEqual(state.threads["%s#77" % ALPHA], "1700000000.000001")
+        self.assertEqual([c[:3] for c in self.world.created], [(ALPHA, 77, DRAFT_TITLE)])
         self.assertEqual([e[1:] for e in self.world.edits],
-                         [(ALPHA, 70, ["proposal-reviewed"], ["proposal"])])
+                         [(ALPHA, 77, ["proposal-reviewed"], ["proposal"])])
 
     def test_public_suggestion_naming_a_private_repo_is_not_proposed(self):
         self.use([suggestion("leak", repo=BETA, title="跟进 alpha",
@@ -1106,7 +1098,7 @@ class SuggestionTests(WeeklyCase):
                          any(d.endswith("beta-main") for d in fetched),
                          os.path.exists(os.path.join(work, "session-0")),
                          os.path.exists(os.path.join(work, "guard-0.json"))))
-            creates_issue()(world, sess)
+            drafts_issue()(world, sess)
 
         self.world.on_session = sessions(
             report_session(suggestions=[suggestion("pub", repo=BETA, title="公开的"),
@@ -1165,6 +1157,16 @@ class SuggestionTests(WeeklyCase):
         text = self.posts[0]["text"]
         self.assertIn("• %s 数据读取失败：源码下载（详见日志）" % ALPHA, text)
         self.assertIn("• 建议：一", text)
+
+    def test_suggestion_review_failed(self):
+        self.use([suggestion("one", title="一")], create=drafts_issue(rounds=("fail", "fail")))
+        self.assertEqual(self.run_weekly(), 0)
+        text = self.posts[0]["text"]
+        self.assertIn("• 建议：一 → 没建：「%s」卡在 team review，要点见线程" % DRAFT_TITLE, text)
+        self.assertNotIn("不会自动重试", text)  # not turned into create-failed
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertIn("suggestion:%s:one" % ALPHA, self.state().review_failures)
+        self.assertEqual(self.state().attempts, {})
 
     def test_failed_creation_is_counted_and_the_weekly_reset_clears_it(self):
         self.use([suggestion("one", title="一")], create=lambda w, s: None)

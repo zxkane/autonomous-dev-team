@@ -1,11 +1,80 @@
 import io
 import os
+import shlex
 import tarfile
 import tempfile
 import types
 import unittest
 
-from inspector import proposal_flow
+from inspector import daily, proposal_flow, review
+from inspector.runner import Deps
+from world import ALPHA, BETA, NOW, JobCase, ci_run, drafts_issue
+
+
+class SessionSetupTests(JobCase):
+    """What a proposal session is given: no GitHub writes, and a panel config
+    it cannot change."""
+
+    def run_daily(self):
+        deps = Deps(self.world, self.http_post, lambda: NOW)
+        self.assertEqual(daily.run_daily(self.cfg, deps, NOW, False), 0)
+
+    def test_guard_config_has_no_write_repos(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue()
+        self.run_daily()
+        sess = self.world.sessions[0]
+        self.assertTrue(sess["guard_path"].endswith(os.sep + "guard-0.json"))
+        self.assertEqual(sess["guard"]["write_repos"], [])
+        self.assertEqual(sess["guard"]["allowed_labels"], [])
+        self.assertEqual(sess["guard"]["write_dirs"], [sess["cwd"]])
+
+    def test_panel_config_outside_workdir_and_purged(self):
+        # alpha is private, beta public: alpha's session runs first
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.runs[BETA] = [ci_run(BETA)]
+        seen = []
+
+        def look(world, sess):
+            work, name = os.path.split(sess["cwd"])
+            panel = os.path.join(work, "panel-%s.json" % name.rsplit("-", 1)[1])
+            seen.append((sess["input"]["repo"], name, os.path.isfile(panel),
+                         proposal_flow.inside(panel, sess["cwd"]),
+                         os.path.exists(os.path.join(work, "panel-0.json")),
+                         review.load_panel_config(panel),
+                         oct(os.stat(panel).st_mode & 0o777)))
+            drafts_issue()(world, sess)
+
+        self.world.on_session = look
+        self.run_daily()
+        self.assertEqual([s[:5] for s in seen], [(ALPHA, "session-0", True, False, True),
+                                                 (BETA, "session-1", True, False, False)])
+        self.assertEqual(seen[0][5], review.PanelConfig(
+            workdir=self.world.sessions[0]["cwd"], llm_team="/s/llm_team.sh",
+            team_config="/s/team.yaml", team="inspector", timeout_seconds=900, min_responders=3,
+            repo=ALPHA, action="create"))
+        self.assertEqual(seen[1][5].repo, BETA)
+        self.assertEqual(seen[0][6], "0o600")
+
+    def test_prompt_names_review_commands(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue()
+        self.run_daily()
+        sess = self.world.sessions[0]
+        prompt = sess["argv"][sess["argv"].index("-p") + 1]
+        panel = os.path.join(os.path.dirname(sess["cwd"]), "panel-0.json")
+        for n in (1, 2):
+            self.assertIn("round %d: python3 -I %s %s %d" % (
+                n, shlex.quote(proposal_flow.TEAM_SCRIPT), shlex.quote(panel), n), prompt)
+
+
+class ReviewCommandTests(unittest.TestCase):
+    def test_review_commands_quote_their_paths(self):
+        one, two = proposal_flow.review_commands("/work/a dir/panel-0.json")
+        self.assertEqual(shlex.split(one), ["python3", "-I", proposal_flow.TEAM_SCRIPT,
+                                            "/work/a dir/panel-0.json", "1"])
+        self.assertEqual(shlex.split(two)[-1], "2")
+        self.assertTrue(os.path.isfile(proposal_flow.TEAM_SCRIPT))
 
 
 class PurgeTests(unittest.TestCase):
@@ -25,6 +94,19 @@ class PurgeTests(unittest.TestCase):
             self.assertFalse(os.path.exists(dirs["a2"]))
             self.assertTrue(os.path.isdir(dirs["pub"]))
             self.assertEqual(code_dirs, {"example-org/public": dirs["pub"]})
+
+    def test_a_private_session_s_files_and_panel_config_are_deleted(self):
+        with tempfile.TemporaryDirectory() as work:
+            made = [os.path.join(work, "session-0", "draft"), os.path.join(work, "guard-0.json"),
+                    os.path.join(work, "panel-0.json"), os.path.join(work, "panel-1.json")]
+            os.makedirs(made[0])
+            for path in made[1:]:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("{}")
+            runner = proposal_flow.ProposalRunner(
+                types.SimpleNamespace(), None, None, None, None, work, None, {}, [])
+            runner._purge_private({"example-org/public"}, [0])
+            self.assertEqual(os.listdir(work), ["panel-1.json"])  # not a private session's
 
 
 class FetchTests(unittest.TestCase):

@@ -360,7 +360,12 @@ class _Run:
             # Link only what was folded: the finding's own record holds the
             # issue ref once the proposal covers it.
             own: Optional[Record] = self.state.findings.get(f.key)
-            item = make_item(f, own.issue if own else None, out.states.get(key))
+            ref, code = (own.issue if own else None), out.states.get(key)
+            if code == "unchanged" and not ref:
+                # The update did not pass its review: link the issue it was for.
+                shared = self.state.findings.get(key)
+                ref = shared.issue if shared else None
+            item = make_item(f, ref, code, note=out.root_notes.get(key))
             if item is None:
                 logger.warning("no message line for %s", f.key)
             else:

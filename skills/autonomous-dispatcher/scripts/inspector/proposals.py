@@ -364,14 +364,19 @@ def verify_created(gh, repo: str, key: str, app_login: str) -> Optional[int]:
     return min(numbers)
 
 
-def render_prompt(action: Action, *, workdir: str, code_dir: str, public: bool) -> str:
+def render_prompt(action: Action, *, workdir: str, code_dir: str, public: bool,
+                  review_commands: Tuple[str, str]) -> str:
+    """The proposal session's prompt. review_commands are the shell commands
+    that run round 1 and round 2 of the team review."""
     with open(PROMPT_FILE, encoding="utf-8") as fh:
         template = string.Template(fh.read())
     public_rule = string.Template(PUBLIC_RULE).substitute(repo=action.repo) if public else ""
+    round_1, round_2 = review_commands
     return template.substitute(
         repo=action.repo, workdir=workdir, code_dir=code_dir, key=action.key,
         issue=str(action.issue_no) if action.issue_no is not None else "none",
-        action=action.kind, public_rule=public_rule)
+        action=action.kind, public_rule=public_rule,
+        review_round_1=round_1, review_round_2=round_2)
 
 
 def session_input(action: Action, *, public: bool, dependabot_prs: List[dict],

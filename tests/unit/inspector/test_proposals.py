@@ -719,28 +719,42 @@ class VerifyCreatedTests(unittest.TestCase):
 
 
 class PromptTests(unittest.TestCase):
+    COMMANDS = ("python3 -I /opt/team_review.py /work/panel-0.json 1",
+                "python3 -I /opt/team_review.py /work/panel-0.json 2")
+
     def render(self, kind="create", public=True, issue_no=None, repo=REPO, key=KEY):
         act = Action(kind, repo, key, [ci(repo)], issue_no)
         return proposals.render_prompt(act, workdir="/work/d", code_dir="/work/code",
-                                       public=public)
+                                       public=public, review_commands=self.COMMANDS)
 
     def test_rendered_prompt_fills_every_placeholder(self):
         text = self.render(issue_no=None)
-        self.assertIn("gh issue create -R %s --title" % REPO, text)
-        self.assertIn("--body-file /work/d/issue-body.md --label proposal", text)
-        self.assertIn("<!-- inspector-key: %s -->" % KEY, text)
-        self.assertIn("Your action: create.", text)
-        self.assertIn('"$(cat /work/d/codex-prompt.md)"', text)
-        self.assertIn("--skip-git-repo-check", text)
-        self.assertNotIn("$repo", text)
-        self.assertNotIn("$$", text)
-        self.assertIn("/work/code", text)
+        self.assertIn("proposal session for %s." % REPO, text)
+        self.assertIn("Action: create. Key: %s. Issue: none." % KEY, text)
+        self.assertIn("Inputs: /work/d/input.json (the findings and their evidence) and the "
+                      "source of %s at /work/code." % REPO, text)
+        self.assertIn("   round 1: %s\n   round 2: %s\n" % self.COMMANDS, text)
+        self.assertNotIn("$", text)
 
     def test_update_prompt_names_the_issue(self):
         text = self.render("update", issue_no=17, key="cveissue:" + REPO)
-        self.assertIn("Your action: update.", text)
-        self.assertIn("Issue #17 in %s" % REPO, text)
-        self.assertIn("gh issue edit 17 -R %s --body-file" % REPO, text)
+        self.assertIn("Action: update. Key: cveissue:%s. Issue: 17." % REPO, text)
+
+    def test_prompt_names_the_draft_and_review_files(self):
+        text = self.render()
+        for path in ("/work/d/draft/title.txt", "/work/d/draft/body.md",
+                     "/work/d/draft/update-comment.md", "/work/d/review/result.json"):
+            self.assertIn(path, text)
+        self.assertNotIn("/work/d/result.json", text)
+        self.assertIn("write /work/d/review/result.json for the rounds you ran and stop", text)
+
+    def test_prompt_gives_no_github_write_and_no_codex_command(self):
+        text = self.render()
+        self.assertIn("You cannot write to GitHub: your token is read-only and the guard refuses "
+                      "gh issue create, comment and edit.", text)
+        for needle in ("gh issue edit", "gh issue comment", "--body-file", "--label", "codex",
+                       "<!-- inspector-key", "<!-- inspector-review", "issue-body.md"):
+            self.assertNotIn(needle, text)
 
     def test_public_rule_only_for_public_repos(self):
         self.assertIn('"a downstream project"', self.render(public=True))
@@ -748,43 +762,17 @@ class PromptTests(unittest.TestCase):
         self.assertNotIn("%s is public" % REPO, self.render(public=False))
         self.assertNotIn("a downstream project", self.render(public=False))
 
-    def test_prompt_carries_the_added_rules_and_guard_line(self):
-        text = self.render()
-        for rule in (
-                "Create and change files with the Write and Edit tools; do not write files "
-                "from Bash, except the `gh issue view … > $workdir/issue-body.md` given below.",
-                "Use the create-issue skill only to draft the body; run none of the gh or "
-                "git commands it suggests. Run each `gh issue create`, `gh issue edit` and "
-                "`gh issue comment` command given here alone, in a Bash call of its own.",
-                "In plan-eng-review, skip the Outside Voice step and any step that runs "
-                "another model or opens a browser; the codex review below is the outside "
-                "review.",
-                "A guard checks every command. If it denies one, do not try to reach the same "
-                "effect another way. When the reason names a form to use instead, you may run "
-                "the command once more in that form. When a denied command only reads and "
-                "the action can be done without it, skip that step and carry on; otherwise "
-                "— including a `gh issue create`, `gh issue edit` or `gh issue comment` that "
-                "is denied with no form named, or still denied after its one retry — say so "
-                "in your final message and stop."):
-            self.assertIn(rule.replace("$workdir", "/work/d"), text)
-        self.assertNotIn("do not retry it in another form", text)
-        # A denied read no longer ends the session by itself (F6).
-        self.assertNotIn("in that form; otherwise say so", text)
-        # A denied write may take its one retry in the form the reason names (a
-        # create without a label is told to add --label proposal).
-        self.assertNotIn("or when a `gh issue create`, `gh issue edit` or `gh issue comment` "
-                         "is denied, say so", text)
-
     def test_reserved_strings_rule_agrees_with_the_guard(self):
-        # Rule 13 forbids the pipeline's markers by their form and lists every
+        # One rule forbids the pipeline's markers by their form and lists every
         # other string the guard reserves; the two must not drift apart (P7).
         text = self.render()
+        self.assertIn("- Never write the strings inspector-key or inspector-review. The inspector "
+                      "adds its own markers.", text)
         lead = "Never write any of these strings anywhere: "
         rules = [line for line in text.splitlines() if lead in line]
         self.assertEqual(len(rules), 1, rules)
         form, _, listed = rules[0].partition(lead)
-        for needle in ("`inspector-key`", "`inspector-review`", "`<!-- <name>: … -->`",
-                       "`<!-- <name> <key>=… -->`", "followed by a colon"):
+        for needle in ("`<!-- <name>: … -->`", "`<!-- <name> <key>=… -->`", "followed by a colon"):
             self.assertIn(needle, form)
         names = set(pipeline_markers.written_markers()) - pipeline_markers.EXEMPT
         by_form = {m for m in guard.RESERVED_MARKERS if pipeline_markers.marker_name(m) in names}
@@ -793,12 +781,13 @@ class PromptTests(unittest.TestCase):
 
     def test_prompt_covers_the_unattended_conventions(self):
         text = self.render()
-        for needle in ("Never add `autonomous`", "`no-auto-close`", "`proposal`",
-                       "Never print environment variables", "git push",
-                       "never ask a question", "recommended option",
-                       "/work/d/input.json", "create-issue skill", "plan-eng-review",
-                       "codex exec", "inspector-review: round=1", "round=2",
-                       "gh issue comment"):
+        for needle in ("Write only under /work/d.", "Never set run_in_background.",
+                       "never ask a question", "recommended option", "Outside Voice",
+                       "Web research runs in Aside", "the team review below is the outside review",
+                       "create-issue skill", "plan-eng-review", "timeout 1200000",
+                       "PANEL: unavailable", "## Owner feedback",
+                       "Never change the draft after the last round you ran.",
+                       "End with one line: RESULT: pass, RESULT: fail or RESULT: unavailable."):
             self.assertIn(needle, text)
 
 

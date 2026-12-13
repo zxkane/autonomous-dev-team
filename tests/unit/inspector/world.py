@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from inspector import review
 from inspector.config import (Config, Host, ModelCfg, PipelineRepo, ReviewCfg, SessionApp,
                               Slack, Watchdog)
 from inspector.model import Limits, Project
@@ -26,9 +27,18 @@ PIPELINE = "example-org/pipeline"
 # secret-word plus the private project alpha: owner/name, then its bounded name and id
 PRIVATE_PATTERNS = ["secret-word", r"example\-org/alpha", r"(?<![A-Za-z0-9])alpha(?![A-Za-z0-9])"]
 BOT = "example-app[bot]"
+HOST = "example-owner"  # the login of the host's own gh
 SLACK_TOKEN = "xoxb" + "-daily-test-token"
 GH_TOKEN = "ghs_" + "Z9y8X7w6" * 5
 ISO = "%Y-%m-%dT%H:%M:%SZ"
+FIRST_ISSUE = 77  # the number `gh issue create` gives the first issue it makes
+DRAFT_TITLE = "Fix the failing check"  # drafts_issue's title for a new issue
+
+
+def minted_token(i):
+    """The i-th token the World mints, counted from 0: GH_TOKEN, then tokens of
+    the same shape that differ from it and from each other."""
+    return GH_TOKEN if i == 0 else "ghs_%04d" % i + "Z9y8X7w6" * 4 + "Z9y8"
 
 
 def ok(obj):
@@ -75,7 +85,10 @@ def make_tar(path, top="repo-main"):
 
 
 class World(Runner):
-    """Every call is recorded in `calls`."""
+    """Every call is recorded in `calls`. A gh call whose GH_TOKEN is one the
+    World minted acts as the App (BOT); any other acts as the host's own gh
+    (HOST). Times the World stamps (comments, edits, new issues) are NOW plus
+    one second per recorded call, so a later call gets a later time."""
 
     def __init__(self, tmp):
         self.tmp = tmp
@@ -83,6 +96,8 @@ class World(Runner):
         self.sessions = []
         self.slack_token_ok = True
         self.mint_ok = True
+        self.mints_left = None  # None: every mint works; n: only the next n do
+        self.tokens = []  # every token minted, in order
         self.crontab = ""
         self.runs, self.issues, self.prs, self.dependabot = {}, {}, {}, {}
         self.comments, self.marked, self.status = {}, {}, {}
@@ -91,10 +106,16 @@ class World(Runner):
         self.fail = set()  # (repo, kind)
         self.osv_reports = {}  # project name -> osv-scanner JSON
         self.on_session = None
-        self.edits = []
+        self.edits = []  # (call index, repo, number, add, remove) of label edits
         self.closes = []  # (repo, number)
         self.issue_comments = []  # (repo, number, body) of `gh issue comment`
-        self._last_input = None
+        self.titles = {}  # (repo, n) -> issue title; unset: "Proposal <n>"
+        self.next_issue = FIRST_ISSUE
+        self.fail_create = False  # True: `issue create` fails; "lost": it makes the issue, then fails
+        self.fail_comment = False  # the App's comments fail; the host's still go through
+        self.created = []  # (repo, number, title, body, labels, token) per issue `issue create` made
+        self.body_edits = []  # (call index, repo, number, title, body, token) per text edit
+        self.on_create = None  # on_create(world, repo, number), right after `issue create` made it
         # the weekly job's reads
         self.merged = {}  # repo -> PR dicts for `pr list --state merged`
         self.week_runs = {}  # repo -> run dicts for `run list --created`
@@ -126,9 +147,84 @@ class World(Runner):
                 {"createdAt": at, "label": {"name": label}} for label, at in events]}}
         return ok({"data": {"repository": out}})
 
-    def _gh(self, argv, stdout_path):
+    # -- the fake GitHub's issues -----------------------------------------
+
+    def clock(self):
+        """NOW plus one second per recorded call, as an ISO time."""
+        return (NOW + datetime.timedelta(seconds=len(self.calls))).strftime(ISO)
+
+    def is_open(self, repo, number):
+        """False only for an issue whose (single) status says it is closed."""
+        entry = self.status.get((repo, number))
+        if isinstance(entry, dict):
+            return entry["data"]["repository"]["issue"]["state"] == "OPEN"
+        return True
+
+    def body_of(self, repo, number):
+        """The issue's body: from `bodies`, else from its marked listing, else ""."""
+        if (repo, number) in self.bodies:
+            return self.bodies[(repo, number)]
+        for issue in self.marked.get(repo, []):
+            if issue["number"] == number:
+                return issue["body"]
+        return ""
+
+    def add_issue(self, repo, title, body, labels=("proposal",), *, app=True):
+        """Open the next issue: listed with its author and body, its title and
+        an open status. Returns its number."""
+        number = self.next_issue
+        self.next_issue += 1
+        self.marked.setdefault(repo, []).append({
+            "number": number, "author": {"login": "app/example-app" if app else HOST},
+            "body": body})
+        self.titles[(repo, number)] = title
+        self.bodies[(repo, number)] = body
+        self.status[(repo, number)] = status(tuple(labels), created=self.clock())
+        self.comments.setdefault((repo, number), [])
+        return number
+
+    def set_text(self, repo, number, title, body):
+        """Change an issue's text as an edit does: its listing follows and its
+        lastEditedAt is now. A title of None keeps the title."""
+        if title is not None:
+            self.titles[(repo, number)] = title
+        self.bodies[(repo, number)] = body
+        for issue in self.marked.get(repo, []):
+            if issue["number"] == number:
+                issue["body"] = body
+        entry = self.status.get((repo, number))
+        for value in entry if isinstance(entry, list) else [entry]:
+            if isinstance(value, dict):
+                value["data"]["repository"]["issue"]["lastEditedAt"] = self.clock()
+
+    def owner_edits(self, repo, number, body):
+        """The owner rewrites the body of an issue on GitHub."""
+        self.set_text(repo, number, None, body)
+
+    def github_writes(self):
+        """Every `gh issue create`, `gh issue comment` and `gh issue edit` call, in order."""
+        return [c for c in self.calls if c["argv"][:2] == ["gh", "issue"]
+                and c["argv"][2] in ("create", "comment", "edit")]
+
+    def write_log(self):
+        """github_writes() in short: "create", "comment", "edit" (title and
+        body) or "label +added -removed"."""
+        out = []
+        for c in self.github_writes():
+            argv = c["argv"]
+            if argv[2] == "edit" and "--body-file" not in argv:
+                labels = ["+" + argv[i + 1] for i, a in enumerate(argv) if a == "--add-label"]
+                labels += ["-" + argv[i + 1] for i, a in enumerate(argv) if a == "--remove-label"]
+                out.append("label " + " ".join(labels))
+            else:
+                out.append(argv[2])
+        return out
+
+    def _gh(self, argv, stdout_path, env=None, input=None):
         repo = self._repo(argv)
         sub = tuple(argv[1:3])
+        token = (env or {}).get("GH_TOKEN")
+        app = token is not None and token in self.tokens
 
         def guarded(kind, value):
             if (repo, kind) in self.fail:
@@ -143,8 +239,9 @@ class World(Runner):
                 return guarded("runs since", self.week_runs.get(repo, []))
             return guarded("run list", self.runs.get(repo, []))
         if sub == ("issue", "list"):
-            if "number,author,body" in argv:
-                return guarded("marked", self.marked.get(repo, []))
+            if "number,author,body" in argv:  # --state open: a closed issue is not listed
+                return guarded("marked", [i for i in self.marked.get(repo, [])
+                                          if self.is_open(repo, i["number"])])
             if option("--state") == "all":
                 return guarded("issues since", self.week_issues.get(repo, []))
             return guarded("issue list", self.issues.get(repo, []))
@@ -155,7 +252,31 @@ class World(Runner):
                 return guarded("merged", self.merged.get(repo, []))
             return guarded("pr list", self.prs.get(repo, []))
         if sub == ("issue", "view"):
-            return guarded("issue_body", {"body": self.bodies.get((repo, int(argv[3])), "")})
+            number = int(argv[3])
+            if option("--json") == "title,body":
+                return guarded("issue view", {
+                    "title": self.titles.get((repo, number), "Proposal %d" % number),
+                    "body": self.body_of(repo, number)})
+            return guarded("issue view", {"body": self.body_of(repo, number)})
+        if sub == ("issue", "create"):
+            if self.fail_create is True:
+                return Result(1, "", "HTTP 502\n")
+            title = option("--title")
+            labels = [argv[i + 1] for i, a in enumerate(argv) if a == "--label"]
+            number = self.add_issue(repo, title, input, labels, app=app)
+            self.created.append((repo, number, title, input, labels, token))
+            if self.on_create:
+                self.on_create(self, repo, number)
+            if self.fail_create == "lost":  # made on GitHub, but the reply never came
+                return Result(1, "", "HTTP 502\n")
+            return ok("https://github.com/%s/issues/%d\n" % (repo, number))
+        if sub == ("issue", "edit") and "--body-file" in argv:
+            number = int(argv[3])
+            if (repo, "edit") in self.fail:
+                return Result(1, "", "HTTP 502\n")
+            self.body_edits.append((len(self.calls), repo, number, option("--title"), input, token))
+            self.set_text(repo, number, option("--title"), input)
+            return ok("")
         if sub == ("issue", "edit"):
             number = int(argv[3])
             add = [argv[i + 1] for i, a in enumerate(argv) if a == "--add-label"]
@@ -168,9 +289,13 @@ class World(Runner):
                 nodes[:] = [{"name": n} for n in names]
             return ok("")
         if sub == ("issue", "comment"):
-            if (repo, "issue comment") in self.fail:
+            if (repo, "issue comment") in self.fail or (app and self.fail_comment):
                 return Result(1, "", "HTTP 502\n")
-            self.issue_comments.append((repo, int(argv[3]), self._last_input))
+            number = int(argv[3])
+            self.issue_comments.append((repo, number, input))
+            self.comments.setdefault((repo, number), []).append({
+                "user": {"login": BOT if app else HOST}, "body": input,
+                "created_at": self.clock()})
             return ok("")
         if sub == ("issue", "close"):
             if (repo, "close") in self.fail:
@@ -228,14 +353,13 @@ class World(Runner):
     def run(self, argv, *, input=None, timeout=None, env=None, cwd=None, stdout_path=None):
         self.calls.append({"argv": list(argv), "env": env, "cwd": cwd, "input": input,
                            "timeout": timeout})
-        self._last_input = input
         head = argv[0]
         if head == "aws":
             return ok(SLACK_TOKEN + "\n") if self.slack_token_ok else Result(255, "", "denied")
         if head == "crontab":
             return ok(self.crontab)
         if head == "gh":
-            return self._gh(list(argv), stdout_path)
+            return self._gh(list(argv), stdout_path, env, input)
         if head == "git":
             text = self.worktrees.get(argv[2])
             return Result(1, "", "fatal: not a git repository\n") if text is None else ok(text)
@@ -246,8 +370,14 @@ class World(Runner):
             if self.metrics_report is None:
                 return Result(1, "", "metrics-report: could not read\n")
             return ok(self.metrics_report)
-        if head == "bash":
-            return ok(GH_TOKEN + "\n") if self.mint_ok else Result(1, "", "no key")
+        if head == "bash":  # the token script
+            if not self.mint_ok or self.mints_left == 0:
+                return Result(1, "", "no key")
+            if self.mints_left is not None:
+                self.mints_left -= 1
+            token = minted_token(len(self.tokens))
+            self.tokens.append(token)
+            return ok(token + "\n")
         if head == "cc":
             self._session(list(argv), env, cwd)
             with open(stdout_path, "w", encoding="utf-8") as fh:
@@ -259,19 +389,73 @@ class World(Runner):
         return sum(1 for c in self.calls if c["argv"][0] == head)
 
 
-def creates_issue(number=77, marker=PASS2, ids=None):
-    """A session that files issue `number` with a review marker. Its body
-    names the advisory IDs of every finding in the input, or only `ids`."""
+def _read_file(path):
+    """The text of `path`, or None when it does not exist."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def _write_file(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def drafts_issue(*, title=None, body=None, rounds=("pass",), answered=4, needed=3,
+                 point="Step 2 names the wrong job", update_comment="Folds the new advisories.",
+                 result=True, edit_after=False):
+    """A proposal session that drafts and reviews, as the prompt asks: the
+    draft under draft/, one panel file per round (hashed over that round's
+    draft) and review/result.json. A "fail" round has one panel point that the
+    session confirms; a "pass" round has none. The last round has `answered`
+    of at least four members answer and needs `needed`.
+
+    title None keeps draft/title.txt (the issue's title for an update or a
+    rereview), else DRAFT_TITLE. body None keeps draft/body.md (else a stock
+    body) and adds a line naming every advisory ID in input.json. result False
+    leaves result.json out; edit_after changes the body after the last round."""
     def hook(world, sess):
-        repo, key = sess["input"]["repo"], sess["input"]["key"]
-        named = ids if ids is not None else [
-            i for f in sess["input"]["findings"] for i in f["ids"]]
-        body = "body %s\n<!-- inspector-key: %s -->" % (" ".join(named), key)
-        world.marked.setdefault(repo, []).append({
-            "number": number, "author": {"login": "app/example-app"}, "body": body})
-        world.bodies[(repo, number)] = body
-        world.status[(repo, number)] = status()
-        world.comments[(repo, number)] = [bot_comment(marker)]
+        work, data = sess["cwd"], sess["input"]
+        draft = os.path.join(work, review.DRAFT_DIR)
+        title_path = os.path.join(draft, review.TITLE_FILE)
+        body_path = os.path.join(draft, review.BODY_FILE)
+        final_title = title if title is not None else (_read_file(title_path) or DRAFT_TITLE)
+        if body is not None:
+            final_body = body
+        else:
+            final_body = _read_file(body_path) or "Proposed change.\n"
+            ids = [i for f in data["findings"] for i in f["ids"]]
+            if ids:
+                final_body = final_body.rstrip() + "\n\nAdvisories: %s\n" % ", ".join(ids)
+        entries = []
+        for n, outcome in enumerate(rounds, 1):
+            last = n == len(rounds)
+            text = final_body if last else final_body.rstrip() + "\n(round %d draft)\n" % n
+            count = answered if last else 4
+            members = ["m%d" % i for i in range(1, max(count, 4) + 1)]
+            answers = {m: review.MemberAnswer("pass", ()) for m in members[:count]}
+            team = []
+            if outcome == "fail":
+                answers[members[0]] = review.MemberAnswer("fail", (point,))
+                team.append({"member": members[0], "index": 1, "confirmed": True,
+                             "why": "the job list says so"})
+            review.write_panel(
+                os.path.join(review.round_dir(work, n), review.PANEL_FILE),
+                review.Panel(n, review.draft_sha256(final_title, text), needed, answers,
+                             tuple(members[count:])))
+            entries.append({"round": n, "eng": {"verdict": "pass", "points": []}, "team": team})
+        _write_file(title_path, final_title)
+        _write_file(body_path, final_body)
+        if data["action"] == "update" and update_comment is not None:
+            _write_file(os.path.join(draft, review.UPDATE_COMMENT_FILE), update_comment)
+        if result:
+            _write_file(os.path.join(work, review.REVIEW_DIR, review.RESULT_FILE),
+                        json.dumps({"rounds": entries}))
+        if edit_after:
+            _write_file(body_path, final_body + "\nEdited after the review.\n")
     return hook
 
 

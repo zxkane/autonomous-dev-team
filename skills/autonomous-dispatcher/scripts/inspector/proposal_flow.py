@@ -1,10 +1,18 @@
 """The proposal session flow that the daily and the weekly job share.
 
-One action is one model session: mint the repo token, write the session
-input and its guard config, run the session, check what it left on GitHub and
-record the outcome. The flow also keeps the order that protects private
-source (private repos first, then a purge before the first public session),
-so the two jobs cannot drift apart on those rules.
+One action is one model session, and the session only drafts and reviews:
+it gets a read-only App token, a guard that allows no GitHub write, and the
+commands that run the team review. It leaves the draft, each round's panel
+and its own rulings in its work directory. After the session the flow checks
+those files (review.verify). Only a draft that passed is written, and the
+program writes it: check_post on every text, then, as the App with a write
+token minted for this, the issue itself and each round's review comment;
+the host's own gh swaps the label. A draft that did not pass writes nothing
+to GitHub: the flow records why and leaves a note for the run's Slack thread.
+
+The flow also keeps the order that protects private source (private repos
+first, then a purge before the first public session), so the two jobs
+cannot drift apart on those rules.
 """
 import dataclasses
 import datetime
@@ -12,25 +20,34 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import tempfile
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import osv, proposals, session
+from . import guard, messages, osv, proposals, review, session
 from .github import GhError, GitHub
 from .jobs import error_text, write_json
 from .messages import Item
 from .model import Finding
 from .proposals import issue_number
 from .runner import Deps
-from .state import State
+from .state import State, local_day
 
 logger = logging.getLogger("inspector.proposal_flow")
 
-SESSION_LABELS = ["proposal"]
+PROPOSAL_LABELS = ["proposal"]  # the labels of a new proposal
 # R5 states that have no proposal to link
 NO_LINK_CODES = ("create-retry", "create-stuck", "create-failed", "update-retry",
-                 "update-stuck", "deferred")
+                 "update-stuck", "deferred", "review-failed")
+TEAM_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "team_review.py")
+
+
+def review_commands(panel_cfg_path: str) -> Tuple[str, str]:
+    """The shell commands that run round 1 and round 2 of the team review."""
+    one, two = ("python3 -I %s %s %d" % (shlex.quote(TEAM_SCRIPT), shlex.quote(panel_cfg_path), n)
+                for n in (1, 2))
+    return one, two
 
 
 def inside(path: str, directory: str) -> bool:
@@ -38,10 +55,12 @@ def inside(path: str, directory: str) -> bool:
     return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)
 
 
-def make_item(finding: Finding, ref: Optional[str], code: Optional[str]) -> Optional[Item]:
+def make_item(finding: Finding, ref: Optional[str], code: Optional[str],
+              note: Optional[str] = None) -> Optional[Item]:
     """The Slack item for one finding, or None when it cannot be rendered
     faithfully (R17: no idle item without hours, no link without a number).
-    `ref` is the "owner/repo#N" of its proposal, `code` the R5 state."""
+    `ref` is the "owner/repo#N" of its proposal, `code` the R5 state and
+    `note` what the line says about a draft that was not filed."""
     kind = finding.kind
     if kind == "idle" and finding.hours is None:
         return None
@@ -49,10 +68,10 @@ def make_item(finding: Finding, ref: Optional[str], code: Optional[str]) -> Opti
         return Item(kind, finding.project, finding)
     number = issue_number(ref)
     if number is None or code in NO_LINK_CODES:
-        return Item(kind, finding.project, finding, state=code)
+        return Item(kind, finding.project, finding, state=code, note=note)
     return Item(kind, finding.project, finding,
                 issue_url="https://github.com/%s/issues/%d" % (finding.repo, number),
-                issue_no=number, state=code)
+                issue_no=number, state=code, note=note)
 
 
 class RunWide(Exception):
@@ -72,6 +91,10 @@ class Outcome:
     session_error: Optional[str] = None
     updated: int = 0
     sessions: int = 0
+    # action key -> what the root line says about a draft that was not filed
+    root_notes: Dict[str, str] = dataclasses.field(default_factory=dict)
+    # (issue ref, or None for a new issue; text) per draft that was not written
+    thread_notes: List[Tuple[Optional[str], str]] = dataclasses.field(default_factory=list)
 
 
 def _bounded(name: str) -> str:
@@ -96,6 +119,25 @@ def private_patterns(cfg) -> List[str]:
             if pattern and pattern not in out:
                 out.append(pattern)
     return out
+
+
+def _write_snapshot(workdir: str, snapshot: Tuple[str, str]) -> None:
+    """Give an update or rereview session the issue as it is now, less its
+    key line: the inspector adds that line itself when it writes the issue."""
+    draft = os.path.join(workdir, review.DRAFT_DIR)
+    os.makedirs(draft, mode=0o700, exist_ok=True)
+    title, body = snapshot
+    for name, text in ((review.TITLE_FILE, title), (review.BODY_FILE, review.strip_key(body))):
+        with open(os.path.join(draft, name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+
+def _same_text(draft: review.Draft, snapshot: Tuple[str, str]) -> bool:
+    """True when a rereview's draft is the issue it was given: the same title,
+    and the same body once the key line is gone, both stripped."""
+    title, body = snapshot
+    return (title.strip() == draft.title.strip()
+            and review.strip_key(body).strip() == draft.body.strip())
 
 
 class ProposalRunner:
@@ -166,13 +208,14 @@ class ProposalRunner:
 
     def _purge_private(self, public: Set[str], private_indexes, extra_private=()) -> None:
         """Delete everything this run made for non-public repos: unpacked
-        source, session workdirs and guard configs, plus `extra_private`.
+        source, session workdirs, guard and panel configs, plus `extra_private`.
         Fails closed."""
         paths = [tree for repo, tree in self.trees if repo not in public]
         paths += list(extra_private)
         for i in private_indexes:
             paths += [os.path.join(self.work, "session-%d" % i),
-                      os.path.join(self.work, "guard-%d.json" % i)]
+                      os.path.join(self.work, "guard-%d.json" % i),
+                      os.path.join(self.work, "panel-%d.json" % i)]
         try:
             for path in paths:
                 if os.path.isdir(path) and not os.path.islink(path):
@@ -191,16 +234,39 @@ class ProposalRunner:
             if repo not in public:
                 del self.code_dirs[repo]
 
-    def _guard_config(self, action, workdir: str, path: str) -> List[str]:
+    def _guard_config(self, workdir: str, path: str) -> List[str]:
+        """The session writes files under its directories and nothing on GitHub."""
         cfg = self.cfg
         write_dirs = [workdir] + list(cfg.extra_write_dirs)
         write_json(path, {
-            "write_dirs": write_dirs, "write_repos": [action.repo],
+            "write_dirs": write_dirs, "write_repos": [],
             "public_repos": self.public_repos(),
-            "deny_patterns": private_patterns(cfg), "allowed_labels": SESSION_LABELS,
+            "deny_patterns": private_patterns(cfg), "allowed_labels": [],
             "dry_run": False})
         os.chmod(path, 0o600)
         return write_dirs
+
+    def _snapshot(self, action: proposals.Action) -> Optional[Tuple[str, str]]:
+        """The (title, body) of the issue an update or a rereview starts from,
+        read with the host's gh. None when no session runs: the update's issue
+        is closed or held (its findings are held), the rereview's issue is no
+        longer ours (nothing is reported), or GitHub cannot be read (a warning,
+        and no failure is counted)."""
+        repo, n = action.repo, action.issue_no
+        try:
+            st = self.gh.issue_status(repo, n)
+            if action.kind == "update" and (st.state != "OPEN" or proposals._holds(st.labels)):
+                logger.info("%s is no longer open for an update; held", action.key)
+                self.outcome.held.update(f.key for f in action.findings)
+                return None
+            if action.kind == "rereview" and proposals._hands_off(st):
+                logger.info("%s#%d is closed or in the pipeline; no re-review", repo, n)
+                return None
+            return self.gh.issue_text(repo, n)
+        except GhError as exc:
+            logger.warning("cannot read %s#%d before its %s session; skipped: %s", repo, n,
+                           action.kind, error_text(exc))
+            return None
 
     def _act(self, action: proposals.Action, index: int) -> None:
         out, cfg = self.outcome, self.cfg
@@ -209,10 +275,16 @@ class ProposalRunner:
             logger.warning("no source for %s this run; %s %s skipped, no failure counted",
                            action.repo, action.kind, action.key)
             return
+        snapshot = None
+        if action.kind in ("update", "rereview"):
+            snapshot = self._snapshot(action)
+            if snapshot is None:
+                return
         public = action.repo in self.public_repos()
         workdir = os.path.join(self.work, "session-%d" % index)
         os.makedirs(workdir, mode=0o700, exist_ok=True)
         guard_path = os.path.join(self.work, "guard-%d.json" % index)
+        panel_path = os.path.join(self.work, "panel-%d.json" % index)
         dependabot: List[dict] = []
         if action.key.startswith(proposals.CVE_PREFIX):
             try:
@@ -221,27 +293,26 @@ class ProposalRunner:
                 logger.warning("cannot list Dependabot PRs of %s: %s", action.repo,
                                error_text(exc))
         try:
-            token = session.mint_token(self.deps.runner, cfg.session_app, action.repo)
+            token = session.mint_token(self.deps.runner, cfg.session_app, action.repo,
+                                       session.SESSION_PERMISSIONS)
             with open(os.path.join(workdir, "input.json"), "w", encoding="utf-8") as fh:
                 json.dump(proposals.session_input(action, public=public, dependabot_prs=dependabot,
                                                   code_dir=code_dir), fh, indent=1)
-            write_dirs = self._guard_config(action, workdir, guard_path)
+            if snapshot is not None:
+                _write_snapshot(workdir, snapshot)
+            write_dirs = self._guard_config(workdir, guard_path)
+            rc = cfg.review
+            review.write_panel_config(panel_path, review.PanelConfig(
+                workdir, rc.llm_team, rc.team_config, rc.team, rc.timeout_seconds,
+                rc.min_responders, action.repo, action.kind))
             for directory in [workdir, code_dir] + write_dirs:
                 if inside(guard_path, directory):
                     raise ValueError("the guard config must be outside the session's directories")
+                if inside(panel_path, directory):
+                    raise ValueError("the panel config must be outside the session's directories")
             prompt = proposals.render_prompt(action, workdir=workdir, code_dir=code_dir,
-                                             public=public)
-            if action.kind == "update":
-                # Last step before the session: a setup failure changes no label.
-                try:
-                    if not proposals.begin_update(self.gh, action.repo, action.issue_no):
-                        logger.info("%s is no longer open for an update; held", action.key)
-                        out.held.update(f.key for f in action.findings)
-                        return
-                except GhError as exc:
-                    logger.warning("cannot start the update of %s: %s", action.key,
-                                   error_text(exc))
-                    return
+                                             public=public,
+                                             review_commands=review_commands(panel_path))
             if action.kind == "create":
                 # A create session takes one of the day's slots before it
                 # starts, so a session that files nothing still counts.
@@ -259,82 +330,288 @@ class ProposalRunner:
         if not result.ok:
             logger.warning("session for %s %s ended rc!=0 (timed out: %s)", action.kind,
                            action.key, result.timed_out)
-        self._after_session(action)
+        self._after_session(action, workdir, token, snapshot, public)
 
-    def _body(self, repo: str, number: int) -> Optional[str]:
-        """The body of issue `number`, or None when it cannot be read."""
+    # -- after the session -------------------------------------------------
+
+    def _ref(self, action: proposals.Action) -> str:
+        return "%s#%d" % (action.repo, action.issue_no)
+
+    def _after_session(self, action: proposals.Action, workdir: str, token: str,
+                       snapshot: Optional[Tuple[str, str]], public: bool) -> None:
+        """Write a draft that passed its review; for any other verdict write
+        nothing and say why. A create's or an update's findings are reported
+        whatever happened, unless they are held."""
+        verdict = review.verify(workdir, min_responders=self.cfg.review.min_responders)
+        held = False
+        if verdict.outcome == "pass":
+            held = self._write(action, verdict, token, snapshot, public)
+        else:
+            self._not_passed(action, verdict, snapshot)
+        if action.kind in ("create", "update") and not held:
+            self.outcome.acted.extend(action.findings)
+
+    def _fallback_title(self, action: proposals.Action,
+                        snapshot: Optional[Tuple[str, str]]) -> str:
+        """A note's title when the draft's cannot be used: the issue's for an
+        update or a rereview, the first finding's for a create."""
+        if snapshot is not None:
+            return snapshot[0]
+        return action.findings[0].title if action.findings else action.key
+
+    def _note(self, action: proposals.Action, title: str, code: str, points=(),
+              **values) -> None:
+        created = action.kind == "create"
+        self.outcome.thread_notes.append((None if created else self._ref(action),
+                                          messages.review_note(title, created=created, code=code,
+                                                               points=points, **values)))
+
+    def _failed(self, action: proposals.Action, code: str, title: str, **values) -> None:
+        """Nothing (more) is written: count a failed attempt and say why."""
+        out = self.outcome
+        stuck = proposals.record_failure(self.state, action.key, self.cfg.limits.retry_limit)
+        if action.kind == "rereview":
+            out.rereviews.append((self._ref(action), action.issue_no,
+                                  "review-stuck" if stuck else "pending"))
+        else:
+            out.states[action.key] = "%s-%s" % (action.kind, "stuck" if stuck else "retry")
+        self._note(action, title, code, **values)
+
+    def _not_passed(self, action: proposals.Action, verdict: review.Verdict,
+                    snapshot: Optional[Tuple[str, str]]) -> None:
+        if verdict.outcome == "fail":
+            self._review_failed(action, verdict)
+            return
+        title = (verdict.draft.title if verdict.draft is not None
+                 else self._fallback_title(action, snapshot))
+        if verdict.outcome == "unavailable":
+            panel = verdict.rounds[-1].panel
+            logger.warning("%s %s: the review panel had %d of %d answers needed; nothing written",
+                           action.kind, action.key, panel.responded, panel.min_responders)
+            self._failed(action, "unavailable", title, responded=panel.responded,
+                         needed=panel.min_responders)
+        else:
+            logger.warning("%s %s: the review files are not usable (%s); nothing written",
+                           action.kind, action.key, verdict.reason)
+            self._failed(action, "invalid", title)
+
+    def _review_failed(self, action: proposals.Action, verdict: review.Verdict) -> None:
+        """The draft did not pass: write nothing, remember the evidence it
+        covered (review_waiting holds the key until it is worth another try)
+        and say where it stuck, with the points of its last round."""
+        out, cfg = self.outcome, self.cfg
+        last = verdict.rounds[-1]
+        cve = action.key.startswith(proposals.CVE_PREFIX)
+        ids = {i for f in action.findings for i in f.ids} if cve else ()
+        proposals.record_review_failure(self.state, action.key, ids, self.now)
+        stage = messages.stage_text(not last.eng_pass, not last.team_pass)
+        points = ["plan-eng-review: " + p for p in last.eng_points]
+        points += ["[%s] %s" % (p.member, p.text) for p in last.confirmed_points]
+        retry = (local_day(self.now, cfg.timezone)
+                 + datetime.timedelta(days=proposals.REVIEW_RETRY_DAYS)).strftime("%m-%d")
+        title = verdict.draft.title
+        if action.kind == "create":
+            out.states[action.key] = "review-failed"
+            out.root_notes[action.key] = messages.stuck_at(title, stage)
+            code = "review-cve" if cve else "review"
+        elif action.kind == "update":
+            out.states[action.key] = "unchanged"
+            code = "review-cve"
+        else:
+            out.rereviews.append((self._ref(action), action.issue_no, "unchanged"))
+            code = "review-edit"
+        logger.info("%s %s: the draft did not pass its review (%s); nothing written",
+                    action.kind, action.key, stage)
+        self._note(action, title, code, points=points, stage=stage, retry=retry)
+
+    def _write(self, action: proposals.Action, verdict: review.Verdict, token: str,
+               snapshot: Optional[Tuple[str, str]], public: bool) -> bool:
+        """File a draft that passed its review. Every text is checked before
+        anything is written, and the write token is minted only then. Returns
+        True when the update's issue turned out to be held."""
+        cfg, draft = self.cfg, verdict.draft
+        unchanged = action.kind == "rereview" and _same_text(draft, snapshot)
+        texts = [] if unchanged else [("the title", draft.title), ("the body", draft.body)]
+        if action.kind == "update":
+            if draft.update_comment is None:
+                logger.warning("update %s: the draft has no update comment; nothing written",
+                               action.key)
+                self._failed(action, "invalid", draft.title)
+                return False
+            texts.append(("the update comment", draft.update_comment))
+        total = len(verdict.rounds)
+        comments = [review.comment_body(rnd, total) for rnd in verdict.rounds]
+        texts += [("the round %d review comment" % rnd.number, text)
+                  for rnd, text in zip(verdict.rounds, comments)]
+        deny = private_patterns(cfg)
+        for what, text in texts:
+            reason = guard.check_post(what, text, repo=action.repo, public=public,
+                                      deny_patterns=deny, secrets=[token])
+            if reason:
+                logger.warning("%s %s: %s; nothing written", action.kind, action.key, reason)
+                self._failed(action, "check", self._fallback_title(action, snapshot))
+                return False
+        if action.kind == "update" and (
+                len(proposals.in_body(action.findings, draft.body)) < len(action.findings)):
+            logger.warning("update %s: the draft leaves out a new advisory; nothing written",
+                           action.key)
+            self._failed(action, "advisories", draft.title)
+            return False
         try:
-            return self.gh.issue_body(repo, number)
+            write_token = session.mint_token(self.deps.runner, cfg.session_app, action.repo,
+                                             session.TOKEN_PERMISSIONS)
+        except session.SessionError as exc:
+            raise RunWide(str(exc)) from None
+        writer = GitHub(self.deps.runner, token=write_token)
+        body = draft.body.rstrip() + "\n\n" + review.key_line(action.key)
+        posts = [text + "\n\n" + review.marker(rnd) for rnd, text in zip(verdict.rounds, comments)]
+        if action.kind == "create":
+            self._file_new(action, writer, draft.title, body, posts)
+            return False
+        if action.kind == "update":
+            return self._file_update(action, writer, draft, body, posts, snapshot)
+        self._file_rereview(action, writer, draft, body, posts, snapshot, unchanged)
+        return False
+
+    def _file_new(self, action: proposals.Action, writer: GitHub, title: str, body: str,
+                  posts: List[str]) -> None:
+        out = self.outcome
+        try:
+            number = writer.create_issue(action.repo, title, body, PROPOSAL_LABELS)
         except GhError as exc:
-            logger.warning("cannot read the body of %s#%d: %s", repo, number, error_text(exc))
+            logger.warning("cannot create the issue of %s: %s", action.key, error_text(exc))
+            number = self._find_new(action)
+            if number is None:
+                self._failed(action, "github", title)
+                return
+        ref = "%s#%d" % (action.repo, number)
+        try:
+            for text in posts:
+                writer.comment(action.repo, number, text)
+        except GhError as exc:
+            logger.warning("cannot post the review of the new issue %s: %s", ref, error_text(exc))
+            self._close_new(action.repo, number)
+            self._failed(action, "github", title)
+            return
+        proposals.record_created(self.state, action, ref, self.now, body=body)
+        out.created_refs.append(ref)
+        result = self._apply_review(action.repo, number)
+        if result is not None:
+            out.states[action.key] = result
+
+    def _find_new(self, action: proposals.Action) -> Optional[int]:
+        """The issue a failed `gh issue create` may have made all the same,
+        found by its key line with the host's gh; None when there is none."""
+        try:
+            return proposals.verify_created(self.gh, action.repo, action.key,
+                                            self.cfg.session_app.login)
+        except GhError as exc:
+            logger.warning("cannot look for the issue of %s: %s", action.key, error_text(exc))
             return None
 
-    def _update_verified(self, action: proposals.Action) -> bool:
-        """True when every finding of the update has an advisory ID in the
-        issue body now; the body decides, not the session's exit code."""
-        body = self._body(action.repo, action.issue_no)
-        return body is not None and (
-            len(proposals.in_body(action.findings, body)) == len(action.findings))
-
-    def _after_session(self, action: proposals.Action) -> None:
-        out, state, cfg = self.outcome, self.state, self.cfg
-        limit, login = cfg.limits.retry_limit, cfg.session_app.login
-        number = action.issue_no
-        if action.kind == "create":
-            try:
-                number = proposals.verify_created(self.gh, action.repo, action.key, login)
-            except GhError as exc:
-                logger.warning("cannot verify %s: %s", action.key, error_text(exc))
-                number = None
-            out.acted.extend(action.findings)
-            if number is None:
-                stuck = proposals.record_failure(state, action.key, limit)
-                out.states[action.key] = "create-stuck" if stuck else "create-retry"
-                return
-            ref = "%s#%d" % (action.repo, number)
-            # A CVE batch issue claims only the advisories its body names.
-            body = (self._body(action.repo, number)
-                    if action.key.startswith(proposals.CVE_PREFIX) else None)
-            proposals.record_created(state, action, ref, self.now, body=body)
-            out.created_refs.append(ref)
-        elif action.kind == "update":
-            if self._update_verified(action):
-                out.acted.extend(action.findings)
-                proposals.record_updated(state, action, "%s#%d" % (action.repo, number))
-                out.updated += 1
-            else:
-                # Nothing was folded. Still let apply_review restore the label,
-                # but its outcome does not count. A hands-off issue (closed, or
-                # in the pipeline) gets nothing, as below: no line and no failed
-                # attempt, since no later run retries this update.
-                try:
-                    review = proposals.apply_review(self.gh, action.repo, number, login)
-                except GhError as exc:
-                    logger.warning("cannot restore the label of %s#%d: %s", action.repo,
-                                   number, error_text(exc))
-                    review = None
-                if review == "hands-off":
-                    return
-                out.acted.extend(action.findings)
-                stuck = proposals.record_failure(state, action.key, limit)
-                out.states[action.key] = "update-stuck" if stuck else "update-retry"
-                return
+    def _close_new(self, repo: str, number: int) -> None:
+        """Close a new issue whose review comments are not all there, as not
+        planned, then say why (the comment comes second, so it never claims a
+        close that failed). Errors are only logged: an open issue without a
+        passing review marker is closed by the next daily run."""
         try:
-            review = proposals.apply_review(self.gh, action.repo, number, login)
+            self.gh.close_not_planned(repo, number)
+            self.gh.comment(repo, number, proposals.UNREVIEWED_COMMENT)
         except GhError as exc:
-            logger.warning("cannot judge the review of %s#%d: %s", action.repo, number,
+            logger.warning("cannot close the unreviewed issue %s#%d: %s", repo, number,
                            error_text(exc))
+
+    def _changed(self, action: proposals.Action, snapshot: Tuple[str, str]) -> Optional[str]:
+        """None when the issue still reads as the snapshot the session got;
+        otherwise the note code: "changed", or "github" when it cannot be read."""
+        try:
+            current = self.gh.issue_text(action.repo, action.issue_no)
+        except GhError as exc:
+            logger.warning("cannot read %s again: %s", self._ref(action), error_text(exc))
+            return "github"
+        if tuple(current) != tuple(snapshot):
+            logger.warning("%s changed during its review; nothing written", self._ref(action))
+            return "changed"
+        return None
+
+    def _file_update(self, action: proposals.Action, writer: GitHub, draft: review.Draft,
+                     body: str, posts: List[str], snapshot: Tuple[str, str]) -> bool:
+        repo, n, out = action.repo, action.issue_no, self.outcome
+        try:
+            if not proposals.begin_update(self.gh, repo, n):
+                logger.info("%s is no longer open for an update; held", action.key)
+                out.held.update(f.key for f in action.findings)
+                return True
+            failure = self._changed(action, snapshot)
+        except GhError as exc:
+            logger.warning("cannot start the update of %s: %s", self._ref(action), error_text(exc))
+            failure = "github"
+        if failure is None:
+            try:
+                writer.edit_issue(repo, n, draft.title, body)
+                writer.comment(repo, n, draft.update_comment)
+                for text in posts:
+                    writer.comment(repo, n, text)
+            except GhError as exc:
+                logger.warning("cannot write the update of %s: %s", self._ref(action),
+                               error_text(exc))
+                failure = "github"
+        if failure is not None:
+            # An edit without its new marker is reviewed again later; an issue
+            # left as it was gets proposal-reviewed back when its review covers it.
+            self._apply_review(repo, n)
+            self._failed(action, failure, draft.title)
+            return False
+        proposals.record_updated(self.state, action, self._ref(action))
+        proposals.record_reviewed(self.state, action.key)
+        out.updated += 1
+        result = self._apply_review(repo, n)
+        if result is not None:
+            out.states[action.key] = result
+        return False
+
+    def _file_rereview(self, action: proposals.Action, writer: GitHub, draft: review.Draft,
+                       body: str, posts: List[str], snapshot: Tuple[str, str],
+                       unchanged: bool) -> None:
+        repo, n = action.repo, action.issue_no
+        try:
+            hands_off = proposals._hands_off(self.gh.issue_status(repo, n))
+        except GhError as exc:
+            logger.warning("cannot read %s again: %s", self._ref(action), error_text(exc))
+            self._failed(action, "github", draft.title)
             return
-        if review == "hands-off":
-            # Closed or in the pipeline: not ours to judge any more. No report
-            # line and no failed attempt; a new proposal keeps only its link.
+        if hands_off:
+            # Closed or in the pipeline during the session: not ours to write
+            # any more. No report line and no failed attempt.
+            logger.info("%s left the proposal flow during its re-review; left alone",
+                        self._ref(action))
             return
-        if review == "reviewed":
-            proposals.record_reviewed(state, action.key)
-        else:
-            review = ("review-stuck" if proposals.record_failure(state, action.key, limit)
-                      else "pending")
-        if action.kind == "rereview":
-            out.rereviews.append(("%s#%d" % (action.repo, number), number, review))
-        else:
-            out.states[action.key] = review
+        failure = self._changed(action, snapshot)
+        if failure is None:
+            try:
+                if not unchanged:
+                    writer.edit_issue(repo, n, draft.title, body)
+                for text in posts:
+                    writer.comment(repo, n, text)
+            except GhError as exc:
+                logger.warning("cannot write the re-review of %s: %s", self._ref(action),
+                               error_text(exc))
+                failure = "github"
+        if failure is not None:
+            self._failed(action, failure, draft.title)
+            return
+        proposals.record_reviewed(self.state, action.key)
+        result = self._apply_review(repo, n)
+        if result is not None:
+            self.outcome.rereviews.append((self._ref(action), n, result))
+
+    def _apply_review(self, repo: str, n: int) -> Optional[str]:
+        """Swap the label with the host's gh after the review just posted:
+        "reviewed" or "pending". None when the issue is no longer ours or
+        cannot be read; neither is reported."""
+        try:
+            result = proposals.apply_review(self.gh, repo, n, self.cfg.session_app.login)
+        except GhError as exc:
+            logger.warning("cannot judge the review of %s#%d: %s", repo, n, error_text(exc))
+            return None
+        return None if result == "hands-off" else result

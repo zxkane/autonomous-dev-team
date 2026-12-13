@@ -839,7 +839,8 @@ class _Run:
                 items.append(Item("suggestion", finding.project, finding))
             else:
                 rec = state.findings.get(finding.key)
-                item = make_item(finding, rec.issue if rec else None, codes.get(finding.key))
+                item = make_item(finding, rec.issue if rec else None, codes.get(finding.key),
+                                 note=out.root_notes.get(finding.key))
                 if item is not None:
                     items.append(item)
         items.extend(Item("fetch_failed", repo, stage="source") for repo in failed_fetches)
