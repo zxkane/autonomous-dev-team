@@ -342,12 +342,12 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.state().attempts, {key: 1})
         self.assertEqual(self.state().created_today(NOW, "UTC"), 1)  # the session took a slot
         self.run_daily()
-        self.assertIn("提案两次没建成，需要你看日志", self.posts[1]["text"])
+        self.assertIn("提案两次没建成，需要你看日志", self.posts[2]["text"])  # after run 1's note
         self.assertEqual(self.state().attempts, {key: 2})
         sessions = self.world.count("cc")
         self.assertEqual(self.run_daily(), 0)
         self.assertEqual(self.world.count("cc"), sessions)  # stuck: no more sessions
-        self.assertEqual(len(self.posts), 2)  # and no more messages
+        self.assertEqual(len(self.posts), 4)  # and no more messages (two roots, two notes)
         self.assertEqual(self.runs()[-1]["stuck"], [key])
 
     def test_mint_failure_stops_every_session_and_counts_no_failure(self):
@@ -543,7 +543,7 @@ class ProposalTests(DailyCase):
         self.world.on_session = drafts_issue(body=self.LEAVES_OUT)
         self.run_daily()
         self.run_daily()
-        self.assertIn("提案两次没更新成，需要你看日志", self.posts[1]["text"])
+        self.assertIn("提案两次没更新成，需要你看日志", self.posts[2]["text"])  # after run 1's note
         self.assertEqual(self.state().attempts, {key: 2})
         self.assertEqual(self.world.count("cc"), 2)
         self.run_daily()
@@ -725,7 +725,8 @@ class ProposalTests(DailyCase):
                          [(None, "「%s」没建：评审面板只有 2 个成员回复（至少要 3 个）" % DRAFT_TITLE)])
         self.assertEqual(self.state().attempts, {CI_KEY: 1})
         out = self.run_outcome(now=NOW + datetime.timedelta(days=1))
-        self.assertIn(ALPHA_CI + " → 提案两次没建成，需要你看日志", self.posts[1]["text"])
+        self.assertIn(ALPHA_CI + " → 提案两次没建成，需要你看日志",
+                      self.posts[2]["text"])  # after run 1's note
         self.assertEqual(self.notes(out), ["「%s」没建：评审面板只有 2 个成员回复（至少要 3 个）"
                                            % DRAFT_TITLE])
         self.assertEqual(self.state().attempts, {CI_KEY: 2})
@@ -911,6 +912,68 @@ class ProposalTests(DailyCase):
             "CVE-2099-0001", "CVE-2099-0002", "GHSA-aaaa-bbbb-cccc", "OSV-2099-0001"))
         self.assertIsNone(state.findings["cve:%s:CVE-2099-0001" % ALPHA].issue)
         self.assertEqual(state.attempts, {})
+
+    def test_failed_draft_waits_with_same_evidence(self):
+        day = datetime.timedelta(days=1)
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.count("cc"), 1)
+        # the next day the same finding opens no session and has no Slack line
+        self.assertEqual(self.run_daily(now=NOW + day), 0)
+        self.assertEqual(self.world.count("cc"), 1)
+        self.assertTrue(all(ALPHA_CI not in p["text"] for p in self.posts[1:]),
+                        "the waiting finding was posted again")
+        self.assertEqual(self.world.github_writes(), [])
+        # six days after the failure it still waits; at seven it is tried again
+        self.assertEqual(self.run_daily(now=NOW + 6 * day), 0)
+        self.assertEqual(self.world.count("cc"), 1)
+        self.assertEqual(self.run_daily(now=NOW + 7 * day), 0)
+        self.assertEqual(self.world.count("cc"), 2)
+
+    def test_new_advisory_retries_next_day(self):
+        with open(os.path.join(HERE, "fixtures", "osv.json"), encoding="utf-8") as fh:
+            self.world.osv_reports["alpha"] = json.load(fh)
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.count("cc"), 1)
+        self.assertEqual(self.state().review_failures["cveissue:" + ALPHA].at, NOW)
+        # the same day, even a new advisory waits
+        self.world.osv_reports["alpha"] = two_advisories()
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.count("cc"), 1)
+        # the next day the new advisory IDs open a session
+        self.assertEqual(self.run_daily(now=NOW + datetime.timedelta(days=1)), 0)
+        self.assertEqual(self.world.count("cc"), 2)
+        ids = [i for f in self.world.sessions[1]["input"]["findings"] for i in f["ids"]]
+        self.assertTrue("GHSA-1111-2222-3333" in ids, "the new advisory reached the session")
+
+    def test_thread_notes_posted(self):
+        # a failed create: the note is a reply in the root message's thread
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(len(self.posts), 2)
+        root_ts = "1700000000.000001"
+        self.assertNotIn("thread_ts", self.posts[0])
+        self.assertEqual(self.posts[1]["thread_ts"], root_ts)
+        self.assertTrue(self.posts[1]["text"].startswith("「%s」没建：" % DRAFT_TITLE),
+                        self.posts[1]["text"])
+        self.assertIn("• ", self.posts[1]["text"])
+
+    def test_update_thread_note_goes_to_the_issues_thread(self):
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        state = self.state()
+        state.threads["%s#30" % ALPHA] = "1699999999.000100"
+        StateStore(self.state_dir).save(state)
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(len(self.posts), 2)
+        self.assertNotIn("thread_ts", self.posts[0])
+        self.assertEqual(self.posts[1]["thread_ts"], "1699999999.000100")
+        self.assertTrue(self.posts[1]["text"].startswith("「Proposal 30」没改："),
+                        self.posts[1]["text"])
+        self.assertIn("• ", self.posts[1]["text"])
 
     def test_update_without_its_comment_is_invalid(self):
         self._seed_cve_issue(status(("proposal-reviewed",)))

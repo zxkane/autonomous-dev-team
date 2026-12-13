@@ -1168,6 +1168,37 @@ class SuggestionTests(WeeklyCase):
         self.assertIn("suggestion:%s:one" % ALPHA, self.state().review_failures)
         self.assertEqual(self.state().attempts, {})
 
+    def test_review_note_in_weekly_thread(self):
+        self.use([suggestion("one", title="一")], create=drafts_issue(rounds=("fail", "fail")),
+                 details=("细节一",))
+        self.assertEqual(self.run_weekly(), 0)
+        self.assertEqual(len(self.posts), 3)
+        root_ts = "1700000000.000001"
+        self.assertNotIn("thread_ts", self.posts[0])
+        self.assertIn("细节一", self.posts[1]["text"])
+        self.assertEqual(self.posts[1]["thread_ts"], root_ts)
+        note = self.posts[2]
+        self.assertEqual(note["thread_ts"], root_ts)
+        self.assertTrue(note["text"].startswith("「%s」没建：" % DRAFT_TITLE), note["text"])
+        self.assertIn("• ", note["text"])
+
+    def test_waiting_suggestion_not_proposed(self):
+        week = datetime.timedelta(days=1)
+        self.use([suggestion("one", title="一")], create=drafts_issue(rounds=("fail", "fail")))
+        self.assertEqual(self.run_weekly(), 0)
+        self.assertEqual(self.world.count("cc"), 2)  # the report and the proposal
+        self.posts.clear()
+        # six days later the suggestion is shown, without a proposal or a note
+        self.assertEqual(self.run_weekly(now=NOW + 6 * week), 0)
+        self.assertEqual(self.world.count("cc"), 3)  # only the report
+        self.assertIn("• 建议：一", self.posts[0]["text"])
+        self.assertNotIn("提案", self.posts[0]["text"])
+        self.assertNotIn("没建", self.posts[0]["text"])
+        self.assertEqual(len(self.posts), 1)
+        # seven days later it is tried again
+        self.assertEqual(self.run_weekly(now=NOW + 7 * week), 0)
+        self.assertEqual(self.world.count("cc"), 5)
+
     def test_failed_creation_is_counted_and_the_weekly_reset_clears_it(self):
         self.use([suggestion("one", title="一")], create=lambda w, s: None)
         key = "suggestion:%s:one" % ALPHA

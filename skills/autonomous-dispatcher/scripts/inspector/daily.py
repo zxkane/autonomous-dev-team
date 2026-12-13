@@ -248,6 +248,11 @@ class _Run:
             if project.repo in unreadable:
                 out.failed.append(Item("fetch_failed", project.id, stage="proposals"))
         propose = [f for f in plan.propose if f.repo not in unreadable]
+        # A finding whose draft failed its review waits; it was posted the day it appeared.
+        propose, waiting = proposals.drop_waiting(propose, state, self.now, cfg.timezone)
+        if waiting:
+            logger.info("waiting after a failed review: %s",
+                        ", ".join(dict.fromkeys(_action_key(f) for f in waiting)))
         actions, deferred, held, stuck = proposals.plan_actions(
             propose, state, marked, self._cve_labels(propose, marked),
             state.created_today(self.now, cfg.timezone), cfg.limits.new_proposals_per_day,
@@ -401,7 +406,8 @@ class _Run:
 
     def _print(self, plan: reconcile.Plan) -> None:
         root, overflow, threaded = self._texts(plan)
-        for text in [root, overflow] + [line for _, line in threaded]:
+        notes = [text for _, text in self.outcome.thread_notes]
+        for text in [root, overflow] + [line for _, line in threaded] + notes:
             if text:
                 print(text)
                 print("---")
@@ -417,6 +423,12 @@ class _Run:
                 self.slack.post(channel, overflow, thread_ts=self.root_ts)
         for ts, line in threaded:
             self.slack.post(channel, line, thread_ts=ts)
+        for ref, text in self.outcome.thread_notes:
+            ts = (self.state.threads.get(ref) if ref else None) or self.root_ts
+            if ts:
+                self.slack.post(channel, text, thread_ts=ts)
+            else:
+                logger.warning("no thread for a review note of %s", ref or "a new proposal")
         for f in plan.post:
             self.state.mark_posted(f.key)
 

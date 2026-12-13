@@ -817,6 +817,10 @@ class _Run:
                 unreadable.add(repo)
         plannable = [f for f in findings.values() if f.repo not in unreadable
                      and not (state.findings.get(f.key) and state.findings[f.key].issue)]
+        # A suggestion whose draft failed its review waits; it still shows in the message.
+        plannable, waiting = proposals.drop_waiting(plannable, state, self.now, cfg.timezone)
+        if waiting:
+            logger.info("waiting after a failed review: %s", ", ".join(f.key for f in waiting))
         actions, deferred, _held, stuck = proposals.plan_actions(
             plannable, state, marked, {}, state.created_today(self.now, cfg.timezone),
             cfg.limits.new_proposals_per_day, retry_limit=cfg.limits.retry_limit, now=self.now)
@@ -884,6 +888,8 @@ class _Run:
             self.state.threads[ref] = self.root_ts
         if details:
             self.slack.post(channel, details, thread_ts=self.root_ts)
+        for _ref, text in self.outcome.thread_notes:
+            self.slack.post(channel, text, thread_ts=self.root_ts)
 
 
 def run_weekly(cfg, deps: Deps, now: datetime.datetime, dry_run: bool) -> int:

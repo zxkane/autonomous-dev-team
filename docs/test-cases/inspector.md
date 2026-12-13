@@ -46,3 +46,21 @@ test channel); not part of CI.
 | TC-INS-030 | `test_command_substitution_is_checked` | Commands inside `$(...)`, backticks and process substitution are judged |
 | TC-INS-031 | `test_wrappers_and_paths_are_unwrapped` | `env`, `timeout`, `nohup` and similar wrappers and path-qualified commands are judged by the real command |
 | TC-INS-032 | `test_sudo_denied` | `sudo`, `su` and `doas` are denied, also behind `env` or as a path; the word `sudo` as an argument passes |
+
+## Review before filing
+
+| ID | Test | Expected |
+|---|---|---|
+| TC-INS-033 | `test_parse_answer_takes_last_whole_line_verdict`, `test_parse_answer_decorations_and_full_width_colon`, `test_parse_answer_mid_line_verdict_is_not_a_verdict` | A panel member's answer is judged by its last whole-line VERDICT, also with decorations or a full-width colon; a VERDICT in the middle of a sentence counts for nothing |
+| TC-INS-034 | `test_verify_bad_result_files`, `test_verify_missing_panel`, `test_verify_unavailable_last_round`, `test_verify_draft_changed_after_last_round` | The review files are checked: an incomplete or missing file, a panel with too few answers and a draft edited after the last round all mean the draft is not reviewed |
+| TC-INS-035 | `test_session_token_read_only`, `test_guard_config_has_no_write_repos`, `test_issue_writes_denied_without_write_repos`, `test_background_bash_denied` | The session's token is read-only and minted before the session; the write token comes after it; the guard has no writable repo, so `gh issue create/comment/edit` are denied; background commands are denied |
+| TC-INS-036 | `test_create_after_pass_files_issue_and_comments`, `test_apply_review_both_pass_swaps_labels` | After a passing review the program creates the issue, posts one comment per round and then swaps the label to `proposal-reviewed` |
+| TC-INS-037 | `test_failed_draft_files_nothing`, `test_thread_notes_posted`, `test_review_note_in_weekly_thread` | A draft that fails review writes nothing to GitHub; Slack gets one line with the reason and the review points go in the thread (the daily job posts an update's note in that issue's thread, a new proposal's in the root message's thread; the weekly job posts it after the details reply) |
+| TC-INS-038 | `test_unavailable_panel_retries_then_stuck` | An unavailable panel is retried the next day and reported as stuck after two attempts |
+| TC-INS-039 | `test_check_blocks_every_write`, `test_check_refuses_a_draft_that_writes_a_program_marker`, `test_check_post` | The content check stops every write: private project names, credentials and the program's own markers in model text mean nothing reaches GitHub |
+| TC-INS-040 | `test_comment_failure_closes_new_issue` | If posting the review comment fails, the new issue is closed as not planned, unbound from its finding, and the finding is proposed again later |
+| TC-INS-041 | `test_update_after_pass`, `test_update_fail_leaves_issue`, `test_update_issue_changed_during_review` | A CVE update is reviewed before it is written; a failed review leaves the issue as it is; an issue edited during the review is not written back |
+| TC-INS-042 | `test_rereview_pass_edits_then_comments`, `test_rereview_fail_writes_nothing` | A re-review writes only after it passes; a failed one changes nothing |
+| TC-INS-043 | `test_unreviewed_issue_closed_and_detached` | A proposal with no passing review marker is closed as not planned, with a comment, and its finding is unbound |
+| TC-INS-044 | `test_review_waiting_rules`, `test_review_waiting_edit_after_the_failure_ends_the_wait`, `test_failed_draft_waits_with_same_evidence`, `test_new_advisory_retries_next_day`, `test_waiting_suggestion_not_proposed` | After a failed review the same evidence waits 7 days; a new advisory ID or an edited issue body ends the wait on the next day; a waiting finding opens no session (a waiting weekly suggestion still shows in the message) |
+| TC-INS-045 | `test_cap_counts_create_sessions`, `test_cap_exhausted_defers_all_creates_but_not_updates` | The daily limit counts only new-proposal sessions, taken before the session starts; updates and re-reviews do not use a slot |

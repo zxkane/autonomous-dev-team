@@ -118,13 +118,21 @@ Findings and weekly suggestions that need a code change share one flow.
    pipeline repository for pipeline problems). Issues in public repositories
    reference only that repository's own data and are scanned for private names
    before creation.
-2. A restricted model session creates it with the issue-creation skill, labels
-   it `proposal`, and embeds `<!-- inspector-key: ... -->` in the body for
+2. A restricted, read-only model session drafts the issue locally (title and
+   body files in its work directory). It cannot write to GitHub. The inspector
+   program adds the `<!-- inspector-key: ... -->` line to the body for
    de-duplication.
-3. The same session runs an engineering plan review and a second-model review
-   unattended and records the verdict as an issue comment. If both pass, the
-   label becomes `proposal-reviewed`. If not, the issue is revised and reviewed
-   once more; if it still fails, chat marks it "needs your decision".
+3. The same session reviews the draft before anything is filed: an engineering
+   plan review (plan-eng-review) plus an llm-team panel, in at most two rounds.
+   Only after the review passes does the inspector program create the issue
+   (or edit the body of an existing one), post each round's review comment and
+   then swap the label from `proposal` to `proposal-reviewed` according to the
+   marker in that comment. If the review does not pass, nothing is written to
+   GitHub: chat gets one line with the reason, the review points go in the
+   thread, and the finding waits (see the limits below). If the review comment
+   cannot be posted, the program closes the new issue as not planned, unbinds
+   its finding and counts a failed attempt, so the finding is proposed again.
+   A proposal found without a passing review marker is closed the same way.
 4. The chat message links the issue and states the replies understood: OK adds
    `autonomous`, "no" closes it.
 5. A `proposal` or `proposal-reviewed` issue with no reply after 14 days is
@@ -173,7 +181,15 @@ that bypasses review; the owner can add the label on GitHub directly.
   appearance.
 - Before creating an issue the inspector searches open issues for the same
   inspector key.
-- At most 3 new proposals per day.
+- At most 3 new proposals per day. Only sessions that create an issue count,
+  and a slot is taken before the session starts; updates and re-reviews take
+  none.
+- A draft that failed its review is not tried again while its evidence is
+  unchanged: it waits 7 local days. New evidence ends the wait on the next
+  day: a new advisory ID for the vulnerability issue, or an issue body edited
+  after the failure for a re-review. An unavailable panel (fewer than the
+  required members answered) or incomplete review files are retried the next
+  day and reported as stuck after two attempts.
 - Declined or expired findings drop out of daily messages and are only counted
   weekly. A still-present high/critical vulnerability is raised again after 30
   days.
@@ -190,8 +206,13 @@ that bypasses review; the owner can add the label on GitHub directly.
 - A model session receives only collected summaries, and in public repositories
   only text from trusted authors (the owner, the pipeline's own app, and the
   dependency bot). Other authors' text is never given to a model.
-- The session's GitHub token is minted per repository with only `issues: write`
-  and `metadata: read`.
+- The session's GitHub token is minted per repository with only `issues: read`
+  and `metadata: read`. The inspector program mints a separate token with
+  `issues: write` for each write it makes, after the session has ended.
+- The guard has no writable repository and denies `gh issue create`, `comment`
+  and `edit` and background commands. The program checks every model-written
+  text (title, body, update note, review points) with `check_post` before it
+  writes it to GitHub.
 - A PreToolUse guard hook checks every Bash and write call of the session. It
   rejects merging, deleting, pushing, label changes outside the proposal
   labels, and any write that contains the pipeline's reserved marker text
@@ -222,13 +243,20 @@ path, login in the REST form `<slug>[bot]`, token script), `trusted_authors`
 (REST-form logins), `deny_patterns`, `extra_write_dirs`, `limits` (optional;
 defaults: 3 proposals per day, 6 idle hours, 15 tick-freshness minutes, 14
 proposal-expiry days, 30 CVE re-raise days, 10 root-message lines, 3 weekly
-suggestions, 7 weekly-window days, 1800 s session timeout, 7200 s lock wait,
-2 retries), `pipeline_repo`, `projects` (id, repo, public flag, local
+suggestions, 7 weekly-window days, 3600 s session timeout, 7200 s lock wait,
+2 retries), `review` (the panel: `llm_team`, the path of the llm-team
+launcher; `team_config`, the path of its team file; `team`, default
+`inspector`; `min_responders`, default 3; `timeout_seconds`, default 900),
+`pipeline_repo`, `projects` (id, repo, public flag, local
 directory, tick log, cron marker, optional metrics path, head-path prefixes
 excluded from development metrics), `host` (disk paths, state glob) and
 `watchdog` (target instance, region, last-success path, label, stale hours,
 re-alert hours). Each job validates only the keys it needs: the watchdog does
-not require a project list.
+not require a project list. `review.llm_team` and `review.team_config` are
+required by the daily and weekly jobs. `team_config` must be set explicitly:
+cron does not read the shell's startup files, so llm-team never sees
+`LLM_TEAM_CONFIG` and would fall back to the example configuration shipped
+with the skill.
 
 ## Schedule
 
