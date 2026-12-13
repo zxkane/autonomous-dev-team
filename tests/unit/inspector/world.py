@@ -63,7 +63,7 @@ def bot_comment(marker, created="2026-12-12T00:55:00Z"):
     return {"user": {"login": BOT}, "body": "review\n" + marker, "created_at": created}
 
 
-PASS2 = "<!-- inspector-review: round=2 plan-eng-review=pass codex=pass -->"
+PASS2 = "<!-- inspector-review: round=2 plan-eng-review=pass team=pass -->"
 
 
 def make_tar(path, top="repo-main"):

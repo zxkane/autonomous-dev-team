@@ -74,7 +74,7 @@ class LineTests(unittest.TestCase):
 
     def test_proposal_states(self):
         base = fnd("ci:%s:CI" % REPO, "ci", url="")
-        texts = {"reviewed": "评审通过", "needs-decision": "评审未通过，需要你决定",
+        texts = {"reviewed": "评审通过",
                  "pending": "评审未完成，明天重试", "review-stuck": "两次没评审完，需要你看日志"}
         for code, text in texts.items():
             it = m.Item("ci", "demo", base, issue_url=URL, issue_no=12, state=code)
@@ -229,7 +229,9 @@ class OtherMessageTests(unittest.TestCase):
         self.assertEqual(m.sessions_stopped("token_mint_failed <x>"),
                          "提案会话没有运行：token_mint_failed &lt;x&gt;")
         self.assertEqual(m.rereview(12, "reviewed"), "#12 复评：评审通过")
-        self.assertEqual(m.rereview(12, "needs-decision"), "#12 复评：评审未通过，需要你决定")
+        self.assertEqual(m.rereview(12, "closed"), "#12 复评：没有通过的评审记录，已关闭，之后重新提案")
+        with self.assertRaises(ValueError):
+            m.rereview(12, "needs-decision")
         with self.assertRaises(ValueError):
             m.rereview(12, "create-retry")
         self.assertEqual(m.watchdog_stale(30, "12-10 09:00", "东京"),

@@ -269,6 +269,8 @@ class _Run:
         for action in found:
             if action.kind == "promote":
                 self._promote(action)
+            elif action.kind == "close":
+                self._close_unreviewed(action)
             else:
                 todo.append(action)
         runner = ProposalRunner(cfg, self.deps, self.gh, state, self.now, self.work, out,
@@ -293,13 +295,30 @@ class _Run:
             proposals.record_reviewed(self.state, action.key)
             self.outcome.rereviews.append(("%s#%d" % (action.repo, n), n, review))
 
+    def _close_unreviewed(self, action: proposals.Action) -> None:
+        """Close a proposal that has no passing review record as not planned,
+        with a comment saying why, and unbind its findings so that they are
+        proposed again through review. One failed attempt is counted. A failed
+        comment or close changes nothing: the next run tries again."""
+        n, ref = action.issue_no, "%s#%d" % (action.repo, action.issue_no)
+        try:
+            self.gh.comment(action.repo, n, proposals.UNREVIEWED_COMMENT)
+            self.gh.close_not_planned(action.repo, n)
+        except GhError as exc:
+            logger.warning("cannot close the unreviewed proposal %s: %s", ref, error_text(exc))
+            return
+        self.state.detach_issue(ref)
+        proposals.record_failure(self.state, action.key, self.cfg.limits.retry_limit)
+        self.outcome.rereviews.append((ref, n, "closed"))
+
     def _rereviews(self, repo: str, label: str, skip: Set[Tuple[str, int]]) -> list:
-        """Re-review and promote actions for `repo`, minus those on issues in
-        `skip`; a failed lookup is recorded as a fetch failure under `label`."""
+        """Re-review, promote and close actions for `repo`, minus those on
+        issues in `skip`; a failed lookup is recorded as a fetch failure under
+        `label`."""
         try:
             found = proposals.find_rereviews(
                 self.gh, repo, self.cfg.session_app.login, self.state, self.now,
-                retry_limit=self.cfg.limits.retry_limit)
+                retry_limit=self.cfg.limits.retry_limit, tz=self.cfg.timezone)
         except GhError as exc:
             logger.warning("%s: cannot look for re-reviews: %s", label, error_text(exc))
             self.outcome.failed.append(Item("fetch_failed", label, stage="rereview"))

@@ -10,7 +10,6 @@ from .model import Finding
 FOOTER = "回 OK 加 autonomous，回 不做 关闭；有多个提案时写编号，如「做 #12」"
 REVIEW_TEXT = {
     "reviewed": "评审通过",
-    "needs-decision": "评审未通过，需要你决定",
     "pending": "评审未完成，明天重试",
     "review-stuck": "两次没评审完，需要你看日志",
     "unchanged": "没过评审，issue 没改，要点见线程",

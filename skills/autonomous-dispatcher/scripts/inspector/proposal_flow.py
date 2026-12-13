@@ -242,6 +242,10 @@ class ProposalRunner:
                     logger.warning("cannot start the update of %s: %s", action.key,
                                    error_text(exc))
                     return
+            if action.kind == "create":
+                # A create session takes one of the day's slots before it
+                # starts, so a session that files nothing still counts.
+                self.state.add_created(self.now, cfg.timezone)
             result = session.run_session(
                 self.deps.runner, cfg, prompt=prompt, workdir=workdir,
                 tools=session.PROPOSAL_TOOLS, gh_token=token, guard_cfg_path=guard_path,
@@ -291,7 +295,7 @@ class ProposalRunner:
             # A CVE batch issue claims only the advisories its body names.
             body = (self._body(action.repo, number)
                     if action.key.startswith(proposals.CVE_PREFIX) else None)
-            proposals.record_created(state, action, ref, self.now, cfg.timezone, body=body)
+            proposals.record_created(state, action, ref, self.now, body=body)
             out.created_refs.append(ref)
         elif action.kind == "update":
             if self._update_verified(action):
@@ -327,7 +331,7 @@ class ProposalRunner:
             return
         if review == "reviewed":
             proposals.record_reviewed(state, action.key)
-        elif review != "needs-decision":
+        else:
             review = ("review-stuck" if proposals.record_failure(state, action.key, limit)
                       else "pending")
         if action.kind == "rereview":

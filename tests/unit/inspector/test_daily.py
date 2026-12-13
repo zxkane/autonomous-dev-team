@@ -8,7 +8,7 @@ import os
 import unittest
 from unittest import mock
 
-from inspector import cli, daily, proposal_flow, slack
+from inspector import cli, daily, proposal_flow, proposals, slack
 from inspector.model import Finding, Limits
 from inspector.runner import Deps
 from inspector.state import Record, State, StateStore
@@ -311,26 +311,24 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.state().attempts, {})
         self.assertEqual(self.state().findings["ci:%s:CI" % ALPHA].issue, "%s#77" % ALPHA)
 
-    def test_review_that_failed_twice_marks_the_proposal_needs_decision(self):
+    def test_failed_review_is_pending_then_the_next_run_closes_the_issue(self):
+        key = "ci:%s:CI" % ALPHA
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
         self.world.on_session = creates_issue(
-            marker="<!-- inspector-review: round=2 plan-eng-review=fail codex=pass -->")
-        self.run_daily()
-        self.assertIn("（评审未通过，需要你决定）", self.posts[0]["text"])
-        self.assertEqual(self.world.edits, [])
-
-    def test_unfinished_review_counts_a_failure_then_review_stuck(self):
-        self.world.runs[ALPHA] = [ci_run(ALPHA)]
-        self.world.on_session = creates_issue(
-            marker="<!-- inspector-review: round=1 plan-eng-review=fail codex=pass -->")
+            marker="<!-- inspector-review: round=2 plan-eng-review=fail team=pass -->")
         self.run_daily()
         self.assertIn("（评审未完成，明天重试）", self.posts[0]["text"])
-        self.assertEqual(self.state().attempts, {"ci:%s:CI" % ALPHA: 1})
+        self.assertNotIn("需要你决定", self.posts[0]["text"])
+        self.assertEqual(self.world.edits, [])
+        self.assertEqual(self.state().attempts, {key: 1})
         self.world.on_session = None
-        self.run_daily()  # find_rereviews picks the proposal up; the session adds nothing
-        self.assertEqual(self.world.count("cc"), 2)
-        self.assertEqual(self.state().attempts, {"ci:%s:CI" % ALPHA: 2})
-        self.assertEqual(self.posts[1]["text"], "#77 复评：两次没评审完，需要你看日志")
+        self.run_daily()  # find_rereviews closes the proposal; no session runs
+        self.assertEqual(self.world.count("cc"), 1)
+        self.assertEqual(self.world.closes, [(ALPHA, 77)])
+        self.assertEqual(self.world.issue_comments, [(ALPHA, 77, proposals.UNREVIEWED_COMMENT)])
+        self.assertEqual(self.state().attempts, {key: 2})
+        self.assertIsNone(self.state().findings[key].issue)
+        self.assertEqual(self.posts[1]["text"], "#77 复评：没有通过的评审记录，已关闭，之后重新提案")
 
     def test_missing_issue_after_the_session_retries_then_gets_stuck(self):
         key = "ci:%s:CI" % ALPHA
@@ -338,7 +336,7 @@ class ProposalTests(DailyCase):
         self.run_daily()
         self.assertIn("提案未建成，明天重试", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {key: 1})
-        self.assertEqual(self.state().created_today(NOW, "UTC"), 0)
+        self.assertEqual(self.state().created_today(NOW, "UTC"), 1)  # the session took a slot
         self.run_daily()
         self.assertIn("提案两次没建成，需要你看日志", self.posts[1]["text"])
         self.assertEqual(self.state().attempts, {key: 2})
@@ -398,6 +396,16 @@ class ProposalTests(DailyCase):
         self.run_daily(cfg=cfg)
         self.assertEqual(self.world.count("cc"), 1)
         self.assertIn("另有 1 个提案今天已达上限（1 个），明天继续", self.posts[0]["text"])
+
+    def test_cap_counts_create_sessions(self):
+        # the sessions leave no issue behind; each still took one of the slots
+        self.world.runs[ALPHA] = [ci_run(ALPHA, "CI"), ci_run(ALPHA, "Build")]
+        self.world.runs[BETA] = [ci_run(BETA, "CI"), ci_run(BETA, "Build")]
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.count("cc"), 3)
+        self.assertEqual(self.state().created_today(NOW, "UTC"), 3)
+        self.assertIn("另有 1 个提案今天已达上限（3 个），明天继续", self.posts[0]["text"])
+        self.assertEqual(len(self.state().attempts), 3)
 
     def test_cve_action_carries_dependabot_prs_and_groups_the_project_line(self):
         with open(os.path.join(HERE, "fixtures", "osv.json"), encoding="utf-8") as fh:
@@ -610,19 +618,66 @@ class ProposalTests(DailyCase):
         self.assertIn("alpha 又发现 1 个高危/严重漏洞，等 #30 关闭后再提", self.posts[0]["text"])
 
 
+EDITED = "2026-12-11T21:00:00Z"  # after the passing review of 20:30
+
+
 class RereviewTests(DailyCase):
-    def _unreviewed_proposal(self):
+    def _proposal(self, comments, edited=None):
         key = "ci:%s:CI" % ALPHA
         self.world.marked[ALPHA] = [{"number": 40, "author": {"login": "app/example-app"},
                                      "body": "b\n<!-- inspector-key: %s -->" % key}]
-        self.world.status[(ALPHA, 40)] = status(created="2026-12-11T20:00:00Z")
-        self.world.comments[(ALPHA, 40)] = []
-        self.world.on_session = lambda w, s: w.comments.__setitem__(
-            (ALPHA, 40), [bot_comment(PASS2)])
+        self.world.status[(ALPHA, 40)] = status(created="2026-12-11T20:00:00Z", edited=edited)
+        self.world.comments[(ALPHA, 40)] = comments
         ts = NOW - datetime.timedelta(days=1)
         return State({key: Record(
             kind="ci", project="alpha", repo=ALPHA, status="resolved", first_seen=ts,
             last_seen=ts, status_changed=ts, posted=True, issue="%s#40" % ALPHA)})
+
+    def _unreviewed_proposal(self):
+        """#40 passed its review at 20:30 and the owner edited the body at 21:00;
+        its re-review session posts a new passing marker."""
+        state = self._proposal([bot_comment(PASS2, "2026-12-11T20:30:00Z")], edited=EDITED)
+        self.world.on_session = lambda w, s: w.comments.__setitem__(
+            (ALPHA, 40), [bot_comment(PASS2)])
+        return state
+
+    def test_unreviewed_issue_closed_and_detached(self):
+        key = "ci:%s:CI" % ALPHA
+        state = self._proposal([])
+        state.threads["%s#40" % ALPHA] = "1699999999.000100"
+        StateStore(self.state_dir).save(state)
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.count("cc"), 0)  # no session
+        self.assertEqual(self.world.issue_comments, [(ALPHA, 40, proposals.UNREVIEWED_COMMENT)])
+        self.assertEqual(self.world.closes, [(ALPHA, 40)])
+        after = self.state()
+        self.assertIsNone(after.findings[key].issue)
+        self.assertEqual(after.attempts[key], 1)
+        self.assertEqual([(p["text"], p.get("thread_ts")) for p in self.posts],
+                         [("#40 复评：没有通过的评审记录，已关闭，之后重新提案",
+                           "1699999999.000100")])
+
+    def test_unreviewed_issue_that_cannot_be_closed_is_left_for_the_next_run(self):
+        key = "ci:%s:CI" % ALPHA
+        StateStore(self.state_dir).save(self._proposal([]))
+        self.world.fail.add((ALPHA, "close"))
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.closes, [])
+        after = self.state()
+        self.assertEqual(after.findings[key].issue, "%s#40" % ALPHA)
+        self.assertEqual(after.attempts, {})
+        self.assertEqual(self.posts, [])
+        self.world.fail.clear()
+        self.run_daily()
+        self.assertEqual(self.world.closes, [(ALPHA, 40)])
+        self.assertIsNone(self.state().findings[key].issue)
+
+    def test_unreviewed_issue_whose_comment_fails_is_not_closed(self):
+        StateStore(self.state_dir).save(self._proposal([]))
+        self.world.fail.add((ALPHA, "issue comment"))
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.closes, [])
+        self.assertEqual(self.state().attempts, {})
 
     def test_rereview_result_goes_to_stored_thread(self):
         state = self._unreviewed_proposal()
@@ -752,10 +807,11 @@ class RereviewTests(DailyCase):
 
     def test_proposal_that_enters_the_pipeline_during_its_review_is_left_alone(self):
         self._threaded_proposal()
-        open_status = status(created="2026-12-11T20:00:00Z")
+        open_status = status(created="2026-12-11T20:00:00Z", edited=EDITED)
         self.world.status[(ALPHA, 40)] = [
             open_status, open_status,  # the status sync, then find_rereviews
-            status(("proposal", "autonomous"), created="2026-12-11T20:00:00Z")]  # apply_review
+            status(("proposal", "autonomous"), created="2026-12-11T20:00:00Z",
+                   edited=EDITED)]  # apply_review
         self.assertEqual(self.run_daily(), 0)
         self.assertEqual(self.world.count("cc"), 1)  # its session posted a passing marker
         self.assertEqual(self.world.edits, [])  # but no label changes on it now

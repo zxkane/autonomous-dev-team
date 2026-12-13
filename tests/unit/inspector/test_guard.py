@@ -616,9 +616,9 @@ class GhWriteTests(GuardCase):
                      "Advisories.\n<!-- inspector-key: cveissue:o/pub -->\n",
                      "Brief.\n<!-- inspector-key: suggestion:o/pub:speed-up-ci -->\n",
                      "Reviews.\n<!-- inspector-review: round=1 plan-eng-review=pass "
-                     "codex=pass -->\n",
+                     "team=pass -->\n",
                      "Reviews.\n<!-- inspector-review: round=2 plan-eng-review=fail "
-                     "codex=pass -->\n"):
+                     "team=pass -->\n"):
             with self.subTest(text=text):
                 b = self.body(text)
                 self.check([("gh issue create -R o/pub --title t --body-file %s --label proposal"

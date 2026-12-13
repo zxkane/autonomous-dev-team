@@ -6,11 +6,12 @@ import logging
 import os
 import re
 import string
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from .github import normalize_login, parse_time
 from .model import Finding
-from .state import Record, State
+from .review import REVIEW_RE
+from .state import Record, ReviewFailure, State, local_day
 
 logger = logging.getLogger("inspector.proposals")
 
@@ -18,10 +19,10 @@ CVE_PREFIX = "cveissue:"
 PIPELINE_LABELS = ("autonomous", "in-progress", "pending-review", "reviewing",
                    "pending-dev", "stalled")
 OPEN_PROPOSAL_LABELS = ("proposal", "proposal-reviewed")
-REVIEW_RE = re.compile(
-    r"<!--\s*inspector-review:\s*round=(1|2)\s+plan-eng-review=(pass|fail)"
-    r"\s+codex=(pass|fail)\s*-->")
-UNREVIEWED_AFTER = datetime.timedelta(hours=1)
+REVIEW_RETRY_DAYS = 7
+UNREVIEWED_COMMENT = (
+    "Closed by the inspector: this issue has no passing review record. Proposals are "
+    "filed only after their review passes; the finding will be proposed again through review.")
 PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "proposal.md")
 PUBLIC_RULE = ('- $repo is public: write only facts about this repository. Call any other '
                'project "a downstream project". Never mention private repository names, '
@@ -90,12 +91,12 @@ def _fold(state: State, findings: List[Finding], ref: str) -> None:
 
 
 def record_created(state: State, action: Action, issue_ref: str,
-                   now: datetime.datetime, tz_name: str, *,
-                   body: Optional[str] = None) -> None:
+                   now: datetime.datetime, *, body: Optional[str] = None) -> None:
     """Record a verified new issue. A CVE batch issue claims only the findings
     with at least one advisory ID in its `body`, and none when the body could
     not be read (None): the others stay unattached, and the next daily run's
-    update adds them to the same issue."""
+    update adds them to the same issue. The day's cap was counted when the
+    session began (proposal_flow), not here."""
     kind = "cveissue" if action.key.startswith(CVE_PREFIX) else (
         action.findings[0].kind if action.findings else "ci")
     _ensure_record(state, action.key, kind, action.findings, action.repo, now)
@@ -107,12 +108,13 @@ def record_created(state: State, action: Action, issue_ref: str,
                            "update", issue_ref, len(action.findings) - len(claimed),
                            len(action.findings))
         _fold(state, claimed, issue_ref)
-    state.add_created(now, tz_name)
     state.attempts.pop(action.key, None)
+    state.review_failures.pop(action.key, None)
 
 
 def record_updated(state: State, action: Action, issue_ref: str) -> None:
     _fold(state, action.findings, issue_ref)
+    state.review_failures.pop(action.key, None)
 
 
 def record_failure(state: State, key: str, retry_limit: int) -> bool:
@@ -122,6 +124,52 @@ def record_failure(state: State, key: str, retry_limit: int) -> bool:
 
 def record_reviewed(state: State, key: str) -> None:
     state.attempts.pop(key, None)
+    state.review_failures.pop(key, None)
+
+
+def record_review_failure(state: State, key: str, ids: Iterable[str],
+                          now: datetime.datetime) -> None:
+    """Remember a draft that did not pass review, with the evidence it covered."""
+    state.review_failures[key] = ReviewFailure(now, tuple(sorted(set(ids))))
+
+
+def review_waiting(state: State, key: str, ids: Iterable[str], now: datetime.datetime,
+                   tz: str, *, edited: Optional[datetime.datetime] = None) -> bool:
+    """True while a failed review for `key` blocks another try. Never when the
+    issue body was edited after the failure; otherwise on the day of the
+    failure always; later not when a CVE key has an ID the failed draft did
+    not cover; otherwise until REVIEW_RETRY_DAYS local days have passed."""
+    failure = state.review_failures.get(key)
+    if failure is None:
+        return False
+    if edited is not None and edited > failure.at:
+        return False  # new evidence, even on the day of the failure
+    days = (local_day(now, tz) - local_day(failure.at, tz)).days
+    if days < 1:
+        return True
+    if key.startswith(CVE_PREFIX) and set(ids) - set(failure.ids):
+        return False
+    return days < REVIEW_RETRY_DAYS
+
+
+def drop_waiting(findings: List[Finding], state: State, now: datetime.datetime,
+                 tz: str) -> Tuple[List[Finding], List[Finding]]:
+    """(kept, waiting): the findings whose proposal is not blocked by a failed
+    review, and those that are. A repo's CVE findings share one key and are
+    judged together by the union of their IDs."""
+    cve_ids: Dict[str, set] = {}
+    for f in findings:
+        if f.kind == "cve":
+            cve_ids.setdefault(f.repo, set()).update(f.ids)
+    kept: List[Finding] = []
+    waiting: List[Finding] = []
+    for f in findings:
+        if f.kind == "cve":
+            key, ids = cve_issue_key(f.repo), cve_ids[f.repo]
+        else:
+            key, ids = f.key, f.ids
+        (waiting if review_waiting(state, key, ids, now, tz) else kept).append(f)
+    return kept, waiting
 
 
 def _rank(action: Action) -> int:
@@ -213,7 +261,7 @@ def _comment_time(comment) -> Optional[datetime.datetime]:
 
 
 def _bot_markers(gh, repo: str, n: int, app_login: str):
-    """(created_at, round, eng_pass, codex_pass) for every review marker the
+    """(created_at, round, eng_pass, team_pass) for every review marker the
     bot posted on issue n, oldest first. A comment without a `created_at`, or
     with one that cannot be read, is skipped, and nothing about it is logged:
     its markers cannot be ordered, and ordering them as the oldest would give
@@ -241,55 +289,56 @@ def last_review_at(gh, repo: str, n: int, app_login: str) -> Optional[datetime.d
 
 
 def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.datetime,
-                   *, retry_limit: int = 2) -> List[Action]:
+                   *, retry_limit: int = 2, tz: str = "UTC") -> List[Action]:
     """For each open proposal of the app that carries `proposal` and is not
-    in the pipeline: a rereview action when it needs a review (R21 a, b, c),
-    or a promote action when its latest review marker passed (round 1 or 2)
-    and no body edit followed it. Then only the swap to `proposal-reviewed`
-    is missing (it failed on an earlier run), and making it needs no session."""
+    in the pipeline: a close action when it has no passing review record (no
+    marker, or the latest one did not pass), whatever its age and attempts;
+    otherwise, while the key is under retry_limit, a rereview action when its
+    body was edited after the passing marker (unless a failed re-review is
+    still being waited out, see review_waiting), or a promote action when no
+    edit followed it. Then only the swap to `proposal-reviewed` is missing (it
+    failed on an earlier run), and making it needs no session."""
     actions = []
     for key, numbers in gh.marked_issue_numbers(repo, app_login).items():
-        if state.attempts.get(key, 0) >= retry_limit:
-            continue
         n = numbers[0]
         st = gh.issue_status(repo, n)
         if _hands_off(st) or "proposal" not in st.labels:
             continue
         markers = _bot_markers(gh, repo, n, app_login)
-        kind = None
-        if markers:
-            created, round_, eng, codex = markers[-1]
-            edited = st.last_edited_at is not None and st.last_edited_at > created
-            if edited or (round_ == 1 and not (eng and codex)):
-                kind = "rereview"
-            elif eng and codex:
-                kind = "promote"
-        elif st.created_at is not None and now - st.created_at > UNREVIEWED_AFTER:
-            kind = "rereview"
-        if kind:
-            actions.append(Action(kind, repo, key, [], n))
+        if not markers or not (markers[-1][2] and markers[-1][3]):
+            actions.append(Action("close", repo, key, [], n))
+            continue
+        if state.attempts.get(key, 0) >= retry_limit:
+            continue
+        created = markers[-1][0]
+        if st.last_edited_at is not None and st.last_edited_at > created:
+            if not review_waiting(state, key, (), now, tz, edited=st.last_edited_at):
+                actions.append(Action("rereview", repo, key, [], n))
+        else:
+            actions.append(Action("promote", repo, key, [], n))
     return actions
 
 
 def apply_review(gh, repo: str, n: int, app_login: str) -> str:
-    """"reviewed" (after swapping `proposal` for `proposal-reviewed`),
-    "needs-decision" or "pending", from the latest review marker of the app.
-    "hands-off" when the issue is closed or has entered the pipeline: no label
-    edit, and the caller reports nothing and counts no attempt."""
+    """"reviewed" (after swapping `proposal` for `proposal-reviewed`) or
+    "pending", from the latest review marker of the app: it must have passed
+    both parts and no body edit may follow it. "hands-off" when the issue is
+    closed or has entered the pipeline: no label edit, and the caller reports
+    nothing and counts no attempt."""
     markers = _bot_markers(gh, repo, n, app_login)
     st = gh.issue_status(repo, n)
     if _hands_off(st):
         return "hands-off"
     if not markers:
         return "pending"
-    created, round_, eng, codex = markers[-1]
+    created, _, eng, team = markers[-1]
     edited = st.last_edited_at
     if edited is not None and edited > created:
         return "pending"  # the marker reviewed an older body
-    if eng and codex:
+    if eng and team:
         gh.edit_labels(repo, n, add=["proposal-reviewed"], remove=["proposal"])
         return "reviewed"
-    return "needs-decision" if round_ == 2 else "pending"
+    return "pending"
 
 
 def begin_update(gh, repo: str, n: int) -> bool:
