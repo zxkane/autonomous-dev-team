@@ -444,8 +444,13 @@ def render_prompt(action: Action, *, workdir: str, code_dir: str, public: bool,
 
 
 def session_input(action: Action, *, public: bool, dependabot_prs: List[dict],
-                  code_dir: str) -> dict:
-    return {
+                  code_dir: str, owner_feedback_tail: Optional[str]) -> dict:
+    """The session's input.json. An update's or a rereview's also holds
+    owner_feedback_tail: the text its draft's body must end with, the
+    issue's from its first owner-feedback heading on as the program
+    compares it, or None when the issue has none. A create starts from no
+    issue and has no such field."""
+    data = {
         "action": action.kind, "repo": action.repo, "public": public, "key": action.key,
         "issue": action.issue_no,
         "findings": [{"kind": f.kind, "key": f.key, "title": f.title, "detail": f.detail,
@@ -455,3 +460,6 @@ def session_input(action: Action, *, public: bool, dependabot_prs: List[dict],
                            for p in dependabot_prs],
         "code_dir": code_dir,
     }
+    if action.kind in ("update", "rereview"):
+        data["owner_feedback_tail"] = owner_feedback_tail
+    return data

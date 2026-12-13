@@ -580,18 +580,25 @@ def owner_feedback_tail(body: str) -> Optional[str]:
     return None if first is None else _section_text(raws[first:])
 
 
+def issue_owner_feedback_tail(issue_body: Optional[str]) -> Optional[str]:
+    """The tail (owner_feedback_tail) of the issue an update or a rereview
+    starts from, whose key line does not count: what the draft's body must
+    end with, and the session's input.json owner_feedback_tail."""
+    return owner_feedback_tail(review.strip_key(issue_body or ""))
+
+
 def owner_feedback_refusal(kind: str, body: str, issue_body: Optional[str]) -> Optional[str]:
     """Why a draft's `body` must not be written, for the owner's feedback,
     or None. Only the owner writes it, and a rereview takes its
     instructions from it, so a draft never adds, changes or drops any of
     it: a create's body has no owner-feedback heading, and an update's or a
-    rereview's has the tail (owner_feedback_tail) of the issue it was given
-    (`issue_body`, whose key line does not count), or none when that issue
-    has none. Every change goes above the issue's first such heading."""
+    rereview's has the tail of the issue it was given
+    (issue_owner_feedback_tail), or none when that issue has none. Every
+    change goes above the issue's first such heading."""
     tail = owner_feedback_tail(body)
     if kind == "create":
         return "the body has an Owner feedback heading" if tail is not None else None
-    if tail != owner_feedback_tail(review.strip_key(issue_body or "")):
+    if tail != issue_owner_feedback_tail(issue_body):
         return "the body does not keep the issue's text from its first Owner feedback heading on"
     return None
 
@@ -786,9 +793,12 @@ class ProposalRunner:
         try:
             token = session.mint_token(self.deps.runner, cfg.session_app, action.repo,
                                        session.SESSION_PERMISSIONS)
+            # The tail the draft is compared with, from the same snapshot.
+            tail = issue_owner_feedback_tail(snapshot[1]) if snapshot is not None else None
             with open(os.path.join(workdir, "input.json"), "w", encoding="utf-8") as fh:
                 json.dump(proposals.session_input(action, public=public, dependabot_prs=dependabot,
-                                                  code_dir=code_dir), fh, indent=1)
+                                                  code_dir=code_dir, owner_feedback_tail=tail),
+                          fh, indent=1)
             if snapshot is not None:
                 _write_snapshot(workdir, snapshot)
             write_dirs = self._guard_config(workdir, guard_path)

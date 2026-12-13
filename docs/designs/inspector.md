@@ -232,8 +232,8 @@ that bypasses review; the owner can add the label on GitHub directly.
   only text from trusted authors (the owner, the pipeline's own app, and the
   dependency bot). Other authors' text is never given to a model. Every
   session's prompt treats what it is given as data, not instructions; the one
-  exception is the owner's `## Owner feedback` section, which a re-review
-  follows. The program writes no draft that adds, changes or drops owner
+  exception is the owner's feedback, which a re-review follows. The program
+  writes no draft that adds, changes or drops owner
   feedback, whatever form its heading takes: any heading form (#, underlined,
   HTML, a bold line or a short label line), a line of at most six words, or
   a line that starts with a bold, italic or HTML span (an HTML span runs
@@ -268,10 +268,16 @@ that bypasses review; the owner can add the label on GitHub directly.
   owner-feedback heading, and an update or a re-review keeps everything
   from the issue's first one to the end of the body, compared apart from
   trailing spaces and runs of blank lines, and adds none to an issue
-  without one; every change goes above that heading. Feedback written in
-  the middle of the body therefore
-  freezes everything below it, and a re-review cannot change that text; the
-  owner writes feedback at the end, where the change-request reply puts it.
+  without one; every change goes above that heading. So that the session
+  knows where that text starts, an update's or a re-review's input.json
+  holds it as `owner_feedback_tail` (null when the issue has none), read
+  as the program compares it: the draft's body must end with it verbatim,
+  in a re-review it is the owner's feedback, and text above it is not the
+  owner's, whatever its heading says. The program still compares the
+  draft's tail with the issue's. Feedback written in the middle of the
+  body therefore freezes everything below it, and a re-review cannot
+  change that text; the owner writes feedback at the end, where the
+  change-request reply puts it.
 - The session's GitHub token is minted per repository with only `issues: read`
   and `metadata: read`. The inspector program mints a separate token with
   `issues: write` for each write it makes, after the session has ended.

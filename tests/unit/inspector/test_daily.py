@@ -734,6 +734,25 @@ class ProposalTests(DailyCase):
                       "\n\n<!-- inspector-key", body)
         self.assertEqual(self.state().attempts, {})
 
+    def test_update_input_gives_the_issues_owner_feedback_tail(self):
+        # S4h: the session is told which text the inspector keeps, read the
+        # way it compares it: from the owner's heading on, without the key
+        # line, with no trailing spaces and runs of blank lines as one
+        self._owner_feedback_cve_issue("\n## Plan  \n\n\n- Upgrade the package.")
+        self.run_outcome()
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
+        self.assertEqual(self.world.sessions[0]["input"]["owner_feedback_tail"],
+                         "## Owner feedback\n- keep it short\n\n## Plan\n\n- Upgrade the package.")
+
+    def test_update_input_without_owner_feedback_has_a_null_tail(self):
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.on_session = drafts_issue()
+        self.run_outcome()
+        data = self.world.sessions[0]["input"]
+        self.assertEqual(data["action"], "update")
+        self.assertIn("owner_feedback_tail", data)
+        self.assertIsNone(data["owner_feedback_tail"])
+
     # S2b: a bold lead-in names the owner's feedback on a line of any length
     LEAD_IN = ("**Owner feedback:** pin the version to 1.2.3, please, and keep the rest of "
                "the change as it is.")
@@ -2148,6 +2167,44 @@ class RereviewTests(DailyCase):
         draft = self.MID_BODY.replace("Old plan", "Short plan") + "\n"
         self._owner_rereview(self.MID_BODY, draft)
         self._assert_written_as(draft)
+
+    def test_rereview_input_gives_the_issues_owner_feedback_tail(self):
+        # S4h: in a re-review that text is the owner's feedback, whatever
+        # form its heading takes
+        self._owner_rereview("Old plan.\n\n**Owner feedback:** keep it short   \n\n\n- and simple",
+                             "Short plan.\n")
+        self.assertEqual(self.world.sessions[0]["input"]["owner_feedback_tail"],
+                         "**Owner feedback:** keep it short\n\n- and simple")
+
+    def test_rereview_input_without_owner_feedback_has_a_null_tail(self):
+        self._owner_rereview("Old plan.", "Short plan.\n")
+        data = self.world.sessions[0]["input"]
+        self.assertEqual(data["action"], "rereview")
+        self.assertIn("owner_feedback_tail", data)
+        self.assertIsNone(data["owner_feedback_tail"])
+
+    def test_rereview_draft_that_ends_with_the_input_tail_is_written(self):
+        # S4h: the owner's text starts on a later line of a paragraph of an
+        # issue with \r\n line breaks, trailing spaces and runs of blank
+        # lines; a draft that ends with owner_feedback_tail, copied verbatim
+        # after a blank line, keeps it
+        self._edited_proposal()
+        body = ("Old plan.\r\n\r\nThe plan stays as it is.\r\nOwner\r\nfeedback: keep it short, "
+                "please.   \r\n\r\n\r\n## Plan\r\n- Run the tests first.\r\n\r\n"
+                "<!-- inspector-key: %s -->" % CI_KEY)
+        self.world.marked[ALPHA][0]["body"] = body
+        self.world.bodies[(ALPHA, 40)] = body
+        drafts = []
+
+        def revise(world, sess):
+            drafts.append("Short plan.\n\n%s\n" % sess["input"].get("owner_feedback_tail"))
+            drafts_issue(body=drafts[-1])(world, sess)
+
+        self.world.on_session = revise
+        self.run_outcome()
+        self.assertEqual(drafts, ["Short plan.\n\nOwner\nfeedback: keep it short, please.\n\n"
+                                  "## Plan\n- Run the tests first.\n"])
+        self._assert_written_as(drafts[0])
 
 
 class HelperTests(DailyCase):
