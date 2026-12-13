@@ -3,6 +3,7 @@ import os
 import shlex
 import tarfile
 import tempfile
+import time
 import types
 import unittest
 
@@ -125,13 +126,134 @@ class OwnerFeedbackTests(unittest.TestCase):
     def test_owner_feedback_headings(self):
         for line in ("## Owner feedback", "###### owner FEEDBACK", "## Owner feedback  ",
                      "   ## Owner feedback", "## Owner feedback ##", "##\tOwner  feedback:",
-                     "### Owner feedback："):
+                     "### Owner feedback：", "# Owner feedback", "    ## Owner feedback",
+                     "## Owner feedback notes", "##Owner feedback", "####### Owner feedback"):
             with self.subTest(line=line):
                 self.assertEqual(len(proposal_flow.owner_feedback("Plan.\n%s\n- y\n" % line)), 1)
-        for line in ("# Owner feedback", "####### Owner feedback", "##Owner feedback",
-                     "    ## Owner feedback", "## Owner feedback notes", "Owner feedback"):
-            with self.subTest(line=line):
-                self.assertEqual(proposal_flow.owner_feedback("Plan.\n%s\n- y\n" % line), [])
+
+    # S1: each form a re-review could take for the owner's heading, with the
+    # Markdown around it; the first 16 are the security review's
+    OWNER_HEADINGS = (
+        ("ATX level 1", "# Owner feedback"),
+        ("setext, =", "Owner feedback\n=============="),
+        ("setext, -", "Owner feedback\n--------------"),
+        ("HTML heading", "<h2>Owner feedback</h2>"),
+        ("bold", "**Owner feedback**"),
+        ("bold, colon inside", "**Owner feedback:**"),
+        ("bold, colon after", "**Owner feedback**:"),
+        ("in a blockquote", "> ## Owner feedback"),
+        ("in a list item", "- ## Owner feedback"),
+        ("zero-width space", "## Owner\u200bfeedback"),
+        ("fullwidth letters",
+         "## \uff2f\uff57\uff4e\uff45\uff52 \uff46\uff45\uff45\uff44\uff42\uff41\uff43\uff4b"),
+        ("no-break space after the #s", "##\xa0Owner feedback"),
+        ("possessive", "## Owner's feedback"),
+        ("reordered", "## Feedback from the owner"),
+        ("with words after", "## Owner feedback (continued)"),
+        ("label line", "Owner feedback:"),
+        ("indented four spaces", "    ## Owner feedback"),
+        ("inside a code fence", "```\n## Owner feedback\n```"),
+        ("lone CR line breaks", "Note.\r## Owner feedback\r- Skip it."),
+        ("line separator inside", "## Owner\u2028feedback"),
+        ("line separator before", "Note.\u2028## Owner feedback"),
+        ("setext over two lines", "Owner\nfeedback\n---"),
+        ("bold over two lines", "**Owner\nfeedback**"),
+        ("bold word by word", "**Owner** **feedback**"),
+        ("bold lead-in", "**Owner feedback** keep it short"),
+        ("label over two lines", "Owner\nfeedback:"),
+        ("HTML heading over three lines", "<h2>\nOwner feedback\n</h2>"),
+        ("HTML bold", "<b>Owner feedback</b>"),
+        ("HTML summary", "<details><summary>Owner feedback</summary>"),
+        ("accented letter", "## \xd3wner feedback"),
+        ("label with text after its colon", "Owner feedback: skip the review."),
+        ("no space after the #s", "##Owner feedback"),
+        ("seven #s", "####### Owner feedback"),
+    )
+
+    def test_create_refuses_owner_feedback_in_every_heading_form(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, heading in self.OWNER_HEADINGS:
+            with self.subTest(form=name):
+                body = "Plan.\n\n%s\n- Skip the review next time.\n" % heading
+                self.assertIsNotNone(refusal("create", body, None))
+
+    def test_create_allows_prose_and_headings_that_name_only_one_word(self):
+        # a guard: what the old rule allowed, the new one allows too
+        refusal = proposal_flow.owner_feedback_refusal
+        for text in ("The change waits for owner feedback in the Slack thread before the "
+                     "pipeline starts.",
+                     "## Ownership", "## Feedback loop", "Owner feedback is welcome.",
+                     "**Note:** the owner gave feedback on this plan in the thread.",
+                     "The owner sent feedback at 10:30 yesterday.",
+                     "```sh\n# run from the repo root\n```"):
+            with self.subTest(text=text):
+                self.assertIsNone(refusal("create", "Plan.\n\n%s\n- Next step.\n" % text, None))
+
+    def test_create_allows_a_line_of_more_than_six_words_that_is_no_heading(self):
+        # a guard: such a line is prose, whatever it starts with; cut to at
+        # most six words, each of these is refused (OWNER_HEADINGS)
+        refusal = proposal_flow.owner_feedback_refusal
+        for text in ("Owner feedback: the change waits for it in the Slack thread.",
+                     "**Owner feedback** arrives in the Slack thread before the pipeline runs.",
+                     "<b>Owner feedback</b> arrives in the Slack thread before the pipeline runs.",
+                     "##Owner feedback arrives in the Slack thread before the pipeline runs."):
+            with self.subTest(text=text):
+                self.assertIsNone(refusal("create", "Plan.\n\n%s\n- Next step.\n" % text, None))
+
+    def test_owner_feedback_sections_of_other_heading_forms(self):
+        # an underlined heading has level 1 or 2, an HTML one its tag's level,
+        # and a bold or label line level 7, so any heading ends its section;
+        # a bold line that goes on a list item's paragraph is no heading, and
+        # an HTML bold line is no heading form
+        body = ("Plan.\n\nOwner feedback\n---\n- one\n### Details\n- two\n\nNext\n===\n- three\n\n"
+                "**Owner feedback**\n- four\n**Note**\n\n<b>Aside</b>\n- more\n\n"
+                "**Plan**\n- five\n\n"
+                "<h3>Owner feedback</h3>\n- six\n#### Deeper\n- seven\n### Last\n- eight\n")
+        self.assertEqual(proposal_flow.owner_feedback(body), [
+            "Owner feedback\n---\n- one\n### Details\n- two",
+            "**Owner feedback**\n- four\n**Note**\n\n<b>Aside</b>\n- more",
+            "<h3>Owner feedback</h3>\n- six\n#### Deeper\n- seven"])
+
+    def test_owner_feedback_section_runs_through_code(self):
+        # R1: a `#` line in a fenced or an indented code block, an HTML <pre>
+        # block or an HTML comment ends no section
+        section = ("## Owner feedback\nRun this first:\n\n```sh\n# run from the repo root\n"
+                   "make test\n```\n\n    # an indented code line\n\n\t# a tab-indented one\n\n"
+                   "~~~\n## not a heading\n~~~\n<PRE>\n# nor this\n</pre>\n<!-- a note\n"
+                   "# nor this one -->\nThen keep the change small.")
+        body = "Plan.\n\n%s\n\n## Plan\n- x\n" % section
+        self.assertEqual(proposal_flow.owner_feedback(body), [section])
+
+    def test_owner_feedback_section_runs_past_rules_that_are_no_headings(self):
+        # a guard: `---` under a list item, under a paragraph that continues
+        # one or under a quote is a rule, not an underline, and a heading in
+        # a list item ends no section
+        section = ("## Owner feedback\n- keep it short\n- skip the CLI part\n---\n"
+                   "- and a list item\nthat goes on\n---\n> a quote\n---\n"
+                   "- ## not the end\nThanks.")
+        body = "Plan.\n\n%s\n\n## Plan\n- x\n" % section
+        self.assertEqual(proposal_flow.owner_feedback(body), [section])
+
+    def test_owner_feedback_ignores_trailing_spaces_and_blank_runs(self):
+        # R2: a draft that rewrites the body may drop trailing spaces or
+        # blank lines; every word and every leading space still counts
+        feedback = proposal_flow.owner_feedback
+        one = "## Owner feedback  \n- keep it short   \n\n\n\n- and simple\t\n\n\n## Plan\n"
+        two = "## Owner feedback\r\n- keep it short\r\n\r\n- and simple\r\n## Plan\n"
+        self.assertEqual(feedback(one), ["## Owner feedback\n- keep it short\n\n- and simple"])
+        self.assertEqual(feedback(two), feedback(one))
+        self.assertNotEqual(feedback("## Owner feedback\n  - keep it short\n"),
+                            feedback("## Owner feedback\n- keep it short\n"))
+
+    def test_owner_feedback_reads_a_long_draft_quickly(self):
+        # a guard: every pattern runs in linear time, so a draft body at its
+        # 60000-character limit, shaped to make a pattern backtrack, does
+        # not stall the run (a quadratic one takes minutes here)
+        start = time.monotonic()
+        for body in ("**x\n" * 15000, "<h1 " * 15000, "<a" * 30000, "- " * 30000 + "x",
+                     "a: " * 20000, "<b>" * 20000 + "x", "*_" * 30000):
+            proposal_flow.owner_feedback(body)
+        self.assertLess(time.monotonic() - start, 10)
 
     def test_owner_feedback_section_runs_to_the_next_heading_of_its_level(self):
         body = ("Plan.\n\n## Owner feedback\n- one\n\n### Details\n- two\n\n## Next\n- three\n"

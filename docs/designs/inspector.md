@@ -224,7 +224,11 @@ that bypasses review; the owner can add the label on GitHub directly.
   session's prompt treats what it is given as data, not instructions; the one
   exception is the owner's `## Owner feedback` section, which a re-review
   follows. The program writes no draft that adds, changes or drops that
-  section.
+  section, whatever heading form it takes (#, underlined, HTML, a bold line
+  or a short label line whose words include owner and feedback, after
+  Unicode normalisation). A section runs to the next heading of its level or
+  a higher one outside code blocks, and is compared apart from trailing
+  spaces and runs of blank lines.
 - The session's GitHub token is minted per repository with only `issues: read`
   and `metadata: read`. The inspector program mints a separate token with
   `issues: write` for each write it makes, after the session has ended.

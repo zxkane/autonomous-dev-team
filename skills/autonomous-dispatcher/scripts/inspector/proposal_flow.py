@@ -171,44 +171,286 @@ def _normal(text: str) -> str:
     return text.replace("\r\n", "\n").strip()
 
 
-# A line that Markdown renders as an "Owner feedback" heading of level 2 to 6:
-# up to three spaces before it, any case, a colon, a closing run of # and
-# trailing spaces allowed. _HEADING_RE matches any heading line.
-_OWNER_FEEDBACK_RE = re.compile(
-    r" {0,3}(#{2,6})[ \t]+owner[ \t]+feedback[ \t]*[:：]?(?:[ \t]+#+)?[ \t]*", re.I)
-_HEADING_RE = re.compile(r" {0,3}(#{1,6})(?:[ \t]|$)")
+# The owner's sections of an issue body. A draft must not write anything a
+# re-review could take for the owner's heading, so owner_feedback finds more
+# forms of it than the heading forms (_heading_level); only those end a
+# section, and only where Markdown would show the line as a heading, so no
+# part of the owner's text falls outside its section. Every pattern runs in
+# linear time on a line, so a long draft cannot stall a run.
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")  # Markdown's line endings
+_CONTAINER_RE = re.compile(r"( *)(?:(>) ?|(?:[-*+]|[0-9]{1,9}[.)]) +(?=\S))")
+_ATX_RE = re.compile(r"(#{1,6})(?: |$)")
+_HASHES_RE = re.compile(r"#+")
+_HTML_HEADING_RE = re.compile(r"<h([1-6])(?:\s[^<>]*)?>")
+_TAG_RE = re.compile(r"<[^<>]*>")
+_EMPHASIS_WRAP_RE = re.compile(r"([*_]{1,3})(.+)\1")
+_LABEL_COLON_RE = re.compile(r":(?= |$)")
+_UNDERLINE_RE = re.compile(r"=+|-+")
+_RULE_RE = re.compile(r"[-=*_ ]+")  # an underline or a thematic break
+_FENCE_RE = re.compile(r"(`{3,})[^`]*|(~{3,}).*")
+_HTML_BLOCK_RE = re.compile(r"<(pre|script|style|textarea)(?=[ >]|$)|<!--")
+
+
+@dataclasses.dataclass(frozen=True)
+class _Line:
+    """One line of a body as owner_feedback reads it."""
+    raw: str  # as written
+    text: str  # normalised, after its container prefixes, without surrounding spaces
+    quotes: int  # the blockquote markers among those prefixes
+    listed: bool  # True when a list marker is among them
+    indent: int  # the widest run of spaces before a prefix or the text
+
+
+def _read_line(raw: str) -> _Line:
+    """Normalise `raw` (NFKC; no format character, such as a zero-width
+    character, word joiner, BOM, soft hyphen or bidi control; a tab as the
+    spaces to the next multiple of four and every other whitespace character
+    as a space; casefolded), then take off its leading spaces, blockquote
+    markers and list markers."""
+    line = unicodedata.normalize("NFKC", raw)
+    line = "".join(ch for ch in line if unicodedata.category(ch) != "Cf")
+    line = re.sub(r"\s", " ", line.expandtabs(4)).casefold()
+    quotes, listed, indent, pos = 0, False, 0, 0
+    match = _CONTAINER_RE.match(line)
+    while match:
+        indent = max(indent, len(match.group(1)))
+        quotes += bool(match.group(2))
+        listed = listed or not match.group(2)
+        pos = match.end()
+        match = _CONTAINER_RE.match(line, pos)
+    rest = line[pos:]
+    indent = max(indent, len(rest) - len(rest.lstrip(" ")))
+    return _Line(raw, rest.strip(), quotes, listed, indent)
+
+
+def _names_owner_feedback(text: str) -> bool:
+    """True when the letters of `text`, without its HTML tags and accents,
+    hold both "owner" and "feedback"."""
+    text = unicodedata.normalize("NFKD", _TAG_RE.sub(" ", text))
+    letters = "".join(ch for ch in text if ch.isalpha())
+    return "owner" in letters and "feedback" in letters
+
+
+def _bare(text: str) -> str:
+    """`text` without its HTML tags and emphasis markers."""
+    return " ".join(_TAG_RE.sub(" ", text).replace("*", "").replace("_", "").split())
+
+
+def _wrapped(text: str) -> bool:
+    """True when the whole of `text`, less a colon after it, is one span of
+    emphasis (* to ***, _ to ___)."""
+    if text.endswith(":"):
+        text = text[:-1].rstrip()
+    match = _EMPHASIS_WRAP_RE.fullmatch(text)
+    return bool(match and match.group(2).strip() and match.group(1) not in match.group(2))
+
+
+def _heading_level(text: str) -> Optional[int]:
+    """The level of a line in a heading form, from its text after the
+    container prefixes, or None; setext headings are found elsewhere. An ATX
+    heading has its level (1 to 6), a line holding an HTML heading tag the
+    tag's level, and a line wrapped in emphasis, or one of at most six words
+    that ends with a colon once its emphasis markers are gone (a label),
+    level 7."""
+    match = _ATX_RE.match(text)
+    if match:
+        return len(match.group(1))
+    levels = [int(tag.group(1)) for tag in _HTML_HEADING_RE.finditer(text)]
+    if levels:
+        return min(levels)
+    words = text.replace("*", "").replace("_", "").split()
+    if _wrapped(text) or (words and words[-1].endswith(":") and len(words) <= 6
+                          and any(ch.isalnum() for word in words for ch in word)):
+        return 7
+    return None
+
+
+def _owner_level(text: str) -> Optional[int]:
+    """The level of an owner-feedback heading with this text, or None: a
+    line in a heading form that names owner and feedback, or a line of at
+    most six words once its markup is gone that names them and starts with
+    a run of # (level 1 to 6 for its length), emphasis or an HTML tag (level
+    7), or whose words before a colon name them (level 7). A longer line in
+    no heading form is prose."""
+    level = _heading_level(text)
+    if level is not None and _names_owner_feedback(text):
+        return level
+    bare = _bare(text)
+    if len(bare.split()) > 6:
+        return None
+    hashes = _HASHES_RE.match(text)
+    if hashes and _names_owner_feedback(text):
+        return min(len(hashes.group()), 6)
+    if text[:1] in ("*", "_", "<") and _names_owner_feedback(text):
+        return 7
+    colons = [colon.start() for colon in _LABEL_COLON_RE.finditer(bare)]
+    if colons and _names_owner_feedback(bare[:colons[-1]]):
+        return 7
+    return None
+
+
+def _paragraph_starts(lines: List[_Line]) -> List[Optional[int]]:
+    """For each line, the first line of its paragraph, or None for a line in
+    none: a blank line, an ATX heading, an underline or thematic break, or a
+    code fence's own line. A list item or another blockquote depth starts a
+    new paragraph."""
+    starts: List[Optional[int]] = []
+    for i, line in enumerate(lines):
+        if not line.text or (_ATX_RE.match(line.text) or _RULE_RE.fullmatch(line.text)
+                             or _FENCE_RE.fullmatch(line.text)):
+            starts.append(None)
+        elif (i and starts[i - 1] is not None and not line.listed
+              and line.quotes == lines[i - 1].quotes):
+            starts.append(starts[i - 1])
+        else:
+            starts.append(i)
+    return starts
+
+
+def _fenced(lines: List[_Line]) -> List[bool]:
+    """For each line, True when it is in a code fence, its own lines
+    included. A fence opens at three or more backticks or tildes after at
+    most three spaces and the container prefixes, and closes at a line of
+    the same character, at least as many and nothing else, or at the end.
+    An HTML <pre>, <script>, <style> or <textarea> block, or an HTML
+    comment, counts as a fence up to the line that holds its end tag."""
+    inside: List[bool] = []
+    fence: Optional[str] = None  # a code fence's opening run
+    html: Optional[str] = None  # the end tag an HTML block waits for
+    for line in lines:
+        if html is not None:
+            inside.append(True)
+            if html in line.text:
+                html = None
+            continue
+        if fence is not None:
+            inside.append(True)
+            if (line.indent <= 3 and line.text.startswith(fence)
+                    and line.text == fence[0] * len(line.text)):
+                fence = None
+            continue
+        block = _HTML_BLOCK_RE.match(line.text) if line.indent <= 3 else None
+        if block:
+            end = "</%s>" % block.group(1) if block.group(1) else "-->"
+            html = None if end in line.text[block.end():] else end
+            inside.append(True)
+            continue
+        match = _FENCE_RE.fullmatch(line.text) if line.indent <= 3 else None
+        if match:
+            fence = match.group(1) or match.group(2)
+        inside.append(match is not None)
+    return inside
+
+
+def _owner_units(lines: List[_Line], starts: List[Optional[int]]
+                 ) -> List[Optional[Tuple[int, int]]]:
+    """For each line, (last line, level) of the owner-feedback heading it is
+    part of, or None. A heading is a line, inside a code fence too, or a
+    part of one between line separators that Markdown does not break at
+    (such as U+2028), or a paragraph read as one line (its line breaks as
+    spaces), or a paragraph over an underline (= level 1, - level 2). Where
+    headings overlap, the lowest level and the furthest last line count."""
+    units: List[Optional[Tuple[int, int]]] = [None] * len(lines)
+
+    def mark(first: int, last: int, level: int) -> None:
+        for k in range(first, last + 1):
+            old = units[k]
+            units[k] = (max(last, old[0]), min(level, old[1])) if old else (last, level)
+
+    for i, line in enumerate(lines):
+        parts = line.raw.splitlines()
+        texts = [line.text] + ([_read_line(part).text for part in parts] if len(parts) > 1 else [])
+        levels = [level for level in map(_owner_level, texts) if level is not None]
+        if levels:
+            mark(i, i, min(levels))
+    for first in sorted({start for start in starts if start is not None}):
+        last = first
+        while last + 1 < len(lines) and starts[last + 1] == first:
+            last += 1
+        text = " ".join(line.text for line in lines[first:last + 1])
+        level = _owner_level(text) if last > first else None
+        if level is not None:
+            mark(first, last, level)
+        under = lines[last + 1].text if last + 1 < len(lines) else ""
+        if _UNDERLINE_RE.fullmatch(under) and _names_owner_feedback(text):
+            mark(first, last, 1 if under[0] == "=" else 2)
+    return units
+
+
+def _end_level(lines: List[_Line], fenced: List[bool], starts: List[Optional[int]],
+               i: int) -> Optional[int]:
+    """The level of the heading that line i is for Markdown, which ends an
+    owner section of that level or a deeper one, or None. No line in a code
+    fence, indented four columns or more (code, or a paragraph that goes on)
+    or in a list item is one; a wrapped or label line is one only where it
+    starts a paragraph, and an underline makes a heading only of a paragraph
+    that is not a list item's, in the underline's own blockquote."""
+    line = lines[i]
+    if fenced[i] or line.listed or line.indent > 3:
+        return None
+    level = _heading_level(line.text)
+    if level == 7 and starts[i] != i:
+        return None
+    if level is not None or starts[i] is None or i + 1 == len(lines):
+        return level
+    under = lines[i + 1]
+    if (_UNDERLINE_RE.fullmatch(under.text) and not under.listed and under.indent <= 3
+            and under.quotes == line.quotes and not lines[starts[i]].listed):
+        return 1 if under.text[0] == "=" else 2
+    return None
+
+
+def _section_text(raws: List[str]) -> str:
+    """A section's lines as written, each right-stripped, runs of blank
+    lines as one and no blank line around them, joined by \\n."""
+    out: List[str] = []
+    for raw in raws:
+        line = raw.rstrip()
+        if line or (out and out[-1]):
+            out.append(line)
+    while out and not out[-1]:
+        out.pop()
+    return "\n".join(out)
 
 
 def owner_feedback(body: str) -> List[str]:
-    """The "Owner feedback" sections of `body`, in order. Each runs from its
-    heading to the next heading with as many # or fewer, or to the end, and
-    is given with \\r\\n line endings as \\n and no surrounding whitespace."""
+    """The owner-feedback sections of `body`, in order (_section_text). A
+    section starts at an owner-feedback heading (_owner_units) and runs to
+    the next line that is a heading of its level or a higher one for
+    Markdown (_end_level), or to the end. Lines end where Markdown ends
+    them: at \\n, \\r\\n or a lone \\r."""
+    raws = _LINE_BREAK_RE.split(body)
+    lines = [_read_line(raw) for raw in raws]
+    starts = _paragraph_starts(lines)
+    fenced = _fenced(lines)
+    units = _owner_units(lines, starts)
     sections: List[str] = []
     current: Optional[List[str]] = None
-    level = 0
-    for line in body.replace("\r\n", "\n").split("\n"):
-        heading = _HEADING_RE.match(line)
-        if current is not None and heading and len(heading.group(1)) <= level:
-            sections.append("\n".join(current).strip())
-            current = None
+    level, last = 0, -1
+    for i, raw in enumerate(raws):
+        if current is not None and i > last:
+            end = _end_level(lines, fenced, starts, i)
+            if end is not None and end <= level:
+                sections.append(_section_text(current))
+                current = None
         if current is None:
-            match = _OWNER_FEEDBACK_RE.fullmatch(line)
-            if match:
-                current, level = [line], len(match.group(1))
+            unit = units[i]
+            if unit is not None:
+                (last, level), current = unit, [raw]
             continue
-        current.append(line)
+        current.append(raw)
     if current is not None:
-        sections.append("\n".join(current).strip())
+        sections.append(_section_text(current))
     return sections
 
 
 def owner_feedback_refusal(kind: str, body: str, issue_body: Optional[str]) -> Optional[str]:
-    """Why a draft's `body` must not be written, for its "Owner feedback"
+    """Why a draft's `body` must not be written, for its owner-feedback
     sections, or None. Only the owner writes such a section, and a rereview
     takes its instructions from it, so a draft never adds, changes or drops
     one: a create's body has none, and an update's or a rereview's has
     exactly those of the issue it was given (`issue_body`, whose key line
-    does not count)."""
+    does not count), as owner_feedback gives them."""
     sections = owner_feedback(body)
     if kind == "create":
         return "the body has an Owner feedback heading" if sections else None
