@@ -79,11 +79,13 @@ class _Run:
         self.code_dirs: Dict[str, str] = {}
         self.trees: List[Tuple[str, str]] = []
         self.outcome = Outcome()
-        # The proposals this run closed for want of a passing review, and the
+        # The proposals this run closed for want of a passing review, the
         # closes among them that counted nothing, whose comment waits until
-        # the run knows whether an issue of their key stays open.
+        # the run knows whether an issue of their key stays open, and the
+        # issue whose close counted, by (repo, key).
         self.closed: Set[str] = set()
         self.uncounted: List[proposals.Action] = []
+        self.counted: Dict[Tuple[str, str], int] = {}
         self.posted_items = 0
         self.crontab_text: Optional[str] = None
         # A real run's work directory is made in execute, after the old ones
@@ -285,23 +287,23 @@ class _Run:
         if pipeline and pipeline not in {p.repo for p in cfg.projects}:
             found.extend(self._rereviews(pipeline, pipeline))
         after_updates = []
-        for action in found:
-            if (action.repo, action.issue_no) in updating:
-                # An update's review is that issue's review for this run. A
-                # close waits for the update; its own read of the issue then
-                # leaves alone an issue that the update reviewed.
-                if action.kind == "close":
-                    after_updates.append(action)
-            elif action.kind == "promote":
-                self._promote(action)
-            elif action.kind == "close":
-                self._close_unreviewed(action)
-            else:
-                todo.append(action)
-        # A close that counted nothing is explained now, unless a close of its
-        # key waits for an update.
-        self._explain_uncounted(holding={(a.repo, a.key) for a in after_updates})
         try:
+            for action in found:
+                if (action.repo, action.issue_no) in updating:
+                    # An update's review is that issue's review for this run. A
+                    # close waits for the update; its own read of the issue then
+                    # leaves alone an issue that the update reviewed.
+                    if action.kind == "close":
+                        after_updates.append(action)
+                elif action.kind == "promote":
+                    self._promote(action)
+                elif action.kind == "close":
+                    self._close_unreviewed(action)
+                else:
+                    todo.append(action)
+            # A close that counted nothing is explained now, unless a close of
+            # its key waits for an update.
+            self._explain_uncounted(holding={(a.repo, a.key) for a in after_updates})
             runner = ProposalRunner(cfg, self.deps, self.gh, state, self.now, self.work, out,
                                     self.code_dirs, self.trees)
             # A project repo's source comes from its OSV stage; any other repo needs a download.
@@ -377,6 +379,7 @@ class _Run:
         # proposed again.
         self.state.attempts.pop(action.key, None)
         proposals.record_failure(self.state, action.key, self.cfg.limits.retry_limit)
+        self.counted[(repo, action.key)] = n
         self._report_close(action, *_unreviewed_close(action.key))
 
     def _explain_uncounted(self, holding: Set[Tuple[str, str]]) -> None:
@@ -386,22 +389,40 @@ class _Run:
         its key stays open, either the ledger's issue or another one that
         this run did not close. Otherwise no open issue carries the finding,
         and the close is worded like a counted close of its kind, although
-        it still counts nothing."""
-        later = []
-        for action in self.uncounted:
+        it still counts nothing; only a weekly suggestion's closes keep a
+        duplicate's wording but one (_carrier). Each close leaves the list
+        before it is reported, so a run that fails here and calls this
+        again reports none twice."""
+        for action in list(self.uncounted):
             if (action.repo, action.key) in holding:
-                later.append(action)
                 continue
+            self.uncounted.remove(action)
             rec = self.state.findings.get(action.key)
             ledger = rec.issue if rec is not None else None
             if ledger is None and all("%s#%d" % (action.repo, m) in self.closed
                                       for m in action.others):
-                self._report_close(action, *_unreviewed_close(action.key))
+                carrier = self._carrier(action)
+                if carrier in (None, action.issue_no):
+                    self._report_close(action, *_unreviewed_close(action.key))
+                else:
+                    self._report_close(action, "closed-duplicate",
+                                       proposals.duplicate_comment(carrier))
                 continue
             same_repo = ledger is not None and ledger.startswith(action.repo + "#")
             self._report_close(action, "closed-duplicate", proposals.duplicate_comment(
                 issue_number(ledger) if same_repo else None))
-        self.uncounted = later
+
+    def _carrier(self, action: proposals.Action) -> Optional[int]:
+        """For a close of a weekly suggestion's key, after this run closed
+        every issue of that key: the one issue whose close says how to go
+        ahead with the suggestion, so that the owner reopens one issue, not
+        all of them. That is the issue whose close counted, or the
+        lowest-numbered one when none did. None for any other key: each of
+        its closes is worded like a counted close of its kind."""
+        if not action.key.startswith(proposals.SUGGESTION_PREFIX):
+            return None
+        return self.counted.get((action.repo, action.key),
+                                min((action.issue_no,) + action.others))
 
     def _report_close(self, action: proposals.Action, review: str, comment: str) -> None:
         """Record a close for the Slack message, then say why in a comment on

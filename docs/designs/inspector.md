@@ -150,8 +150,12 @@ Findings and weekly suggestions that need a code change share one flow.
    the closed one is not the ledger's. While an issue of the key stays open
    after the run's closes, the comment of such a close instead says it is a
    duplicate and names the issue that carries the finding; when the run
-   closes them all, it is worded like any other close. A close that reports
-   an error counts only when the issue now reads as closed as not planned.
+   closes them all, it is worded like any other close, except that of a
+   weekly suggestion's closes only one says how to go ahead with it (the
+   one that counted, or else the lowest-numbered) and the others are
+   worded as its duplicates. A close made before the run fails still gets
+   its comment. A close that reports an error counts only when the issue
+   now reads as closed as not planned.
 4. The chat message links the issue and states the replies understood: OK adds
    `autonomous`, "no" closes it.
 5. A `proposal` or `proposal-reviewed` issue with no reply after 14 days is

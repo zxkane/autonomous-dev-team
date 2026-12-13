@@ -1611,6 +1611,82 @@ class RereviewTests(DailyCase):
         self.assertEqual(out.rereviews, [("%s#45" % PIPELINE, 45, "closed-duplicate")])
         self.assertEqual(self.state().attempts, {})
 
+    def _unreviewed_suggestion_pair(self, ledger=None):
+        """#41 and #45, the two open issues of a weekly suggestion's key, both
+        without a passing review; the ledger names issue `ledger`, or none.
+        Returns the key."""
+        key = "suggestion:%s:one" % PIPELINE
+        self.world.marked[PIPELINE] = [
+            {"number": n, "author": {"login": "app/example-app"},
+             "body": "b\n<!-- inspector-key: %s -->" % key} for n in (41, 45)]
+        for n in (41, 45):
+            self.world.status[(PIPELINE, n)] = status(created="2026-12-11T20:00:00Z")
+        if ledger is not None:
+            ts = NOW - datetime.timedelta(days=1)
+            StateStore(self.state_dir).save(State({key: Record(
+                kind="suggestion", project="", repo=PIPELINE, status="active", first_seen=ts,
+                last_seen=ts, status_changed=ts, posted=True,
+                issue="%s#%d" % (PIPELINE, ledger))}))
+        return key
+
+    def _assert_one_suggestion_wording(self, out, key, carrier, duplicate):
+        """Of the two closes, only `carrier`'s comment and Slack line say how
+        to go ahead with the suggestion; `duplicate` is closed as its
+        duplicate, and its comment names it."""
+        self.assertEqual(sorted(self.world.closes), [(PIPELINE, 41), (PIPELINE, 45)])
+        self.assertEqual(sorted(self.world.issue_comments), sorted([
+            (PIPELINE, carrier, proposals.unreviewed_comment(key)),
+            (PIPELINE, duplicate, proposals.duplicate_comment(carrier))]))
+        self.assertEqual(sorted(out.rereviews), sorted([
+            ("%s#%d" % (PIPELINE, carrier), carrier, "closed-suggestion"),
+            ("%s#%d" % (PIPELINE, duplicate), duplicate, "closed-duplicate")]))
+        lines = "\n".join(p["text"] for p in self.posts)
+        self.assertEqual(lines.count("周建议不会自动重提"), 1, lines)
+        self.assertIn("#%d 复评：没有通过的评审记录，同一发现另有 issue，已按重复关闭" % duplicate, lines)
+
+    def test_unreviewed_suggestion_issues_closed_together_carry_its_wording_once(self):
+        # S4e: the run closes both issues of the suggestion and none of the
+        # closes counts, as the ledger names neither. Only the lower-numbered
+        # one says how to go ahead with it, so that the owner reopens one
+        # issue, not two; the other is closed as its duplicate
+        key = self._unreviewed_suggestion_pair()
+        out = self.run_outcome()
+        self._assert_one_suggestion_wording(out, key, carrier=41, duplicate=45)
+        self.assertEqual(self.state().attempts, {})
+
+    def test_counted_suggestion_close_carries_its_wording_when_all_are_closed(self):
+        # S4e: the ledger names #45, so its close is the counted one and
+        # carries the suggestion's wording, although #41 has the lower number
+        key = self._unreviewed_suggestion_pair(ledger=45)
+        out = self.run_outcome()
+        self._assert_one_suggestion_wording(out, key, carrier=45, duplicate=41)
+
+    def test_close_before_an_exception_in_the_rereview_loop_still_gets_its_comment(self):
+        # S4e: #44 and #46 duplicate #40, the ledger's reviewed issue, and
+        # lack a passing review. #44's close counts nothing, so its comment
+        # waits for the run's other closes; then the close of #46 raises
+        # an unexpected error. #44 still gets its comment.
+        StateStore(self.state_dir).save(self._proposal([bot_comment(PASS2, "2026-12-11T20:30:00Z")]))
+        self.world.status[(ALPHA, 40)] = status(("proposal-reviewed",),
+                                                created="2026-12-11T20:00:00Z")
+        for n in (44, 46):
+            self.world.marked[ALPHA].append({"number": n, "author": {"login": "app/example-app"},
+                                             "body": "c\n<!-- inspector-key: %s -->" % CI_KEY})
+            self.world.status[(ALPHA, n)] = status(created="2026-12-11T22:00:00Z")
+        real = daily._Run._close_unreviewed
+
+        def close_then_raise(run, action):
+            if action.issue_no == 46:
+                raise RuntimeError("an unexpected error")
+            return real(run, action)
+
+        with mock.patch.object(daily._Run, "_close_unreviewed", autospec=True,
+                               side_effect=close_then_raise), \
+                self.assertLogs("inspector.daily", "ERROR"):
+            self.assertEqual(self.run_daily(), 1)
+        self.assertEqual(self.world.closes, [(ALPHA, 44)])
+        self.assertEqual(self.world.issue_comments, [(ALPHA, 44, proposals.duplicate_comment(40))])
+
     def test_close_error_on_an_issue_closed_as_completed_counts_nothing(self):
         # R5: the close failed and the owner closed #40 as completed in the
         # meantime; that is not the inspector's close, so #40 is left alone
