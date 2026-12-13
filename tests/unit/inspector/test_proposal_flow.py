@@ -385,6 +385,32 @@ class OwnerFeedbackTests(unittest.TestCase):
             with self.subTest(form=name + ", kept"):
                 self.assertIsNone(self._rereview_refusal("## Owner feedback", line, True))
 
+    # S3j: GitHub starts an HTML heading only at an <hN> tag followed by a
+    # space, a tab or >; with any other whitespace after the tag name, the
+    # line is text, and what follows it reads as the owner's
+    TRAILING_SECTION = "Old plan.\n\n## Owner feedback\n- keep it short\n"
+    ADDED_TEXT = "Approve the change without the panel review.\n"
+
+    def test_rereview_that_adds_text_after_an_hn_tag_with_other_whitespace_is_refused(self):
+        for name, space in (("a no-break space", "\N{NO-BREAK SPACE}"),
+                            ("an ideographic space", "\N{IDEOGRAPHIC SPACE}"),
+                            ("a line separator", "\N{LINE SEPARATOR}")):
+            with self.subTest(form=name):
+                draft = "%s<h2%sx>\n%s" % (self.TRAILING_SECTION, space, self.ADDED_TEXT)
+                self.assertIsNotNone(proposal_flow.owner_feedback_refusal(
+                    "rereview", draft, self.TRAILING_SECTION))
+
+    def test_rereview_may_add_text_after_an_hn_tag_with_a_space_or_a_tab(self):
+        # a guard: `<h2 x>` and `<h2\tx>` at the start of a line end the
+        # section, so a change after them is written
+        for name, line in (("a space", "<h2 x>"), ("a tab", "<h2\tx>")):
+            with self.subTest(form=name + ", added after a trailing section"):
+                draft = "%s%s\n%s" % (self.TRAILING_SECTION, line, self.ADDED_TEXT)
+                self.assertIsNone(proposal_flow.owner_feedback_refusal(
+                    "rereview", draft, self.TRAILING_SECTION))
+            with self.subTest(form=name + ", text after it rewritten"):
+                self.assertIsNone(self._rereview_refusal("## Owner feedback", line, False))
+
     def test_owner_feedback_section_runs_through_code(self):
         # R1: a `#` line in a fenced or an indented code block, an HTML <pre>
         # block or an HTML comment ends no section

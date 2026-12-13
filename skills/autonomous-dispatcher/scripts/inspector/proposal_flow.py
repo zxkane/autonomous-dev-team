@@ -183,7 +183,9 @@ def _normal(text: str) -> str:
 # draft can be held to more of the owner's text, never to less. Every
 # pattern runs in linear time on a line, so a long draft cannot stall a run.
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")  # Markdown's line endings
-_SECTION_END_RE = re.compile(r"(#{1,6})(?:[ \t]|\Z)|<[hH]([1-6])(?:\s[^<>]*)?>")
+# ASCII only, a subset of what GitHub starts a heading with: after an <hN>
+# tag name, only a space or a tab (CommonMark's HTML block start) or the >.
+_SECTION_END_RE = re.compile(r"(#{1,6})(?:[ \t]|\Z)|<[hH]([1-6])(?:[ \t][^<>]*)?>")
 _CONTAINER_RE = re.compile(r"( *)(?:(>) ?|(?:[-*+]|[0-9]{1,9}[.)]) +(?=\S))")
 _ATX_RE = re.compile(r"(#{1,6})(?: |$)")
 _HASHES_RE = re.compile(r"#+")
@@ -529,10 +531,11 @@ def _end_level(lines: List[_Line], fenced: List[bool], i: int) -> Optional[int]:
     owner section of that level or a deeper one, or None. Only the raw line
     counts, outside code fences and HTML blocks (_fenced): a run of one to
     six # at its very start followed by a space, a tab or its end, or an
-    <h1> to <h6> tag (any case) that starts it. Nothing else ends a section:
-    no underline, no heading after a blockquote marker, a list marker or a
-    space, no bold or label line, no heading tag later in the line and no
-    character that only normalises to #."""
+    <h1> to <h6> tag (any case) that starts it, with a space or a tab
+    before any attributes. Nothing else ends a section: no underline, no
+    heading after a blockquote marker, a list marker or a space, no bold or
+    label line, no heading tag later in the line or with other whitespace
+    after its name, and no character that only normalises to #."""
     match = None if fenced[i] else _SECTION_END_RE.match(lines[i].raw)
     if match is None:
         return None

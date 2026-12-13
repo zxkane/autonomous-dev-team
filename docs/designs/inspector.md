@@ -240,11 +240,12 @@ that bypasses review; the owner can add the label on GitHub directly.
   possible look-alike of any letter. Because only the letters count,
   `## Known errors and feedback` counts too ("known errors" holds "owner"),
   and so does a heading-like line in another script with a long enough run
-  of letters. A section runs to the next `#`
-  heading or `<h1>` to `<h6>` tag at the very start of a raw line, of its
-  level or a higher one and outside code blocks; no other line ends it (no
-  underline, quoted, indented or normalised heading, bold or label line), so
-  a draft can be held to more of the owner's text, never to less. It is
+  of letters. A section runs to the next `#` heading or `<h1>` to `<h6>`
+  tag at the very start of a raw line, of its level or a higher one and
+  outside code blocks; no other line ends it (no underline, quoted, indented
+  or normalised heading, bold or label line, and no tag with whitespace
+  other than a space or a tab after its name, which GitHub shows as text),
+  so a draft can be held to more of the owner's text, never to less. It is
   compared apart from trailing spaces and runs of blank lines.
 - The session's GitHub token is minted per repository with only `issues: read`
   and `metadata: read`. The inspector program mints a separate token with
