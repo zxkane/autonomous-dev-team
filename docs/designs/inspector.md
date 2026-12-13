@@ -242,20 +242,22 @@ that bypasses review; the owner can add the label on GitHub directly.
   words do not count, nor its colon and dots as separators. Both readings
   follow Unicode normalisation, with format characters and the four Hangul
   fillers dropped, and a letter of another script counts as a possible
-  look-alike of any letter, apart from the East Asian scripts (CJK, kana,
-  Hangul, Bopomofo and Yi), whose letters match none. Because only the
-  letters count, `## Known errors and feedback` counts too ("known errors"
-  holds "owner"), and so does a short line in Cyrillic, Greek or another
-  script outside East Asia with a long enough run of letters, such as
-  `Ускорить сборку` (a known over-refusal); a short line in Chinese,
-  Japanese or Korean, such as a weekly suggestion title, does not. Where
-  the owner's section ends is not computed: telling it the
-  way GitHub does would take a CommonMark-exact block parser (fences, HTML
-  blocks, containers). A new issue's body has no owner-feedback heading,
-  and an update or a re-review keeps everything from the issue's first one
-  to the end of the body, compared apart from trailing spaces and runs of
-  blank lines, and adds none to an issue without one; every change goes
-  above that heading. Feedback written in the middle of the body therefore
+  look-alike of any letter. A letter of an East Asian script (CJK, kana,
+  Hangul, Bopomofo or Yi) counts as a possible look-alike only when it
+  stands next to a letter of another script; elsewhere it is ignored.
+  Because only the letters count, `## Known errors and feedback` counts
+  too ("known errors" holds "owner"), and so does a short line in
+  Cyrillic, Greek or another script outside East Asia with a long enough
+  run of letters, such as `Ускорить сборку` (a known over-refusal); a
+  short line in Chinese, Japanese or Korean, such as a weekly suggestion
+  title, does not. Where the owner's section ends is not computed: telling
+  it the way GitHub does would take a CommonMark-exact block parser
+  (fences, HTML blocks, containers). A new issue's body has no
+  owner-feedback heading, and an update or a re-review keeps everything
+  from the issue's first one to the end of the body, compared apart from
+  trailing spaces and runs of blank lines, and adds none to an issue
+  without one; every change goes above that heading. Feedback written in
+  the middle of the body therefore
   freezes everything below it, and a re-review cannot change that text; the
   owner writes feedback at the end, where the change-request reply puts it.
 - The session's GitHub token is minted per repository with only `issues: read`

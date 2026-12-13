@@ -257,22 +257,30 @@ def _read_line(raw: str) -> _Line:
     return _Line(raw, text, shown, quotes, listed)
 
 
-def _letter(ch: str) -> str:
-    """How _letters_name reads the letter `ch`: an ASCII letter as itself, a
-    letter of an East Asian script (its name starts with one of _EAST_ASIAN)
-    as a space, which matches nothing, and any other letter as ?, a possible
-    look-alike of any letter."""
-    if ch.isascii():
-        return ch
-    return " " if unicodedata.name(ch, "").startswith(_EAST_ASIAN) else "?"
+def _letters(text: str) -> str:
+    """The letters of `text`, without accents (NFKD) and run together, as
+    _letters_name reads them: an ASCII letter as itself and any other letter
+    as ?, a possible look-alike of any letter, except that a letter of an
+    East Asian script (its name starts with one of _EAST_ASIAN) is ? only
+    when the letter before or after it is of another script, and is dropped
+    otherwise. So a run of East Asian letters alone adds nothing."""
+    seq = [ch for ch in unicodedata.normalize("NFKD", text) if ch.isalpha()]
+    east = [not ch.isascii() and unicodedata.name(ch, "").startswith(_EAST_ASIAN)
+            for ch in seq]
+    out: List[str] = []
+    for i, ch in enumerate(seq):
+        if not east[i]:
+            out.append(ch if ch.isascii() else "?")
+        elif (i and not east[i - 1]) or (i + 1 < len(seq) and not east[i + 1]):
+            out.append("?")
+    return "".join(out)
 
 
 def _letters_name(text: str) -> bool:
-    """True when the letters of `text`, run together and without accents
-    (NFKD), hold "owner" and "feedback". Each letter outside ASCII and the
-    East Asian scripts counts as any letter (_letter), and any number of
-    them may also stand between two letters of a word."""
-    letters = "".join(_letter(ch) for ch in unicodedata.normalize("NFKD", text) if ch.isalpha())
+    """True when the letters of `text` (_letters) hold "owner" and
+    "feedback", where any number of ? may also stand between two letters of
+    a word."""
+    letters = _letters(text)
     return bool(_OWNER_RE.search(letters) and _FEEDBACK_RE.search(letters))
 
 
