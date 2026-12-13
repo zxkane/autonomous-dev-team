@@ -160,7 +160,11 @@ def dispatcher_findings(project, crontab_text, tick_tail, tick_mtime, now,
     if tick_mtime < cutoff:
         ages.append(now_utc - tick_mtime)
     m = _TICK_COMPLETE.match(tail_lines[completes[-1]])
-    done = _tick_time(now_utc, tuple(int(g) for g in m.groups()))
+    # The run reads its clock before the log, so a tick that completes in between
+    # is later than now_utc. No line is later than the log's last write: date the
+    # line against whichever of the two is later.
+    anchor = max(now_utc, tick_mtime.astimezone(datetime.timezone.utc))
+    done = _tick_time(anchor, tuple(int(g) for g in m.groups()))
     if done < cutoff:
         ages.append(now_utc - done)
     if ages:
