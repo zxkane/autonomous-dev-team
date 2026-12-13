@@ -327,7 +327,8 @@ class _Run:
         so it never claims a close that failed, and a closed issue is never
         left bound, where the next run would take it for a decline. A
         duplicate that is not the ledger's issue for its key is closed without
-        touching the key's attempts, which belong to the ledger's issue."""
+        touching the key's attempts, which belong to the ledger's issue, and
+        its comment and Slack line say it is a duplicate."""
         repo, n = action.repo, action.issue_no
         ref = "%s#%d" % (repo, n)
         try:
@@ -348,7 +349,8 @@ class _Run:
             logger.warning("closing %s reported an error, but it is closed: %s", ref,
                            error_text(exc))
         rec = self.state.findings.get(action.key)
-        counted = not action.duplicate or (rec is not None and rec.issue == ref)
+        ledger = rec.issue if rec is not None else None
+        counted = not action.duplicate or ledger == ref
         self.state.detach_issue(ref)
         if counted:
             # Restart the count: earlier attempts were the closed issue's own
@@ -356,23 +358,38 @@ class _Run:
             # proposed again.
             self.state.attempts.pop(action.key, None)
             proposals.record_failure(self.state, action.key, self.cfg.limits.retry_limit)
-        suggestion = action.key.startswith(proposals.SUGGESTION_PREFIX)
-        self.outcome.rereviews.append((ref, n, "closed-suggestion" if suggestion else "closed"))
+            suggestion = action.key.startswith(proposals.SUGGESTION_PREFIX)
+            review = "closed-suggestion" if suggestion else "closed"
+            comment = proposals.unreviewed_comment(action.key)
+        else:
+            same_repo = ledger is not None and ledger.startswith(repo + "#")
+            review = "closed-duplicate"
+            comment = proposals.duplicate_comment(issue_number(ledger) if same_repo else None)
+        self.outcome.rereviews.append((ref, n, review))
         try:
-            self.gh.comment(repo, n, proposals.unreviewed_comment(action.key))
+            self.gh.comment(repo, n, comment)
         except GhError as exc:
             logger.warning("closed %s but cannot say why in a comment: %s", ref,
                            error_text(exc))
 
     def _closed_all_the_same(self, repo: str, n: int) -> bool:
         """After a close that reported an error: True when the issue is closed
-        now (the close took effect and only its reply was lost)."""
+        as not planned now (the close took effect and only its reply was
+        lost). One closed otherwise in the meantime, as completed by the
+        owner, was not closed by the inspector: that is logged and False."""
         try:
-            return self.gh.issue_status(repo, n).state != "OPEN"
+            st = self.gh.issue_status(repo, n)
         except GhError as exc:
             logger.warning("cannot read %s#%d after its close failed: %s", repo, n,
                            error_text(exc))
             return False
+        if st.state == "OPEN":
+            return False
+        if st.state_reason != "NOT_PLANNED":
+            logger.info("%s#%d was closed meanwhile, as %s; left alone", repo, n,
+                        st.state_reason)
+            return False
+        return True
 
     def _rereviews(self, repo: str, label: str) -> list:
         """Re-review, promote and close actions for `repo`; a failed lookup is

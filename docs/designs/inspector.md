@@ -145,7 +145,11 @@ Findings and weekly suggestions that need a code change share one flow.
    again and only while it still has `proposal`, no passing marker and no
    pipeline label; an update planned for it runs first. The close comes
    before the comment that explains it. A weekly suggestion is not proposed
-   again, and its comment says how to go ahead with it anyway.
+   again, and its comment says how to go ahead with it anyway. A duplicate
+   (an issue of a key that the ledger ties to another issue or to none)
+   counts no failed attempt, and its comment instead names the issue that
+   carries the finding. A close that reports an error counts only when the
+   issue now reads as closed as not planned.
 4. The chat message links the issue and states the replies understood: OK adds
    `autonomous`, "no" closes it.
 5. A `proposal` or `proposal-reviewed` issue with no reply after 14 days is

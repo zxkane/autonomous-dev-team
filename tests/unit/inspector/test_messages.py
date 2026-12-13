@@ -293,6 +293,18 @@ class OtherMessageTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             m.review_note("T", created=True, code="nope")
 
+    def test_review_note_for_a_refused_key_or_owner_feedback(self):
+        # R3: the approved wording, not the content check's
+        self.assertEqual(m.review_note("T", created=True, code="key"),
+                         "「T」没建：发现的键含不能写进 issue 的字符，没有写入")
+        self.assertEqual(m.review_note("T", created=False, code="owner-feedback"),
+                         "「T」没改：草稿新加或改动了 Owner feedback 段，没有写入")
+
+    def test_rereview_closed_as_a_duplicate(self):
+        # R4: the approved wording
+        self.assertEqual(m.rereview(12, "closed-duplicate"),
+                         "#12 复评：没有通过的评审记录，同一发现另有 issue，已按重复关闭")
+
     def test_dates_render_in_configured_timezone(self):
         when = datetime.datetime(2026, 12, 11, 23, 30, tzinfo=datetime.timezone.utc)
         self.assertEqual(m.date_label(when, "Asia/Shanghai"), "12-12")

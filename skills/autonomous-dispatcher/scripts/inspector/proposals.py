@@ -31,6 +31,11 @@ UNREVIEWED_SUGGESTION_COMMENT = (
     "filed only after their review passes, and a weekly suggestion is not proposed again "
     "automatically. To go ahead with it anyway, reopen it and replace its proposal label "
     "with autonomous.")
+# A duplicate's close: its finding stays with the other issue, so neither
+# text above fits, and for a suggestion the advice to relabel it would put a
+# second issue for the suggestion into the pipeline.
+DUPLICATE_COMMENT = ("Closed by the inspector as a duplicate: this issue has no passing review "
+                     "record, and %s carries the same finding.")
 PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "proposal.md")
 PUBLIC_RULE = ('- $repo is public: write only facts about this repository. Call any other '
                'project "a downstream project". Never mention private repository names, '
@@ -58,6 +63,13 @@ def unreviewed_comment(key: str) -> str:
     if key.startswith(SUGGESTION_PREFIX):
         return UNREVIEWED_SUGGESTION_COMMENT
     return UNREVIEWED_COMMENT
+
+
+def duplicate_comment(number: Optional[int]) -> str:
+    """The comment that says why a duplicate without a passing review was
+    closed. `number` is the issue that the ledger ties the key to, in the
+    same repository, or None when the ledger names none."""
+    return DUPLICATE_COMMENT % ("#%d" % number if number is not None else "another issue")
 
 
 def _ref(repo: str, n: int) -> str:
@@ -210,6 +222,13 @@ def _hands_off(st) -> bool:
     return st.state != "OPEN" or bool(set(st.labels) & set(PIPELINE_LABELS))
 
 
+def _awaits_review(st) -> bool:
+    """True while an issue is a proposal waiting for its review: open, out of
+    the pipeline and labelled `proposal`. Only such an issue is re-reviewed,
+    promoted or closed for want of a review."""
+    return not _hands_off(st) and "proposal" in st.labels
+
+
 def plan_actions(propose: List[Finding], state: State,
                  marked: Dict[str, Dict[str, int]],
                  cve_issue_labels: Dict[str, List[str]], created_today: int, cap: int,
@@ -318,7 +337,7 @@ def still_unreviewed(gh, repo: str, n: int, app_login: str) -> bool:
     open, out of the pipeline, labelled `proposal` and without a passing
     latest review marker of the app."""
     st = gh.issue_status(repo, n)
-    if _hands_off(st) or "proposal" not in st.labels:
+    if not _awaits_review(st):
         return False
     return not _passed(_bot_markers(gh, repo, n, app_login))
 
@@ -340,7 +359,7 @@ def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.da
     for key, numbers in gh.marked_issue_numbers(repo, app_login).items():
         for n in numbers:
             st = gh.issue_status(repo, n)
-            if _hands_off(st) or "proposal" not in st.labels:
+            if not _awaits_review(st):
                 continue
             markers = _bot_markers(gh, repo, n, app_login)
             if not _passed(markers):

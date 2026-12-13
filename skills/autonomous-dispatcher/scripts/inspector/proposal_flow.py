@@ -129,29 +129,32 @@ def private_patterns(cfg) -> List[str]:
 
 
 def key_refusal(key: str, *, repo: str, public: bool, deny_patterns: List[str],
-                secrets: Sequence[str] = ()) -> Optional[str]:
-    """Why `key` must not go into an issue's key line, or None.
+                secrets: Sequence[str] = ()) -> Optional[Tuple[str, str]]:
+    """Why `key` must not go into an issue's key line, as (note code,
+    reason), or None.
 
     A key is made from outside data (a CI key holds the workflow's name), and
     the program adds the key line after the draft's texts were checked. So
-    the key gets the checks of every posted text (check_post: private details
-    in a public repo, tokens, markers; the key, not its line, or the line's
-    own marker would be refused), and its line must read back as exactly this
-    key: no control character, no "--", "<" or ">" (they could end the HTML
-    comment and show the rest as text), and one line, for strip_key, from
-    which MARKER_RE reads the whole key."""
+    the key gets the checks of every posted text (check_post, code "check":
+    private details in a public repo, tokens, markers; the key, not its
+    line, or the line's own marker would be refused), and its line must read
+    back as exactly this key (code "key"): no control character, no "<" or
+    ">" (with them the key could end the HTML comment, as "-->" or "--!>"
+    does, and show the rest as text), and one line, for strip_key, from
+    which MARKER_RE reads the whole key. A "--" is allowed: GitHub allows it
+    in a repository name, which every key holds."""
     reason = guard.check_post("the key", key, repo=repo, public=public,
                               deny_patterns=deny_patterns, secrets=secrets)
     if reason:
-        return reason
+        return "check", reason
     if any(unicodedata.category(ch) == "Cc" for ch in key):
-        return "the key contains a control character"
-    for part in ("--", "<", ">"):
+        return "key", "the key contains a control character"
+    for part in ("<", ">"):
         if part in key:
-            return "the key contains %r" % part
+            return "key", "the key contains %r" % part
     line = review.key_line(key)
     if line.splitlines() != [line] or MARKER_RE.findall(line) != [key]:
-        return "the key does not read back from its key line"
+        return "key", "the key does not read back from its key line"
     return None
 
 
@@ -620,9 +623,10 @@ class ProposalRunner:
         if refused:
             # The key goes into the prompt, input.json and the issue's key
             # line: refuse it before a token, a slot or a session is spent.
-            logger.warning("%s %r: %s; no session, nothing written", action.kind, action.key,
-                           refused)
-            held = self._failed(action, "check", self._fallback_title(action, snapshot))
+            code, reason = refused
+            logger.warning("%s %r: %s; no session, nothing written", action.kind,
+                           guard.mask_tokens(action.key), reason)
+            held = self._failed(action, code, self._fallback_title(action, snapshot))
             if action.kind in ("create", "update") and not held:
                 out.acted.extend(action.findings)
             return
@@ -846,7 +850,7 @@ class ProposalRunner:
                                         snapshot[1] if snapshot is not None else None)
         if reason:
             logger.warning("%s %s: %s; nothing written", action.kind, action.key, reason)
-            return self._failed(action, "check", self._fallback_title(action, snapshot))
+            return self._failed(action, "owner-feedback", self._fallback_title(action, snapshot))
         if action.kind == "update" and (
                 len(proposals.in_body(action.findings, draft.body)) < len(action.findings)):
             logger.warning("update %s: the draft leaves out a new advisory; nothing written",

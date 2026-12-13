@@ -86,7 +86,7 @@ def finishes(test, fn, fifo, timeout=5.0):
 
 
 class ParseAnswerTests(unittest.TestCase):
-    def test_parse_answer_takes_last_whole_line_verdict(self):
+    def test_parse_answer_blockquoted_verdict_line_is_not_the_verdict(self):
         text = 'Someone wrote "VERDICT: fail" above.\n> VERDICT: fail\nBLOCKING: x\n**VERDICT:** pass\n'
         self.assertEqual(review.parse_answer(text).verdict, "pass")
 

@@ -8,6 +8,7 @@ import types
 import unittest
 
 from inspector import daily, messages, proposal_flow, review
+from inspector.github import MARKER_RE
 from inspector.runner import Deps
 from world import ALPHA, BETA, NOW, JobCase, ci_run, drafts_issue
 
@@ -93,8 +94,8 @@ class SessionSetupTests(JobCase):
 class KeyTests(unittest.TestCase):
     """What may go into an issue's key line."""
 
-    def refusal(self, key, public=False):
-        return proposal_flow.key_refusal(key, repo="example-org/one", public=public,
+    def refusal(self, key, public=False, repo="example-org/one"):
+        return proposal_flow.key_refusal(key, repo=repo, public=public,
                                          deny_patterns=["secret-word"], secrets=["s3cr3t-value"])
 
     def test_key_refusal_accepts_the_keys_the_inspector_makes(self):
@@ -105,19 +106,34 @@ class KeyTests(unittest.TestCase):
                 self.assertIsNone(self.refusal(key, public=True))
 
     def test_key_refusal_refuses_what_breaks_the_key_line(self):
+        # R3: with the note code "key"; the inspector-key marker, which
+        # check_post refuses, keeps "check"
         for key in ("ci:o/r:x --> shown <!-- y", "ci:o/r:a\nb", "ci:o/r:a\rb", "ci:o/r:a\tb",
-                    "ci:o/r:a\x00b", "ci:o/r:a\x85b", "ci:o/r:a\u2028b", "ci:o/r:x --y",
-                    "ci:o/r:<b>", "ci:o/r:a>b", "ci:o/r:x ", " ci:o/r:x", "ci:o/r:inspector-key"):
+                    "ci:o/r:a\x00b", "ci:o/r:a\x85b", "ci:o/r:a\u2028b",
+                    "ci:o/r:<b>", "ci:o/r:a>b", "ci:o/r:x ", " ci:o/r:x"):
             with self.subTest(key=key):
-                self.assertIsNotNone(self.refusal(key))
+                self.assertEqual(self.refusal(key)[0], "key")
+        self.assertEqual(self.refusal("ci:o/r:inspector-key")[0], "check")
 
     def test_key_refusal_applies_the_checks_of_every_posted_text(self):
+        # R3: with the note code "check"
         self.assertIsNone(self.refusal("ci:o/r:secret-word"))  # a private repo
-        self.assertIsNotNone(self.refusal("ci:o/r:secret-word", public=True))
-        self.assertIsNotNone(self.refusal("ci:o/r:s3cr3t-value"))
-        reason = self.refusal("ci:o/r:x ghs_" + "Z9y8X7w6" * 5)
-        self.assertIsNotNone(reason)
+        self.assertEqual(self.refusal("ci:o/r:secret-word", public=True)[0], "check")
+        self.assertEqual(self.refusal("ci:o/r:s3cr3t-value")[0], "check")
+        code, reason = self.refusal("ci:o/r:x ghs_" + "Z9y8X7w6" * 5)
+        self.assertEqual(code, "check")
         self.assertNotIn("Z9y8X7w6", reason)
+
+    def test_key_with_a_double_hyphen_is_accepted_and_reads_back(self):
+        # R7: GitHub allows -- in a repository name, and every key holds its
+        # repository; "-->" is still refused, through ">"
+        repo = "example-org/my--repo"
+        for key in ("ci:%s:CI" % repo, "ci:%s:x --y" % repo):
+            with self.subTest(key=key):
+                self.assertIsNone(self.refusal(key, public=True, repo=repo))
+                self.assertEqual(MARKER_RE.findall(review.key_line(key)), [key])
+        self.assertEqual(self.refusal("ci:%s:x --> y" % repo, repo=repo),
+                         ("key", "the key contains '>'"))
 
 
 class OwnerFeedbackTests(unittest.TestCase):

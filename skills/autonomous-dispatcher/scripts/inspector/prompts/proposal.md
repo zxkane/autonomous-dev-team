@@ -21,7 +21,7 @@ $public_rule
 
 Draft
 - create: write the title to $workdir/draft/title.txt (one line, at most 256 characters) and the body to $workdir/draft/body.md (Markdown, at most 60000 characters), with the structure of the create-issue skill. The body states the problem, links the evidence from the input (run logs, advisories, pipeline comments), proposes the change, and lists acceptance criteria that each say where they can be verified before merge.
-- update: $workdir/draft/ holds the issue's current title and body. Add every advisory in input.json to the body and keep the rest. Write a short comment that says what changed to $workdir/draft/update-comment.md.
+- update: $workdir/draft/ holds the issue's current title and body. Add every advisory in input.json to the body, above any Owner feedback section, and keep the rest. Write a short comment that says what changed to $workdir/draft/update-comment.md.
 - rereview: $workdir/draft/ holds the current title and body, with the owner's feedback under "## Owner feedback". Revise the issue to address the feedback and keep that section as it is.
 - When input.json lists Dependabot pull requests, the issue replaces them with one batch upgrade and says to close them once it merges.
 

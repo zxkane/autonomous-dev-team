@@ -17,6 +17,8 @@ REVIEW_TEXT = {
     # a weekly suggestion: nothing proposes it again
     "closed-suggestion": "没有通过的评审记录，已关闭；周建议不会自动重提，要做的话重新打开它，"
                          "把 proposal 标签换成 autonomous",
+    # another open issue carries the same key
+    "closed-duplicate": "没有通过的评审记录，同一发现另有 issue，已按重复关闭",
 }
 NOT_WRITTEN = {
     "review": "卡在 %(stage)s；证据不变时 %(retry)s 再试",
@@ -25,6 +27,8 @@ NOT_WRITTEN = {
     "unavailable": "评审面板只有 %(responded)d 个成员回复（至少要 %(needed)d 个）",
     "invalid": "会话没有留下完整的评审结果",
     "check": "内容检查没过（可能含私有项目名或凭据），没有写入",
+    "key": "发现的键含不能写进 issue 的字符，没有写入",
+    "owner-feedback": "草稿新加或改动了 Owner feedback 段，没有写入",
     "github": "写入 GitHub 失败",
     "changed": "评审期间 issue 被改过，没有写回",
     "advisories": "草稿没有写进全部新的 advisory",

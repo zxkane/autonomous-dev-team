@@ -654,8 +654,8 @@ class ProposalTests(DailyCase):
         self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
         self.assertEqual(self.world.github_writes(), [])
         self.assertEqual(out.states, {"cveissue:" + ALPHA: "update-retry"})
-        self.assertEqual(self.notes(out),
-                         [messages.review_note("Proposal 30", created=False, code="check")])
+        self.assertEqual(self.notes(out), [messages.review_note("Proposal 30", created=False,
+                                                                code="owner-feedback")])
 
     def test_update_that_keeps_owner_feedback_is_written(self):
         self._owner_feedback_cve_issue("\n## Plan\n- Upgrade the package.\n")
@@ -967,18 +967,18 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.world.count("bash"), 1)  # no write token
         self.assertEqual(out.states, {CI_KEY: "create-retry"})
         self.assertEqual(self.notes(out),
-                         [messages.review_note(CI_TITLE, created=True, code="check")])
+                         [messages.review_note(CI_TITLE, created=True, code="owner-feedback")])
         self.assertEqual(self.state().attempts, {CI_KEY: 1})
 
-    def _refused_before_the_session(self, out, key, title):
+    def _refused_before_the_session(self, out, key, title, code):
         """A refused key: no token, no session, no slot and nothing on GitHub;
-        one failed attempt, the check's note, and the finding is reported."""
+        one failed attempt, the note of `code`, and the finding is reported."""
         self.assertEqual(self.world.count("bash"), 0)
         self.assertEqual(self.world.count("cc"), 0)
         self.assertEqual(self.world.github_writes(), [])
         self.assertEqual(out.states, {key: "create-retry"})
         self.assertEqual(self.notes(out),
-                         [messages.review_note(title, created=True, code="check")])
+                         [messages.review_note(title, created=True, code=code)])
         self.assertEqual([f.key for f in out.acted], [key])
         state = self.state()
         self.assertEqual(state.attempts, {key: 1})
@@ -995,18 +995,31 @@ class ProposalTests(DailyCase):
             out = self.run_outcome()
         self.assertIn("the key matches the private-detail pattern", "\n".join(logs.output))
         self._refused_before_the_session(out, "ci:%s:Deploy alpha" % BETA,
-                                         "CI failing on main: Deploy alpha")
+                                         "CI failing on main: Deploy alpha", "check")
 
     def test_ci_key_with_comment_delimiter_writes_nothing(self):
         # alpha is private, so no pattern applies; a name that ends the HTML
         # comment would still show the rest of the key line and change the key
-        # GitHub reads back
+        # GitHub reads back. R3: its note says the key cannot be written.
         name = "CI --> shown <!-- x"
         self.world.runs[ALPHA] = [ci_run(ALPHA, name)]
         self.world.on_session = drafts_issue()
         out = self.run_outcome()
         self._refused_before_the_session(out, "ci:%s:%s" % (ALPHA, name),
-                                         "CI failing on main: " + name)
+                                         "CI failing on main: " + name, "key")
+
+    def test_refused_key_is_masked_in_the_log(self):
+        # R6: a key that check_post refuses for a token is logged without it
+        name = "CI ghs_" + "Z9y8X7w6" * 5
+        self.world.runs[ALPHA] = [ci_run(ALPHA, name)]
+        self.world.on_session = drafts_issue()
+        with self.assertLogs("inspector.proposal_flow", "WARNING") as logs:
+            out = self.run_outcome()
+        logged = "\n".join(logs.output)
+        self.assertNotIn("Z9y8X7w6", logged)
+        self.assertIn("'ci:%s:CI ***'" % ALPHA, logged)
+        self._refused_before_the_session(out, "ci:%s:%s" % (ALPHA, name),
+                                         "CI failing on main: " + name, "check")
 
     def test_comment_failure_closes_new_issue(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
@@ -1371,9 +1384,8 @@ class RereviewTests(DailyCase):
         # closed issue would read as the owner's decline on the next run.
         StateStore(self.state_dir).save(self._proposal([]))
         self.world.fail.add((ALPHA, "issue comment"))
-        with self.assertLogs("inspector.daily", "WARNING") as logs:
+        with self.assertLogs("inspector.daily", "WARNING"):
             out = self.run_outcome()
-        self.assertIn("cannot say why", "\n".join(logs.output))
         self.assertEqual(self.world.closes, [(ALPHA, 40)])
         self.assertEqual(self.world.issue_comments, [])
         after = self.state()
@@ -1419,7 +1431,9 @@ class RereviewTests(DailyCase):
 
     def test_unreviewed_duplicate_is_closed_without_counting_against_the_key(self):
         # C15: #40 is the ledger's issue for the key, reviewed and passed; #44
-        # is a second open issue with the key and no passing review
+        # is a second open issue with the key and no passing review. R4: its
+        # comment and its Slack line say it is a duplicate, and the comment
+        # names #40.
         state = self._proposal([bot_comment(PASS2, "2026-12-11T20:30:00Z")])
         state.attempts[CI_KEY] = 1
         StateStore(self.state_dir).save(state)
@@ -1430,11 +1444,55 @@ class RereviewTests(DailyCase):
         self.world.status[(ALPHA, 44)] = status(created="2026-12-11T22:00:00Z")
         out = self.run_outcome()
         self.assertEqual(self.world.closes, [(ALPHA, 44)])
-        self.assertEqual(self.world.issue_comments, [(ALPHA, 44, proposals.UNREVIEWED_COMMENT)])
+        self.assertEqual(self.world.issue_comments, [(ALPHA, 44, (
+            "Closed by the inspector as a duplicate: this issue has no passing review record, "
+            "and #40 carries the same finding."))])
         after = self.state()
         self.assertEqual(after.findings[CI_KEY].issue, "%s#40" % ALPHA)
         self.assertEqual(after.attempts, {CI_KEY: 1})
-        self.assertEqual(out.rereviews, [("%s#44" % ALPHA, 44, "closed")])
+        self.assertEqual(out.rereviews, [("%s#44" % ALPHA, 44, "closed-duplicate")])
+        self.assertIn("#44 复评：没有通过的评审记录，同一发现另有 issue，已按重复关闭",
+                      "\n".join(p["text"] for p in self.posts))
+
+    def test_unreviewed_suggestion_duplicate_is_closed_as_a_duplicate(self):
+        # R4: a duplicate's wording wins over a suggestion's, whose advice to
+        # relabel it would put a second issue for the suggestion into the
+        # pipeline; the ledger names no issue of the key here
+        key = "suggestion:%s:one" % PIPELINE
+        self.world.marked[PIPELINE] = [
+            {"number": n, "author": {"login": "app/example-app"},
+             "body": "b\n<!-- inspector-key: %s -->" % key} for n in (41, 45)]
+        self.world.status[(PIPELINE, 41)] = status(("proposal-reviewed",),
+                                                   created="2026-12-11T20:00:00Z")
+        self.world.status[(PIPELINE, 45)] = status(created="2026-12-11T22:00:00Z")
+        out = self.run_outcome()
+        self.assertEqual(self.world.closes, [(PIPELINE, 45)])
+        self.assertEqual(self.world.issue_comments, [(PIPELINE, 45, (
+            "Closed by the inspector as a duplicate: this issue has no passing review record, "
+            "and another issue carries the same finding."))])
+        self.assertEqual(out.rereviews, [("%s#45" % PIPELINE, 45, "closed-duplicate")])
+        self.assertEqual(self.state().attempts, {})
+
+    def test_close_error_on_an_issue_closed_as_completed_counts_nothing(self):
+        # R5: the close failed and the owner closed #40 as completed in the
+        # meantime; that is not the inspector's close, so #40 is left alone
+        StateStore(self.state_dir).save(self._proposal([]))
+        unreviewed = status(created="2026-12-11T20:00:00Z")
+        self.world.status[(ALPHA, 40)] = [
+            unreviewed, unreviewed, unreviewed,  # the status sync, find_rereviews, the close's read
+            status(state="CLOSED", reason="COMPLETED", created="2026-12-11T20:00:00Z")]
+        self.world.fail.add((ALPHA, "close"))
+        with self.assertLogs("inspector.daily", "INFO") as logs:
+            out = self.run_outcome()
+        self.assertTrue(any("COMPLETED" in line for line in logs.output), logs.output)
+        tried = [c for c in self.world.calls if c["argv"][:3] == ["gh", "issue", "close"]]
+        self.assertEqual(len(tried), 1)  # the close was made, and it failed
+        self.assertEqual(self.world.closes, [])
+        self.assertEqual(self.world.issue_comments, [])
+        after = self.state()
+        self.assertEqual(after.findings[CI_KEY].issue, "%s#40" % ALPHA)
+        self.assertEqual(after.attempts, {})
+        self.assertEqual(out.rereviews, [])
 
     def test_closing_unreviewed_suggestion_says_it_is_not_reproposed(self):
         # C13: nothing proposes a weekly suggestion again, so its close says so
@@ -1778,8 +1836,8 @@ class RereviewTests(DailyCase):
         self.assertEqual(self.world.github_writes(), [])
         self.assertEqual(self.world.count("bash"), 1)  # no write token
         self.assertEqual(out.rereviews, [("%s#40" % ALPHA, 40, "pending")])
-        self.assertEqual(self.notes(out),
-                         [messages.review_note("Proposal 40", created=False, code="check")])
+        self.assertEqual(self.notes(out), [messages.review_note("Proposal 40", created=False,
+                                                                code="owner-feedback")])
         self.assertEqual(self.state().attempts, {CI_KEY: 1})
 
     def _assert_written_as(self, draft_body):

@@ -850,6 +850,14 @@ class PromptTests(unittest.TestCase):
                 "owner and feedback, in any form."):
             self.assertIn(rule, rules)
 
+    def test_prompt_update_step_adds_advisories_above_owner_feedback(self):
+        # R3: added under the owner's section, they would be refused
+        text = self.render("update", issue_no=17, key="cveissue:" + REPO)
+        self.assertIn("\n- update: /work/d/draft/ holds the issue's current title and body. Add "
+                      "every advisory in input.json to the body, above any Owner feedback "
+                      "section, and keep the rest. Write a short comment that says what changed "
+                      "to /work/d/draft/update-comment.md.\n", text)
+
     def test_prompt_restores_the_body_rules(self):
         # The old prompt's rules for a new issue's body, and the Dependabot
         # batch note that input.json lists the pull requests for.
