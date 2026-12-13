@@ -14,7 +14,7 @@ import shutil
 import tempfile
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import checks, jobs, messages, osv, proposals, reconcile, slack
+from . import checks, guard, jobs, messages, osv, proposals, reconcile, slack
 from .cli import EXIT_FAILURE, EXIT_LOCK_TIMEOUT, EXIT_OK
 from .github import GhError, GitHub
 from .jobs import error_text, write_json
@@ -253,8 +253,8 @@ class _Run:
         # A finding whose draft failed its review waits; it was posted the day it appeared.
         propose, waiting = proposals.drop_waiting(propose, state, self.now, cfg.timezone)
         if waiting:
-            logger.info("waiting after a failed review: %s",
-                        ", ".join(dict.fromkeys(_action_key(f) for f in waiting)))
+            logger.info("waiting after a failed review: %s", guard.mask_tokens(
+                ", ".join(dict.fromkeys(_action_key(f) for f in waiting))))
         actions, deferred, held, stuck = proposals.plan_actions(
             propose, state, marked, self._cve_labels(propose, marked),
             state.created_today(self.now, cfg.timezone), cfg.limits.new_proposals_per_day,
@@ -442,7 +442,7 @@ class _Run:
                 ref = shared.issue if shared else None
             item = make_item(f, ref, code, note=out.root_notes.get(key))
             if item is None:
-                logger.warning("no message line for %s", f.key)
+                logger.warning("no message line for %s", guard.mask_tokens(f.key))
             else:
                 items.append(item)
         return items

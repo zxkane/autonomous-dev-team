@@ -8,6 +8,7 @@ import re
 import string
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from . import guard
 from .github import normalize_login, parse_time
 from .model import Finding
 from .review import REVIEW_RE
@@ -416,7 +417,7 @@ def verify_created(gh, repo: str, key: str, app_login: str) -> Optional[int]:
     if not numbers:
         return None
     if len(numbers) > 1:
-        logger.warning("several open issues carry %s: %s; using %d", key,
+        logger.warning("several open issues carry %s: %s; using %d", guard.mask_tokens(key),
                        ", ".join(str(x) for x in sorted(numbers)), min(numbers))
     return min(numbers)
 

@@ -789,12 +789,14 @@ class _Run:
             if e["kind"] == "config":
                 order.append(("config", finding))
             elif e["repo"] not in projects:
-                logger.info("suggestion %s names a repo that is not configured", key)
+                logger.info("suggestion %s names a repo that is not configured",
+                            guard.mask_tokens(key))
                 order.append(("plain", finding))
             else:
                 rec = state.findings.get(key)
                 if rec is not None and rec.status in ("declined", "expired"):
-                    logger.info("suggestion %s was %s before; dropped", key, rec.status)
+                    logger.info("suggestion %s was %s before; dropped", guard.mask_tokens(key),
+                                rec.status)
                     continue
                 hit = None
                 if e["repo"] in public:
@@ -802,7 +804,7 @@ class _Run:
                         "\n".join((e["title"], e["rationale"], e["slug"])), patterns)
                 if hit:
                     logger.warning("suggestion %s names private detail (pattern %s); not proposed",
-                                   key, hit)
+                                   guard.mask_tokens(key), hit)
                     order.append(("plain", finding))
                     continue
                 findings[key] = finding
@@ -820,7 +822,8 @@ class _Run:
         # A suggestion whose draft failed its review waits; it still shows in the message.
         plannable, waiting = proposals.drop_waiting(plannable, state, self.now, cfg.timezone)
         if waiting:
-            logger.info("waiting after a failed review: %s", ", ".join(f.key for f in waiting))
+            logger.info("waiting after a failed review: %s",
+                        guard.mask_tokens(", ".join(f.key for f in waiting)))
         actions, deferred, _held, stuck = proposals.plan_actions(
             plannable, state, marked, {}, state.created_today(self.now, cfg.timezone),
             cfg.limits.new_proposals_per_day, retry_limit=cfg.limits.retry_limit, now=self.now)

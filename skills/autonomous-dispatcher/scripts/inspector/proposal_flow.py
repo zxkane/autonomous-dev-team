@@ -16,6 +16,7 @@ cannot drift apart on those rules.
 """
 import dataclasses
 import datetime
+import html
 import json
 import logging
 import os
@@ -176,10 +177,11 @@ def _normal(text: str) -> str:
 
 # The owner's sections of an issue body. A draft must not write anything a
 # re-review could take for the owner's heading, so owner_feedback finds more
-# forms of it than the heading forms (_heading_level); only those end a
-# section, and only where Markdown would show the line as a heading, so no
-# part of the owner's text falls outside its section. Every pattern runs in
-# linear time on a line, so a long draft cannot stall a run.
+# forms of it than the heading forms (_heading_level), reading each line as
+# GitHub shows it; only the heading forms end a section, and only where
+# Markdown would show the line as a heading, so no part of the owner's text
+# falls outside its section. Every pattern runs in linear time on a line, so
+# a long draft cannot stall a run.
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")  # Markdown's line endings
 _CONTAINER_RE = re.compile(r"( *)(?:(>) ?|(?:[-*+]|[0-9]{1,9}[.)]) +(?=\S))")
 _ATX_RE = re.compile(r"(#{1,6})(?: |$)")
@@ -187,11 +189,24 @@ _HASHES_RE = re.compile(r"#+")
 _HTML_HEADING_RE = re.compile(r"<h([1-6])(?:\s[^<>]*)?>")
 _TAG_RE = re.compile(r"<[^<>]*>")
 _EMPHASIS_WRAP_RE = re.compile(r"([*_]{1,3})(.+)\1")
-_LABEL_COLON_RE = re.compile(r":(?= |$)")
 _UNDERLINE_RE = re.compile(r"=+|-+")
 _RULE_RE = re.compile(r"[-=*_ ]+")  # an underline or a thematic break
 _FENCE_RE = re.compile(r"(`{3,})[^`]*|(~{3,}).*")
 _HTML_BLOCK_RE = re.compile(r"<(pre|script|style|textarea)(?=[ >]|$)|<!--")
+# for finding owner-feedback headings only
+_ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")  # a backslash before ASCII punctuation
+_COMMENT_MARK_RE = re.compile(r"<!--|-->")
+_URL_RE = re.compile(r"://[^\s()<>\[\]]*")
+_SPAN_START_RE = re.compile(r"(\*{1,3}|_{1,3})|<[^\W\d_]")
+_CLOSING_TAG_RE = re.compile(r"</[^<>]*>")
+_SPACES_RE = re.compile(r" *")
+_WORD_RE = re.compile(r"\S+")
+_SEPARATOR_RE = re.compile(  # a colon or a look-alike NFKC keeps, a dash, a | or hyphens
+    "[:\N{RATIO}\N{MODIFIER LETTER COLON}\N{MODIFIER LETTER TRIANGULAR COLON}"
+    "\N{MODIFIER LETTER RAISED COLON}\N{ARMENIAN FULL STOP}\N{HEBREW PUNCTUATION SOF PASUQ}"
+    "\N{TWO DOT PUNCTUATION}](?!//)|[\N{EN DASH}\N{EM DASH}|]| -+(?= |$)")
+_OWNER_RE, _FEEDBACK_RE = (re.compile(r"\?*".join("[%s?]" % ch for ch in word))
+                           for word in ("owner", "feedback"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -199,19 +214,25 @@ class _Line:
     """One line of a body as owner_feedback reads it."""
     raw: str  # as written
     text: str  # normalised, after its container prefixes, without surrounding spaces
+    shown: str  # the same as GitHub shows it, for finding owner-feedback headings
     quotes: int  # the blockquote markers among those prefixes
     listed: bool  # True when a list marker is among them
     indent: int  # the widest run of spaces before a prefix or the text
 
 
-def _read_line(raw: str) -> _Line:
-    """Normalise `raw` (NFKC; no format character, such as a zero-width
-    character, word joiner, BOM, soft hyphen or bidi control; a tab as the
-    spaces to the next multiple of four and every other whitespace character
-    as a space; casefolded), then take off its leading spaces, blockquote
-    markers and list markers."""
-    line = unicodedata.normalize("NFKC", raw)
-    line = "".join(ch for ch in line if unicodedata.category(ch) != "Cf")
+def _flat(line: str) -> str:
+    """`line` in NFKC, without format characters (such as a zero-width
+    character, word joiner, BOM, soft hyphen or bidi control)."""
+    return "".join(ch for ch in unicodedata.normalize("NFKC", line)
+                   if unicodedata.category(ch) != "Cf")
+
+
+def _containers(line: str) -> Tuple[str, int, bool, int]:
+    """`line` with a tab as the spaces to the next multiple of four, every
+    other whitespace character as a space and casefolded, less its leading
+    spaces, blockquote markers and list markers and its surrounding spaces;
+    with the number of blockquote markers, whether a list marker is among
+    them and the widest run of spaces before a prefix or the text."""
     line = re.sub(r"\s", " ", line.expandtabs(4)).casefold()
     quotes, listed, indent, pos = 0, False, 0, 0
     match = _CONTAINER_RE.match(line)
@@ -223,20 +244,127 @@ def _read_line(raw: str) -> _Line:
         match = _CONTAINER_RE.match(line, pos)
     rest = line[pos:]
     indent = max(indent, len(rest) - len(rest.lstrip(" ")))
-    return _Line(raw, rest.strip(), quotes, listed, indent)
+    return rest.strip(), quotes, listed, indent
+
+
+def _read_line(raw: str) -> _Line:
+    """Read `raw` normalised (_flat, then _containers), and once more as
+    GitHub shows it for `shown`: its character references decoded first
+    (html.unescape, so &#101; is an e and &shy; a format character), then
+    normalised with each backslash that escapes ASCII punctuation dropped."""
+    text, quotes, listed, indent = _containers(_flat(raw))
+    shown = _containers(_ESCAPE_RE.sub(r"\1", _flat(html.unescape(raw))))[0]
+    return _Line(raw, text, shown, quotes, listed, indent)
+
+
+def _letters_name(text: str) -> bool:
+    """True when the letters of `text`, run together and without accents
+    (NFKD), hold "owner" and "feedback". Each letter outside ASCII counts as
+    any letter, a possible look-alike, and any number of them may also stand
+    between two letters of a word."""
+    letters = "".join(ch if ch.isascii() else "?"
+                      for ch in unicodedata.normalize("NFKD", text) if ch.isalpha())
+    return bool(_OWNER_RE.search(letters) and _FEEDBACK_RE.search(letters))
 
 
 def _names_owner_feedback(text: str) -> bool:
-    """True when the letters of `text`, without its HTML tags and accents,
-    hold both "owner" and "feedback"."""
-    text = unicodedata.normalize("NFKD", _TAG_RE.sub(" ", text))
-    letters = "".join(ch for ch in text if ch.isalpha())
-    return "owner" in letters and "feedback" in letters
+    """True when `text` names owner and feedback (_letters_name) without
+    its URLs (each from :// to the next space or bracket): read without its
+    HTML tags, or with each < and > as a space, so the words of a tag count."""
+    text = _URL_RE.sub(" ", text)
+    return (_letters_name(_TAG_RE.sub(" ", text))
+            or _letters_name(text.replace("<", " ").replace(">", " ")))
 
 
-def _bare(text: str) -> str:
-    """`text` without its HTML tags and emphasis markers."""
-    return " ".join(_TAG_RE.sub(" ", text).replace("*", "").replace("_", "").split())
+def _bares(text: str) -> Tuple[str, str]:
+    """`text` without emphasis markers and with each run of spaces as one,
+    once without its HTML tags and once with each < and > as a space."""
+    text = text.replace("*", "").replace("_", "")
+    return (" ".join(_TAG_RE.sub(" ", text).split()),
+            " ".join(text.replace("<", " ").replace(">", " ").split()))
+
+
+def _word_end(text: str, count: int) -> int:
+    """Where the word after the first `count` words of `text` starts, or
+    len(text): a word is a run of non-space characters with a letter or a
+    digit in it."""
+    for match in _WORD_RE.finditer(text):
+        if any(ch.isalnum() for ch in match.group()):
+            if not count:
+                return match.start()
+            count -= 1
+    return len(text)
+
+
+def _shown(text: str) -> str:
+    """`text` without its HTML comments, as GitHub shows it: each from <!--
+    to the next --> or to the end, and the text before a --> that no <!--
+    on the line opens (a comment's end)."""
+    parts: List[str] = []
+    end, start = text.find("-->"), text.find("<!--")
+    pos = end + 3 if end != -1 and (start == -1 or end < start) else 0
+    while True:
+        start = text.find("<!--", pos)
+        if start == -1:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos:start])
+        end = text.find("-->", start + 4)
+        if end == -1:
+            break
+        pos = end + 3
+    return "".join(parts)
+
+
+def _views(text: str) -> Tuple[str, str]:
+    """The two readings of `text` owner_feedback checks: with the markers of
+    its HTML comments as spaces, so a comment's words count, and as GitHub
+    shows it (_shown)."""
+    return _COMMENT_MARK_RE.sub(" ", text).strip(), _shown(text).strip()
+
+
+def _span_text(text: str) -> str:
+    """The text of the spans `text` starts with, one after another with only
+    spaces between them, run together. A span runs from an emphasis run (*
+    to ***, _ to ___) to the next identical run, where an _ run that a letter
+    or a digit follows is inside a word and does not count, or from an HTML
+    tag (< and a letter, so not a comment) to its first closing tag; when
+    there is none, to the end."""
+    parts: List[str] = []
+    match = _SPAN_START_RE.match(text)
+    while match:
+        run = match.group(1)
+        if run:
+            start, stop = match.end(), text.find(run, match.end())
+            while (stop != -1 and run[0] == "_" and stop + len(run) < len(text)
+                   and text[stop + len(run)].isalnum()):
+                stop = text.find(run, stop + 1)
+            after = stop + len(run)
+        else:
+            close = _CLOSING_TAG_RE.search(text, match.end())
+            start, stop = match.start(), close.start() if close else -1
+            after = close.end() if close else -1
+        if stop == -1:
+            parts.append(text[start:])
+            break
+        parts.append(text[start:stop])
+        match = _SPAN_START_RE.match(text, _SPACES_RE.match(text, after).end())
+    return " ".join(parts)
+
+
+def _label_names(bare: str) -> bool:
+    """True when the text of `bare` before a separator has at most six words
+    (_word_end) and names owner and feedback. A separator is a colon, or a
+    colon look-alike that NFKC keeps, unless // follows it; an en or em dash;
+    a |; or a run of hyphens with a space before it and a space or the end
+    after it. Only the last separator in reach is tried: a longer text names
+    whatever a shorter one does."""
+    reach, last = _word_end(bare, 6), -1
+    for separator in _SEPARATOR_RE.finditer(bare):
+        if separator.start() > reach:
+            break
+        last = separator.start()
+    return last != -1 and _names_owner_feedback(bare[:last])
 
 
 def _wrapped(text: str) -> bool:
@@ -268,28 +396,42 @@ def _heading_level(text: str) -> Optional[int]:
     return None
 
 
-def _owner_level(text: str) -> Optional[int]:
-    """The level of an owner-feedback heading with this text, or None: a
-    line in a heading form that names owner and feedback, or a line of at
-    most six words once its markup is gone that names them and starts with
-    a run of # (level 1 to 6 for its length), emphasis or an HTML tag (level
-    7), or whose words before a colon name them (level 7). A longer line in
-    no heading form is prose."""
+def _view_level(text: str) -> Optional[int]:
+    """The level of an owner-feedback heading with this text (one of
+    _views), or None. It is
+    - a line in a heading form (_heading_level) that names owner and
+      feedback, with that level;
+    - a line that starts with a run of # whose first six words after it,
+      without their markup, name them (a # lead-in), with the run's length
+      up to 6;
+    - a line of at most six words once its tags and emphasis markers are
+      gone that names them, whatever its markup;
+    - a line whose spans name them (a span lead-in, _span_text);
+    - a line whose text before a separator names them (a label lead-in,
+      _label_names, with or without its tags);
+    the last three with level 7, or the length of a run of # it starts with.
+    Any other line, such as a longer one that names them only after its
+    lead-in, is prose."""
     level = _heading_level(text)
     if level is not None and _names_owner_feedback(text):
         return level
-    bare = _bare(text)
-    if len(bare.split()) > 6:
-        return None
     hashes = _HASHES_RE.match(text)
-    if hashes and _names_owner_feedback(text):
+    if hashes and any(_names_owner_feedback(bare[:_word_end(bare, 6)])
+                      for bare in _bares(text[hashes.end():])):
         return min(len(hashes.group()), 6)
-    if text[:1] in ("*", "_", "<") and _names_owner_feedback(text):
-        return 7
-    colons = [colon.start() for colon in _LABEL_COLON_RE.finditer(bare)]
-    if colons and _names_owner_feedback(bare[:colons[-1]]):
-        return 7
+    bares = _bares(text)
+    if ((_word_end(bares[0], 6) == len(bares[0]) and _names_owner_feedback(text))
+            or _names_owner_feedback(_span_text(text))
+            or any(_label_names(bare) for bare in bares)):
+        return min(len(hashes.group()), 6) if hashes else 7
     return None
+
+
+def _owner_level(text: str) -> Optional[int]:
+    """The level of an owner-feedback heading with this text, or None: the
+    lowest of its views' (_view_level)."""
+    levels = [level for level in map(_view_level, _views(text)) if level is not None]
+    return min(levels) if levels else None
 
 
 def _paragraph_starts(lines: List[_Line]) -> List[Optional[int]]:
@@ -319,12 +461,12 @@ def _fenced(lines: List[_Line]) -> List[bool]:
     comment, counts as a fence up to the line that holds its end tag."""
     inside: List[bool] = []
     fence: Optional[str] = None  # a code fence's opening run
-    html: Optional[str] = None  # the end tag an HTML block waits for
+    html_end: Optional[str] = None  # the end tag an HTML block waits for
     for line in lines:
-        if html is not None:
+        if html_end is not None:
             inside.append(True)
-            if html in line.text:
-                html = None
+            if html_end in line.text:
+                html_end = None
             continue
         if fence is not None:
             inside.append(True)
@@ -335,7 +477,7 @@ def _fenced(lines: List[_Line]) -> List[bool]:
         block = _HTML_BLOCK_RE.match(line.text) if line.indent <= 3 else None
         if block:
             end = "</%s>" % block.group(1) if block.group(1) else "-->"
-            html = None if end in line.text[block.end():] else end
+            html_end = None if end in line.text[block.end():] else end
             inside.append(True)
             continue
         match = _FENCE_RE.fullmatch(line.text) if line.indent <= 3 else None
@@ -362,7 +504,8 @@ def _owner_units(lines: List[_Line], starts: List[Optional[int]]
 
     for i, line in enumerate(lines):
         parts = line.raw.splitlines()
-        texts = [line.text] + ([_read_line(part).text for part in parts] if len(parts) > 1 else [])
+        texts = [line.shown] + ([_read_line(part).shown for part in parts]
+                                if len(parts) > 1 else [])
         levels = [level for level in map(_owner_level, texts) if level is not None]
         if levels:
             mark(i, i, min(levels))
@@ -370,12 +513,12 @@ def _owner_units(lines: List[_Line], starts: List[Optional[int]]
         last = first
         while last + 1 < len(lines) and starts[last + 1] == first:
             last += 1
-        text = " ".join(line.text for line in lines[first:last + 1])
+        text = " ".join(line.shown for line in lines[first:last + 1])
         level = _owner_level(text) if last > first else None
         if level is not None:
             mark(first, last, level)
         under = lines[last + 1].text if last + 1 < len(lines) else ""
-        if _UNDERLINE_RE.fullmatch(under) and _names_owner_feedback(text):
+        if _UNDERLINE_RE.fullmatch(under) and any(map(_names_owner_feedback, _views(text))):
             mark(first, last, 1 if under[0] == "=" else 2)
     return units
 
@@ -586,7 +729,8 @@ class ProposalRunner:
         try:
             st = self.gh.issue_status(repo, n)
             if action.kind == "update" and (st.state != "OPEN" or proposals._holds(st.labels)):
-                logger.info("%s is no longer open for an update; held", action.key)
+                logger.info("%s is no longer open for an update; held",
+                            guard.mask_tokens(action.key))
                 self.outcome.held.update(f.key for f in action.findings)
                 return None
             if action.kind == "rereview" and proposals._hands_off(st):
@@ -603,7 +747,7 @@ class ProposalRunner:
         code_dir = self.code_dirs.get(action.repo)
         if code_dir is None:
             logger.warning("no source for %s this run; %s %s skipped, no failure counted",
-                           action.repo, action.kind, action.key)
+                           action.repo, action.kind, guard.mask_tokens(action.key))
             return
         snapshot = None
         read_at = self.now  # a create reads no issue: a failed review keeps the run's time
@@ -680,12 +824,13 @@ class ProposalRunner:
         except session.SessionError as exc:
             raise RunWide(str(exc)) from None
         except ValueError as exc:
-            logger.error("session setup refused for %s: %s", action.key, error_text(exc))
+            logger.error("session setup refused for %s: %s", guard.mask_tokens(action.key),
+                         error_text(exc))
             raise RunWide("config") from None
         out.sessions += 1
         if not result.ok:
             logger.warning("session for %s %s ended rc!=0 (timed out: %s)", action.kind,
-                           action.key, result.timed_out)
+                           guard.mask_tokens(action.key), result.timed_out)
         self._after_session(action, workdir, token, snapshot, public, read_at)
 
     # -- after the session -------------------------------------------------
@@ -737,7 +882,8 @@ class ProposalRunner:
             logger.warning("cannot read %s again: %s", self._ref(action), error_text(exc))
             return False
         if action.kind == "update" and (st.state != "OPEN" or proposals._holds(st.labels)):
-            logger.info("%s is no longer open for an update; held", action.key)
+            logger.info("%s is no longer open for an update; held",
+                        guard.mask_tokens(action.key))
             self.outcome.held.update(f.key for f in action.findings)
             return True
         if action.kind == "rereview" and proposals._hands_off(st):
@@ -773,11 +919,12 @@ class ProposalRunner:
         if verdict.outcome == "unavailable":
             panel = verdict.rounds[-1].panel
             logger.warning("%s %s: the review panel had %d of %d answers needed; nothing written",
-                           action.kind, action.key, panel.responded, panel.min_responders)
+                           action.kind, guard.mask_tokens(action.key), panel.responded,
+                           panel.min_responders)
             return self._failed(action, "unavailable", title, responded=panel.responded,
                                 needed=panel.min_responders)
         logger.warning("%s %s: the review files are not usable (%s); nothing written",
-                       action.kind, action.key, verdict.reason)
+                       action.kind, guard.mask_tokens(action.key), verdict.reason)
         return self._failed(action, "invalid", title)
 
     def _review_failed(self, action: proposals.Action, verdict: review.Verdict,
@@ -816,7 +963,7 @@ class ProposalRunner:
             out.rereviews.append((self._ref(action), action.issue_no, "unchanged"))
             code = "review-edit"
         logger.info("%s %s: the draft did not pass its review (%s); nothing written",
-                    action.kind, action.key, stage)
+                    action.kind, guard.mask_tokens(action.key), stage)
         self._note(action, title, code, points=points, stage=stage, retry=retry)
         return False
 
@@ -832,7 +979,7 @@ class ProposalRunner:
         if action.kind == "update":
             if draft.update_comment is None:
                 logger.warning("update %s: the draft has no update comment; nothing written",
-                               action.key)
+                               guard.mask_tokens(action.key))
                 return self._failed(action, "invalid", draft.title)
             texts.append(("the update comment", draft.update_comment))
         total = len(verdict.rounds)
@@ -844,17 +991,19 @@ class ProposalRunner:
             reason = guard.check_post(what, text, repo=action.repo, public=public,
                                       deny_patterns=deny, secrets=[token])
             if reason:
-                logger.warning("%s %s: %s; nothing written", action.kind, action.key, reason)
+                logger.warning("%s %s: %s; nothing written", action.kind,
+                               guard.mask_tokens(action.key), reason)
                 return self._failed(action, "check", self._fallback_title(action, snapshot))
         reason = owner_feedback_refusal(action.kind, draft.body,
                                         snapshot[1] if snapshot is not None else None)
         if reason:
-            logger.warning("%s %s: %s; nothing written", action.kind, action.key, reason)
+            logger.warning("%s %s: %s; nothing written", action.kind,
+                           guard.mask_tokens(action.key), reason)
             return self._failed(action, "owner-feedback", self._fallback_title(action, snapshot))
         if action.kind == "update" and (
                 len(proposals.in_body(action.findings, draft.body)) < len(action.findings)):
             logger.warning("update %s: the draft leaves out a new advisory; nothing written",
-                           action.key)
+                           guard.mask_tokens(action.key))
             return self._failed(action, "advisories", draft.title)
         try:
             write_token = session.mint_token(self.deps.runner, cfg.session_app, action.repo,
@@ -878,7 +1027,8 @@ class ProposalRunner:
         try:
             number = writer.create_issue(action.repo, title, body, PROPOSAL_LABELS)
         except GhError as exc:
-            logger.warning("cannot create the issue of %s: %s", action.key, error_text(exc))
+            logger.warning("cannot create the issue of %s: %s", guard.mask_tokens(action.key),
+                           error_text(exc))
             number = self._find_new(action)
             if number is not None and not self._reads_as_draft(action.repo, number, title, body):
                 # No review goes on text the panel did not see. The issue
@@ -909,7 +1059,8 @@ class ProposalRunner:
             return proposals.verify_created(self.gh, action.repo, action.key,
                                             self.cfg.session_app.login)
         except GhError as exc:
-            logger.warning("cannot look for the issue of %s: %s", action.key, error_text(exc))
+            logger.warning("cannot look for the issue of %s: %s", guard.mask_tokens(action.key),
+                           error_text(exc))
             return None
 
     def _reads_as_draft(self, repo: str, number: int, title: str, body: str) -> bool:
@@ -962,7 +1113,8 @@ class ProposalRunner:
         repo, n, out = action.repo, action.issue_no, self.outcome
         try:
             if not proposals.begin_update(self.gh, repo, n):
-                logger.info("%s is no longer open for an update; held", action.key)
+                logger.info("%s is no longer open for an update; held",
+                            guard.mask_tokens(action.key))
                 out.held.update(f.key for f in action.findings)
                 return True
             failure = self._changed(action, snapshot)

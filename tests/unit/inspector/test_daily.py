@@ -637,14 +637,14 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.run_daily(now=NOW + 2 * day), 0)
         self.assertEqual(self.world.count("cc"), 1)
 
-    def _owner_feedback_cve_issue(self, tail):
-        """#30, the reviewed CVE proposal, with the owner's section followed
+    def _owner_feedback_cve_issue(self, tail, section="## Owner feedback\n- keep it short"):
+        """#30, the reviewed CVE proposal, with the owner's `section` followed
         by `tail`; the update session keeps the body and adds the new
         advisories at its end."""
         self._seed_cve_issue(status(("proposal-reviewed",)))
         self.world.bodies[(ALPHA, 30)] = (
-            "Advisories: GHSA-9999-8888-7777\n\n## Owner feedback\n- keep it short\n%s"
-            "\n<!-- inspector-key: cveissue:%s -->" % (tail, ALPHA))
+            "Advisories: GHSA-9999-8888-7777\n\n%s\n%s"
+            "\n<!-- inspector-key: cveissue:%s -->" % (section, tail, ALPHA))
         self.world.on_session = drafts_issue()
 
     def test_update_that_writes_under_owner_feedback_is_not_written(self):
@@ -664,6 +664,45 @@ class ProposalTests(DailyCase):
         self.assertEqual(number, 30)
         self.assertIn("## Owner feedback\n- keep it short\n\n## Plan\n", body)
         self.assertEqual(self.state().attempts, {})
+
+    # S2b: a bold lead-in names the owner's feedback on a line of any length
+    LEAD_IN = ("**Owner feedback:** pin the version to 1.2.3, please, and keep the rest of "
+               "the change as it is.")
+
+    def _lead_in_update(self, old=None, new=None):
+        """#30 with the owner's LEAD_IN line, then a plan section; the update
+        session keeps the body, with `old` replaced by `new`, and adds the
+        new advisories at its end."""
+        self._owner_feedback_cve_issue("\n## Plan\n- Upgrade the package.\n", section=self.LEAD_IN)
+
+        def revise(world, sess):
+            with open(os.path.join(sess["cwd"], "draft", "body.md"), encoding="utf-8") as fh:
+                body = fh.read()
+            if old is not None:
+                body = body.replace(old, new)
+            ids = [i for f in sess["input"]["findings"] for i in f["ids"]]
+            drafts_issue(body=body.rstrip() + "\n\nAdvisories: %s\n" % ", ".join(ids))(world, sess)
+
+        self.world.on_session = revise
+
+    def test_update_that_keeps_a_bold_owner_lead_in_is_written(self):
+        # a guard
+        self._lead_in_update()
+        out = self.run_outcome()
+        (_, _, number, _, body, _), = self.world.body_edits
+        self.assertEqual(number, 30)
+        self.assertIn("\n\n%s\n\n## Plan\n" % self.LEAD_IN, body)
+        self.assertEqual(out.thread_notes, [])
+        self.assertEqual(self.state().attempts, {})
+
+    def test_update_that_changes_a_word_in_a_bold_owner_lead_in_is_not_written(self):
+        self._lead_in_update("1.2.3", "1.2.4")
+        out = self.run_outcome()
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertEqual(out.states, {"cveissue:" + ALPHA: "update-retry"})
+        self.assertEqual(self.notes(out), [messages.review_note("Proposal 30", created=False,
+                                                                code="owner-feedback")])
 
     def test_failed_update_is_stamped_before_its_issue_is_read(self):
         # C18: an update's failed review is stamped with the clock just before
@@ -1020,6 +1059,19 @@ class ProposalTests(DailyCase):
         self.assertIn("'ci:%s:CI ***'" % ALPHA, logged)
         self._refused_before_the_session(out, "ci:%s:%s" % (ALPHA, name),
                                          "CI failing on main: " + name, "check")
+
+    def test_key_of_an_action_without_source_is_masked_in_the_log(self):
+        # R6: every log line masks the key it prints; here the warning for a
+        # repo whose source could not be fetched, which comes before the key
+        # check
+        self.world.fail.add((ALPHA, "tarball"))
+        self.world.runs[ALPHA] = [ci_run(ALPHA, "CI ghs_" + "Z9y8X7w6" * 5)]
+        with self.assertLogs("inspector", "INFO") as logs:
+            self.assertEqual(self.run_daily(), 0)
+        logged = "\n".join(logs.output)
+        self.assertNotIn("Z9y8X7w6", logged)
+        self.assertIn("create ci:%s:CI *** skipped" % ALPHA, logged)
+        self.assertEqual(self.world.count("cc"), 0)
 
     def test_comment_failure_closes_new_issue(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
