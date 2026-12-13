@@ -239,8 +239,9 @@ that bypasses review; the owner can add the label on GitHub directly.
   a line that starts with a bold, italic or HTML span (an HTML span runs
   to the first closing tag after its text; spans are read with the word
   after them), a `#` run or a label (the words before a punctuation mark,
-  a symbol or a letter that looks like a colon, a bar or an exclamation
-  mark, such as U+02D0 or U+01C0, in its first six words, other than an
+  a symbol or a letter that looks like a punctuation mark, such as U+02D0
+  (a colon), U+A4F8 (a full stop), U+01C0 (a bar) or U+0294 (a question
+  mark), in its first six words, other than an
   apostrophe or a hyphen (`-`, U+2010 or U+2011) between two letters, so
   code spans, links, strikethroughs and every other dash count too) whose
   letters, run together, hold owner and feedback. Such a lead-in may also
@@ -265,9 +266,9 @@ that bypasses review; the owner can add the label on GitHub directly.
   printable ASCII. Both readings follow Unicode normalisation, with format
   characters and the four Hangul fillers dropped, and a letter of another
   script counts as a possible look-alike of any letter. A letter of an
-  East Asian script (CJK, kana, Hangul, Bopomofo or Yi) counts as a
-  possible look-alike only when it stands next to a letter of another
-  script; elsewhere it is ignored.
+  East Asian script (CJK, kana with its marks such as U+30FC `ー`, Hangul,
+  Bopomofo or Yi) counts as a possible look-alike only when it stands
+  next to a letter of another script; elsewhere it is ignored.
   Because only the letters count, `## Known errors and feedback` counts
   too ("known errors" holds "owner"), and so does a short line in
   Cyrillic, Greek or another script outside East Asia with a long enough

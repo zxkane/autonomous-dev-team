@@ -203,19 +203,28 @@ _SPACES_RE = re.compile(r" *")
 _WORD_RE = re.compile(r"\S+")
 _APOSTROPHES = "'\N{RIGHT SINGLE QUOTATION MARK}"
 _HYPHENS = "-\N{HYPHEN}\N{NON-BREAKING HYPHEN}"  # the dashes that may join two letters
-# Characters that look like a colon, a bar or an exclamation mark, letters
-# among them: each is always a separator.
+# Characters that look like a punctuation mark (a colon, a full stop, a
+# comma, a semicolon, one bar or two, a double dagger, an exclamation or a
+# question mark), letters among them: each is always a separator. NFKC
+# keeps each one.
 _LOOK_ALIKES = frozenset(
     "\N{RATIO}\N{MODIFIER LETTER COLON}\N{MODIFIER LETTER TRIANGULAR COLON}"
     "\N{MODIFIER LETTER RAISED COLON}\N{ARMENIAN FULL STOP}\N{HEBREW PUNCTUATION SOF PASUQ}"
     "\N{TWO DOT PUNCTUATION}\N{MODIFIER LETTER HALF TRIANGULAR COLON}"
-    "\N{LISU LETTER TONE MYA JEU}\N{LATIN LETTER DENTAL CLICK}\N{LATIN LETTER RETROFLEX CLICK}")
+    "\N{LISU LETTER TONE MYA TI}\N{LISU LETTER TONE NA PO}\N{LISU LETTER TONE MYA CYA}"
+    "\N{LISU LETTER TONE MYA BO}\N{LISU LETTER TONE MYA NA}\N{LISU LETTER TONE MYA JEU}"
+    "\N{LATIN LETTER DENTAL CLICK}\N{LATIN LETTER LATERAL CLICK}"
+    "\N{LATIN LETTER ALVEOLAR CLICK}\N{LATIN LETTER RETROFLEX CLICK}"
+    "\N{LATIN LETTER GLOTTAL STOP}")
 _OWNER_RE, _FEEDBACK_RE = (re.compile(r"\?*".join("[%s?]" % ch for ch in word))
                            for word in ("owner", "feedback"))
 _FILLERS = frozenset("\N{HANGUL CHOSEONG FILLER}\N{HANGUL JUNGSEONG FILLER}"
                      "\N{HANGUL FILLER}\N{HALFWIDTH HANGUL FILLER}")  # letters that show nothing
+# The prefixes of the names of East Asian letters, kana and ideographic
+# marks among them (such as U+30FC, U+3031 to U+3035 and U+303B)
 _EAST_ASIAN = ("CJK ", "IDEOGRAPHIC ", "HIRAGANA ", "KATAKANA ", "HALFWIDTH KATAKANA ",
-               "HANGUL ", "HALFWIDTH HANGUL ", "BOPOMOFO ", "YI ")  # prefixes of letter names
+               "KATAKANA-HIRAGANA ", "VERTICAL KANA ", "VERTICAL IDEOGRAPHIC ",
+               "HANGUL ", "HALFWIDTH HANGUL ", "BOPOMOFO ", "YI ")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -277,16 +286,23 @@ def _read_line(raw: str) -> _Line:
     return _Line(raw, text, shown, quotes, listed, blank)
 
 
+def _east_asian(ch: str) -> bool:
+    """True when the letter `ch` is of an East Asian script: its name starts
+    with one of _EAST_ASIAN, or it is the masu mark (U+303C), whose name
+    names no script."""
+    return ch == "\N{MASU MARK}" or (not ch.isascii()
+                                     and unicodedata.name(ch, "").startswith(_EAST_ASIAN))
+
+
 def _letters(text: str) -> str:
     """The letters of `text`, without accents (NFKD) and run together, as
     _letters_name reads them: an ASCII letter as itself and any other letter
     as ?, a possible look-alike of any letter, except that a letter of an
-    East Asian script (its name starts with one of _EAST_ASIAN) is ? only
-    when the letter before or after it is of another script, and is dropped
-    otherwise. So a run of East Asian letters alone adds nothing."""
+    East Asian script (_east_asian) is ? only when the letter before or
+    after it is of another script, and is dropped otherwise. So a run of
+    East Asian letters alone adds nothing."""
     seq = [ch for ch in unicodedata.normalize("NFKD", text) if ch.isalpha()]
-    east = [not ch.isascii() and unicodedata.name(ch, "").startswith(_EAST_ASIAN)
-            for ch in seq]
+    east = [_east_asian(ch) for ch in seq]
     out: List[str] = []
     for i, ch in enumerate(seq):
         if not east[i]:
@@ -417,8 +433,8 @@ def _separator(text: str, i: int) -> bool:
     """True when text[i] is a separator: a punctuation mark or a symbol
     (Unicode category P or S), but not an apostrophe, nor a hyphen
     (_HYPHENS) between two letters; any other dash separates, also between
-    two letters. A character that looks like a colon, a bar or an
-    exclamation mark (_LOOK_ALIKES) separates too, a letter among them."""
+    two letters. A character that looks like a punctuation mark
+    (_LOOK_ALIKES) separates too, a letter among them."""
     ch = text[i]
     if ch in _LOOK_ALIKES:
         return True
