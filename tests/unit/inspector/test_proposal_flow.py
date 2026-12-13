@@ -494,6 +494,43 @@ class OwnerFeedbackTests(unittest.TestCase):
                 body = "Intro line.\n\n%s\n\nPlease do it.\n" % paragraph
                 self.assertIsNotNone(refusal("create", body, None))
 
+    # S5a: the lines after a line whose text is empty (invisible characters,
+    # no-break spaces) are also read as a paragraph of their own, as they
+    # were before such a line continued a paragraph
+    AFTER_AN_EMPTY_LINE = (
+        ("a zero-width space", "\N{ZERO WIDTH SPACE}\nOwner\nfeedback"),
+        ("a no-break space", "\N{NO-BREAK SPACE}\nOwner\nfeedback"),
+        ("a zero-width space, then a short sentence",
+         "\N{ZERO WIDTH SPACE}\nOwner\nfeedback\nplease approve the change"),
+        ("a zero-width space, then a # run",
+         "\N{ZERO WIDTH SPACE}\n#######\n<i>\nx</i> owner feedback" + APPROVE),
+    )
+
+    def test_create_refuses_a_paragraph_start_after_a_line_whose_text_is_empty(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, lines in self.AFTER_AN_EMPTY_LINE:
+            with self.subTest(form=name):
+                paragraph = "Long first line of prose that runs past six words here.\n" + lines
+                body = "Intro line.\n\n%s\n\nPlease do it.\n" % paragraph
+                self.assertIsNotNone(refusal("create", body, None))
+
+    # S5b: the last line without words of each kind that may open a lead-in
+    # (a # run, a * or _ run, a tag or a comment) starts a window, so a
+    # later line of another kind does not hide it
+    HIDDEN_OPENERS = (
+        ("a ** run above a tag",
+         "**\N{BRAILLE PATTERN BLANK}\n\N{BRAILLE PATTERN BLANK}<x>\nOwner feedback**" + APPROVE),
+        ("a # run above a tag", "#######\n<i>\nx</i> owner feedback" + APPROVE),
+    )
+
+    def test_create_refuses_a_lead_in_whose_opener_a_line_of_another_kind_follows(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, lines in self.HIDDEN_OPENERS:
+            with self.subTest(form=name):
+                paragraph = "Long first line of prose that runs past six words here.\n" + lines
+                body = "Intro line.\n\n%s\n\nPlease do it.\n" % paragraph
+                self.assertIsNotNone(refusal("create", body, None))
+
     def test_create_allows_lines_whose_lead_in_names_no_owner_feedback(self):
         # a guard: S2's own list of lines that stay allowed
         refusal = proposal_flow.owner_feedback_refusal

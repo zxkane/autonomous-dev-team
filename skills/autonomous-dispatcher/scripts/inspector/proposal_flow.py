@@ -530,12 +530,16 @@ def _window_words(text: str) -> int:
     return _count_words(_bares(text)[0])
 
 
-def _may_open(text: str) -> bool:
-    """True when a line without words (_window_words) may still open a
-    lead-in: either view of it (_views) starts with #, *, _ or <, or it
-    holds a letter or a digit (in a tag or a comment)."""
-    return (any(view.startswith(("#", "*", "_", "<")) for view in _views(text))
-            or any(ch.isalnum() for ch in text))
+def _openings(text: str) -> Tuple[bool, bool, bool]:
+    """The kinds of lead-in a line without words (_window_words) may still
+    open, from either view of it (_views): one that starts with a # run, one
+    that starts with a * or _ run, and a tag or a comment (a view starts
+    with <, or the line holds a letter or a digit, which only a tag or a
+    comment can hold)."""
+    views = _views(text)
+    return (any(view.startswith("#") for view in views),
+            any(view.startswith(("*", "_")) for view in views),
+            any(view.startswith("<") for view in views) or any(ch.isalnum() for ch in text))
 
 
 def _paragraph_windows(lines: List[_Line], words: List[Tuple[int, int]], first: int,
@@ -545,17 +549,20 @@ def _paragraph_windows(lines: List[_Line], words: List[Tuple[int, int]], first: 
     until they hold seven words, once as written and once as GitHub shows
     it (`words` holds each line's _window_words in both readings). A line
     that adds no words costs nothing. Such a line starts a window only when
-    it may open a lead-in (_may_open) and no line between it and the next
-    line with words may, so a run of such lines is joined only into the
-    windows that reach it. A window with no line after its first is left
-    out: that line is read alone already. In each reading the end line
-    only moves down as the start line does (a two-pointer), and each line
-    is joined into at most fourteen windows: seven that start at a line
-    with words and seven that start above one."""
+    it may open a lead-in of some kind (_openings) and no line between it
+    and the next line with words may open one of that kind, so a run of
+    such lines is joined only into the windows that reach it, and a line of
+    one kind does not hide one of another kind above it. A window with no
+    line after its first is left out: that line is read alone already. In
+    each reading the end line only moves down as the start line does (a
+    two-pointer), and each line is joined into at most twenty-eight
+    windows: seven that start at a line with words and three above each of
+    those."""
     windows: Dict[int, Set[str]] = {}
     for k, name in enumerate(("text", "shown")):
         end, total = first, words[first][k]  # total: the words of lines i to end
-        opener: Optional[int] = None  # the last line since the last words that may open
+        # of each kind, the last line since the last words that may open one
+        openers: List[Optional[int]] = [None, None, None]
         for i in range(first + 1, last + 1):
             total -= words[i - 1][k]
             if end < i:
@@ -564,15 +571,57 @@ def _paragraph_windows(lines: List[_Line], words: List[Tuple[int, int]], first: 
                 end += 1
                 total += words[end][k]
             if not words[i][k]:
-                if _may_open(getattr(lines[i], name)):
-                    opener = i
+                for kind, opens in enumerate(_openings(getattr(lines[i], name))):
+                    if opens:
+                        openers[kind] = i
                 continue
-            for start in (i, opener):
+            for start in {i, *openers}:
                 if start is not None and end > start:
                     windows.setdefault(start, set()).add(
                         " ".join(getattr(line, name) for line in lines[start:end + 1]))
-            opener = None
+            openers = [None, None, None]
     return windows
+
+
+def _ends(starts: List[Optional[int]]) -> Dict[int, int]:
+    """For each first line in `starts`, the last line that has it."""
+    ends: Dict[int, int] = {}
+    for i in range(len(starts) - 1, -1, -1):
+        if starts[i] is not None:
+            ends.setdefault(starts[i], i)
+    return ends
+
+
+def _pieces(lines: List[_Line], starts: List[Optional[int]]) -> List[Optional[int]]:
+    """The paragraphs of `starts` split at each line whose text is empty,
+    such as a line of invisible characters or no-break spaces: for each
+    line, the first line of its piece, or None for such a line and a line
+    in no paragraph. These are the paragraphs as read before such a line
+    continued one, and as a reader who takes it for a blank line reads
+    them."""
+    pieces: List[Optional[int]] = []
+    for i, line in enumerate(lines):
+        if starts[i] is None or not line.text:
+            pieces.append(None)
+        elif i and pieces[i - 1] is not None and starts[i - 1] == starts[i]:
+            pieces.append(pieces[i - 1])
+        else:
+            pieces.append(i)
+    return pieces
+
+
+def _paragraph_heading(lines: List[_Line], first: int, last: int) -> bool:
+    """True when the lines `first` to `last`, as a paragraph, are an
+    owner-feedback heading: read as one line (their line breaks as spaces)
+    when there are several, or over an underline (the line after them a
+    run of = or of -), in either reading."""
+    paragraph = lines[first:last + 1]
+    texts = {" ".join(each.text for each in paragraph),
+             " ".join(each.shown for each in paragraph)}
+    under = lines[last + 1].text if last + 1 < len(lines) else ""
+    return bool((last > first and any(map(_owner_heading, texts)))
+                or (_UNDERLINE_RE.fullmatch(under)
+                    and any(_names_owner_feedback(view) for text in texts for view in _views(text))))
 
 
 def _owner_start(lines: List[_Line], starts: List[Optional[int]]) -> Optional[int]:
@@ -581,18 +630,21 @@ def _owner_start(lines: List[_Line], starts: List[Optional[int]]) -> Optional[in
     - a line, inside a code fence too, or a part of one between line
       separators that Markdown does not break at (such as U+2028);
     - a paragraph read as one line (its line breaks as spaces), or a
-      paragraph over an underline, starting at the paragraph's first line;
+      paragraph over an underline, starting at the paragraph's first line
+      (_paragraph_heading); and the same for each piece of a paragraph
+      between lines whose text is empty (_pieces), starting at the piece's
+      first line;
     - a lead-in (_lead_in) that starts at a later line of a paragraph, read
       with the lines after it until they hold seven words
       (_paragraph_windows).
     Each is read twice, as written (`text`) and as GitHub shows it
     (`shown`), and is a heading when either reading is one. A window's text
-    is read once, and each line is joined into at most fourteen windows in
-    each reading, so this stays linear."""
-    ends: Dict[int, int] = {}
-    for i in range(len(lines) - 1, -1, -1):
-        if starts[i] is not None:
-            ends.setdefault(starts[i], i)
+    is read once, each line is joined into at most twenty-eight windows in
+    each reading, and each line is in one paragraph and one piece, so this
+    stays linear."""
+    ends = _ends(starts)
+    pieces = _pieces(lines, starts)
+    piece_ends = _ends(pieces)
     words = [(_window_words(line.text), _window_words(line.shown)) for line in lines]
     windows: Dict[int, Set[str]] = {}
     read: Set[str] = set()  # the window texts read so far, none a heading
@@ -605,20 +657,17 @@ def _owner_start(lines: List[_Line], starts: List[Optional[int]]) -> Optional[in
         if first is None:
             continue
         last = ends[first]
-        if first != i:
+        if first == i:
+            windows = _paragraph_windows(lines, words, i, last)
+            if _paragraph_heading(lines, i, last):
+                return i
+        else:
             texts = windows.get(i, set()) - read
             if any(_lead_in(view) for text in texts for view in _views(text)):
                 return i
             read |= texts
-            continue
-        windows = _paragraph_windows(lines, words, i, last)
-        paragraph = lines[i:last + 1]
-        texts = {" ".join(each.text for each in paragraph),
-                 " ".join(each.shown for each in paragraph)}
-        under = lines[last + 1].text if last + 1 < len(lines) else ""
-        if ((last > i and any(map(_owner_heading, texts)))
-                or (_UNDERLINE_RE.fullmatch(under)
-                    and any(_names_owner_feedback(view) for text in texts for view in _views(text)))):
+        if (pieces[i] == i and (first, last) != (i, piece_ends[i])
+                and _paragraph_heading(lines, i, piece_ends[i])):
             return i
     return None
 

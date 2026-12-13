@@ -247,10 +247,14 @@ that bypasses review; the owner can add the label on GitHub directly.
   start on a later line of a paragraph, read with the lines after it
   until they hold seven words. A line without words (empty tags,
   invisible characters, a blank Braille pattern) costs that reading
-  nothing, and starts one only when it could open a lead-in and is the
-  last such line above the next words. A paragraph ends only at a line
+  nothing, and starts one only when it could open a lead-in (with a `#`
+  run, a `*` or `_` run, or a tag or a comment) and is the last line of
+  that kind above the next words. A paragraph ends only at a line
   that holds nothing but spaces and tabs after its container prefixes, as
-  on GitHub, so a line of invisible characters does not end it.
+  on GitHub, so a line of invisible characters does not end it; the
+  lines after a line whose text is empty (invisible characters, no-break
+  spaces) are also read as a paragraph of their own, up to the next such
+  line, as a reader who takes it for a blank line reads them.
   Each line and each paragraph is read twice, as written and as GitHub
   shows it (character references and backslash escapes decoded, a
   comment's words counted, its markers read as spaces and a quote or list
