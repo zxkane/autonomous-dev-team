@@ -244,6 +244,46 @@ class OtherMessageTests(unittest.TestCase):
                          "巡检的最后成功时间（&lt;t&gt;）在未来，两台主机的时钟可能不一致，"
                          "请检查a&lt;b&gt;和看门狗所在主机的时钟")
 
+    def test_review_failed_suffix(self):
+        it = m.Item("suggestion", "demo", fnd("k1", "suggestion", title="t"),
+                    state="review-failed", note="「Bump x」卡在 team review")
+        self.assertEqual(m._line(it), ("• 建议：t → 没建：「Bump x」卡在 team review，要点见线程", False))
+        it = m.Item("suggestion", "demo", fnd("k1", "suggestion", title="t"), state="review-failed")
+        with self.assertRaises(ValueError):
+            m._proposal(it)
+
+    def test_rereview_unchanged_and_closed(self):
+        self.assertEqual(m.rereview(12, "unchanged"), "#12 复评：没过评审，issue 没改，要点见线程")
+        self.assertEqual(m.rereview(12, "closed"), "#12 复评：没有通过的评审记录，已关闭，之后重新提案")
+
+    def test_stage_text(self):
+        self.assertEqual(m.stage_text(True, False), "plan-eng-review")
+        self.assertEqual(m.stage_text(False, True), "team review")
+        self.assertEqual(m.stage_text(True, True), "plan-eng-review 和 team review")
+
+    def test_stuck_at_cuts_and_cleans(self):
+        self.assertEqual(m.stuck_at("T", "team review"), "「T」卡在 team review")
+        self.assertEqual(m.stuck_at("x" * 70, "s"), "「%s…」卡在 s" % ("x" * 60))
+        self.assertEqual(m.stuck_at("a<b", "s"), "「a&lt;b」卡在 s")
+        self.assertEqual(m.stuck_at("<" * 70, "s"), "「%s…」卡在 s" % ("&lt;" * 60))
+
+    def test_review_note(self):
+        self.assertEqual(
+            m.review_note("T", created=True, code="review", points=["a"],
+                          stage="team review", retry="12-20"),
+            "「T」没建：卡在 team review；证据不变时 12-20 再试\n• a")
+        self.assertEqual(m.review_note("T", created=False, code="invalid"),
+                         "「T」没改：会话没有留下完整的评审结果")
+        self.assertEqual(m.review_note("T", created=True, code="unavailable", responded=2, needed=3),
+                         "「T」没建：评审面板只有 2 个成员回复（至少要 3 个）")
+        out = m.review_note("T", created=True, code="check", points=["p%d" % i for i in range(10)])
+        lines = out.split("\n")
+        self.assertEqual(lines[1:], ["• p%d" % i for i in range(8)] + ["（另有 2 条）"])
+        long = m.review_note("T", created=True, code="github", points=["<" + "y" * 400])
+        self.assertEqual(long.split("\n")[1], "• &lt;" + "y" * 299 + "…")
+        with self.assertRaises(KeyError):
+            m.review_note("T", created=True, code="nope")
+
     def test_dates_render_in_configured_timezone(self):
         when = datetime.datetime(2026, 12, 11, 23, 30, tzinfo=datetime.timezone.utc)
         self.assertEqual(m.date_label(when, "Asia/Shanghai"), "12-12")

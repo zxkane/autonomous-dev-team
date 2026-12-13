@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 import time
-from typing import Dict, FrozenSet, Iterator, Optional
+from typing import Dict, FrozenSet, Iterator, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 STATE_FILE = "state.json"
@@ -53,16 +53,44 @@ def _load_record(d: dict) -> Record:
     return Record(**d)
 
 
+@dataclasses.dataclass(frozen=True)
+class ReviewFailure:
+    """A draft that did not pass review: when, and the evidence ids it covered."""
+    at: datetime.datetime
+    ids: Tuple[str, ...] = ()
+
+
+def local_day(now: datetime.datetime, tz_name: str) -> datetime.date:
+    return now.astimezone(ZoneInfo(tz_name)).date()
+
+
 class State:
     """findings: key -> Record; created: local date -> proposals created that
     day; threads: "owner/repo#N" -> Slack thread ts; attempts: key -> number
-    of failed proposal creations or reviews."""
+    of failed proposal creations or reviews; review_failures: key -> the last
+    draft that did not pass review."""
 
-    def __init__(self, findings=None, created=None, threads=None, attempts=None):
+    def __init__(self, findings=None, created=None, threads=None, attempts=None,
+                 review_failures=None):
         self.findings: Dict[str, Record] = findings if findings is not None else {}
         self.created: Dict[str, int] = created if created is not None else {}
         self.threads: Dict[str, str] = threads if threads is not None else {}
         self.attempts: Dict[str, int] = attempts if attempts is not None else {}
+        self.review_failures: Dict[str, ReviewFailure] = (
+            review_failures if review_failures is not None else {})
+
+    def detach_issue(self, ref: str) -> int:
+        """Unbind every record from the issue `ref`: a cveissue record goes,
+        the others keep their place with no issue. Threads stay, so a closing
+        note still reaches the original thread. Returns the records handled."""
+        n = 0
+        for key in [k for k, r in self.findings.items() if r.issue == ref]:
+            if self.findings[key].kind == "cveissue":
+                del self.findings[key]
+            else:
+                self.findings[key].issue = None
+            n += 1
+        return n
 
     # reconcile never sets posted/issue; the daily flow does, through these.
     def mark_posted(self, key: str) -> None:
@@ -73,7 +101,7 @@ class State:
 
     @staticmethod
     def _day(now: datetime.datetime, tz_name: str) -> str:
-        return now.astimezone(ZoneInfo(tz_name)).date().isoformat()
+        return local_day(now, tz_name).isoformat()
 
     def created_today(self, now: datetime.datetime, tz_name: str) -> int:
         return self.created.get(self._day(now, tz_name), 0)
@@ -88,13 +116,19 @@ class State:
             "created": self.created,
             "threads": self.threads,
             "attempts": self.attempts,
+            "review_failures": {
+                k: {"at": f.at.isoformat(), "ids": list(f.ids)}
+                for k, f in self.review_failures.items()},
         }
 
     @classmethod
     def from_json(cls, d: dict) -> "State":
+        failures = {
+            k: ReviewFailure(datetime.datetime.fromisoformat(f["at"]), tuple(f.get("ids") or ()))
+            for k, f in (d.get("review_failures") or {}).items()}
         return cls({k: _load_record(r) for k, r in d.get("findings", {}).items()},
                    dict(d.get("created", {})), dict(d.get("threads", {})),
-                   dict(d.get("attempts", {})))
+                   dict(d.get("attempts", {})), failures)
 
 
 class StateStore:

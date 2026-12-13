@@ -3,7 +3,7 @@ import dataclasses
 import datetime
 import re
 import zoneinfo
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from .model import Finding
 
@@ -13,7 +13,23 @@ REVIEW_TEXT = {
     "needs-decision": "评审未通过，需要你决定",
     "pending": "评审未完成，明天重试",
     "review-stuck": "两次没评审完，需要你看日志",
+    "unchanged": "没过评审，issue 没改，要点见线程",
+    "closed": "没有通过的评审记录，已关闭，之后重新提案",
 }
+NOT_WRITTEN = {
+    "review": "卡在 %(stage)s；证据不变时 %(retry)s 再试",
+    "review-cve": "卡在 %(stage)s；证据不变时 %(retry)s 再试，出现新的 advisory 会提前",
+    "review-edit": "卡在 %(stage)s；正文再改过之后会重新评审，否则 %(retry)s 再试",
+    "unavailable": "评审面板只有 %(responded)d 个成员回复（至少要 %(needed)d 个）",
+    "invalid": "会话没有留下完整的评审结果",
+    "check": "内容检查没过（可能含私有项目名或凭据），没有写入",
+    "github": "写入 GitHub 失败",
+    "changed": "评审期间 issue 被改过，没有写回",
+    "advisories": "草稿没有写进全部新的 advisory",
+}
+TITLE_MAX = 60
+POINT_MAX = 300
+POINTS_MAX = 8
 # Stage codes that the jobs pass in fetch_failed items and failure lines.
 STAGE_LABELS = {
     "ci": "CI 运行记录", "issues": "issue 列表", "dispatcher": "调度器", "osv": "CVE 扫描",
@@ -41,12 +57,28 @@ class Item:
     issue_no: Optional[int] = None
     state: Optional[str] = None
     stage: Optional[str] = None
+    note: Optional[str] = None
+
+
+def _plain(text) -> str:
+    return " ".join(_COMMENT.sub("", str(text)).split())
+
+
+def _escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def clean(text) -> str:
-    text = _COMMENT.sub("", str(text))
-    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    return " ".join(text.split())
+    return _escape(_plain(text))
+
+
+def _clean_cut(text, limit: int) -> str:
+    """clean(), after cutting the visible text to `limit` characters (so an
+    escape such as &amp; is never split); a cut adds an ellipsis."""
+    plain = _plain(text)
+    if len(plain) <= limit:
+        return _escape(plain)
+    return _escape(plain[:limit].rstrip()) + "…"
 
 
 def _link(url, text: str) -> str:
@@ -72,6 +104,10 @@ def _proposal(item: Item) -> Tuple[str, bool]:
         return " → 提案两次没更新成，需要你看日志", False
     if state == "deferred":
         return " → 今天已达新建上限，没有建提案", False
+    if state == "review-failed":
+        if not item.note:
+            raise ValueError("review-failed item needs a note")
+        return " → 没建：%s，要点见线程" % clean(item.note), False
     if state is not None and state not in REVIEW_TEXT:
         raise ValueError("unknown proposal state: %r" % state)
     if not item.issue_url:
@@ -243,6 +279,28 @@ def rereview(issue_no: int, state: str) -> str:
     if state not in REVIEW_TEXT:
         raise ValueError("unknown review state: %r" % state)
     return "#%s 复评：%s" % (clean(issue_no), REVIEW_TEXT[state])
+
+
+def stage_text(eng_failed: bool, team_failed: bool) -> str:
+    names = [n for n, failed in (("plan-eng-review", eng_failed), ("team review", team_failed))
+             if failed]
+    return " 和 ".join(names)
+
+
+def stuck_at(title: str, stage: str) -> str:
+    return "「%s」卡在 %s" % (_clean_cut(title, TITLE_MAX), clean(stage))
+
+
+def review_note(title: str, *, created: bool, code: str, points: Sequence[str] = (),
+                **values) -> str:
+    """The thread text for a draft that was not written: one line with the
+    reason, then up to POINTS_MAX review points."""
+    reason = NOT_WRITTEN[code] % values
+    lines = ["「%s」%s：%s" % (_clean_cut(title, TITLE_MAX), "没建" if created else "没改", reason)]
+    lines += ["• " + _clean_cut(p, POINT_MAX) for p in points[:POINTS_MAX]]
+    if len(points) > POINTS_MAX:
+        lines.append("（另有 %d 条）" % (len(points) - POINTS_MAX))
+    return "\n".join(lines)
 
 
 def watchdog_stale(hours, last_time: str, label: str) -> str:
