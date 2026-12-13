@@ -314,6 +314,24 @@ class RunPanelTests(WorkCase):
         self.assertEqual(saved.draft_sha256, review.draft_sha256("My title", "My body"))
         self.assertEqual(saved.responded, 1)
 
+    def test_run_panel_env_drops_every_github_name(self):
+        # S5m: the panel's environment does not depend on its caller's: the
+        # two token names and the four of session.GH_HOST_NAMES all go
+        self.draft()
+        self.input_json()
+        runner = WritingRunner(files={"a.md": "VERDICT: pass\n"})
+        names = ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_REPO", "GH_ENTERPRISE_TOKEN",
+                 "GITHUB_ENTERPRISE_TOKEN")
+        env = dict.fromkeys(names, "x")
+        env["PATH"] = "/usr/bin"
+        with mock.patch.dict(os.environ, env, clear=True):
+            review.run_panel(runner, self.cfg(), 1, nonce="n")
+        panel_env = runner.calls[0]["env"]
+        for name in names:
+            with self.subTest(name=name):
+                self.assertFalse(name in panel_env, "the panel env must not carry this name")
+        self.assertTrue(panel_env.get("PATH") == "/usr/bin", "the panel env keeps PATH")
+
     def test_run_panel_replaces_old_round(self):
         self.draft()
         self.input_json()

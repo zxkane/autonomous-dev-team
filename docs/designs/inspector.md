@@ -315,6 +315,9 @@ that bypasses review; the owner can add the label on GitHub directly.
 - The session's GitHub token is minted per repository with only `issues: read`
   and `metadata: read`. The inspector program mints a separate token with
   `issues: write` for each write it makes, after the session has ended.
+  The llm-team panel runs without a GitHub token and without gh's host
+  settings (`GH_HOST`, `GH_REPO` and the enterprise tokens), whatever its
+  caller's environment holds.
 - The guard has no writable repository and denies `gh issue create`, `comment`
   and `edit` and background commands. The program checks every model-written
   text (title, body, update note, review points) with `check_post` before it

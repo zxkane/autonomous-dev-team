@@ -21,7 +21,11 @@ import string
 from typing import Dict, List, Optional, Tuple
 
 from inspector import github
+from inspector.session import GH_HOST_NAMES
 
+# The names the panel's environment never holds, whatever its caller's does:
+# the GitHub tokens and the host settings (GH_HOST_NAMES).
+PANEL_DROPPED_NAMES = ("GH_TOKEN", "GITHUB_TOKEN") + GH_HOST_NAMES
 DRAFT_DIR = "draft"
 TITLE_FILE = "title.txt"
 BODY_FILE = "body.md"
@@ -394,7 +398,7 @@ def run_panel(runner, cfg: PanelConfig, round_no: int, *, nonce: str) -> Panel:
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(panel_prompt(repo=cfg.repo, action=cfg.action, evidence=evidence_text(input_data),
                               title=draft.title, body=draft.body, nonce=nonce))
-    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    env = {k: v for k, v in os.environ.items() if k not in PANEL_DROPPED_NAMES}
     result = runner.run(["bash", cfg.llm_team, "--prompt", prompt_path, "--out", out_dir,
                          "--mode", cfg.team, "--config", cfg.team_config], timeout=cfg.timeout_seconds, env=env)
     with open(os.path.join(rd, "llm-team.log"), "w", encoding="utf-8") as fh:
