@@ -323,7 +323,14 @@ class ProposalRunner:
                 out.acted.extend(action.findings)
             return
         workdir = os.path.join(self.work, "session-%d" % index)
-        os.makedirs(workdir, mode=0o700, exist_ok=True)
+        try:
+            # Never one made before this session: verify would take the files
+            # in it for this session's review.
+            os.mkdir(workdir, 0o700)
+        except FileExistsError:
+            logger.error("session-%d exists already in the work directory; it is never reused",
+                         index)
+            raise RunWide("config") from None
         guard_path = os.path.join(self.work, "guard-%d.json" % index)
         panel_path = os.path.join(self.work, "panel-%d.json" % index)
         dependabot: List[dict] = []

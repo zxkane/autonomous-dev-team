@@ -201,8 +201,9 @@ that bypasses review; the owner can add the label on GitHub directly.
   unchanged: it waits 7 local days. New evidence ends the wait on the next
   day: a new advisory ID for the vulnerability issue, or an issue body edited
   after the failure for a re-review. An unavailable panel (fewer than the
-  required members answered) or incomplete review files are retried the next
-  day and reported as stuck after two attempts.
+  required members answered in the last round) or incomplete review files
+  (an earlier round with fewer answers included) are retried the next day and
+  reported as stuck after two attempts.
 - Declined or expired findings drop out of daily messages and are only counted
   weekly. A still-present high/critical vulnerability is raised again after 30
   days.

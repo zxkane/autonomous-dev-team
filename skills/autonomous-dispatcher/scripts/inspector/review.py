@@ -5,7 +5,10 @@ through team_review.py (which writes <workdir>/review/round-N/panel.json) and
 records its own judgement in <workdir>/review/result.json. After the session,
 verify() checks that those files are complete and consistent. It does not
 defend against forgery: the session and the panel command run as the same
-user, and what it guards against is a model's mistake.
+user, and what it guards against is a model's mistake. Every file the session
+leaves is read with read_bounded, as a regular file of bounded size, so a
+FIFO, a link or a huge file makes the review files unusable instead of
+blocking or failing the job.
 """
 import dataclasses
 import hashlib
@@ -13,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import string
 from typing import Dict, List, Optional, Tuple
 
@@ -32,6 +36,14 @@ POINT_MAX = 500
 POINTS_PER_MEMBER = 10
 COMMENT_MAX = 60000
 EVIDENCE_MAX = 20000
+# Byte limits of the files the session leaves. A draft file holds at most its
+# character limit in UTF-8 (4 bytes a character) plus room for surrounding
+# whitespace. Panel and result files, and the panel members' answers, are far
+# smaller than REVIEW_FILE_MAX.
+_FILE_SPACE = 4096
+TITLE_FILE_MAX = 4 * MAX_TITLE + _FILE_SPACE
+BODY_FILE_MAX = 4 * MAX_BODY + _FILE_SPACE
+REVIEW_FILE_MAX = 1024 * 1024
 # The heading of plan-eng-review's terminal report. The skill writes its review
 # into the plan file unless it is given a report path; in the body it would be
 # filed as the issue.
@@ -46,7 +58,9 @@ ACTION_TEXT = {
     "rereview": "a draft revision of an existing issue after the owner's feedback",
 }
 _STRIP = " \t*_`"
-_VERDICT_RE = re.compile(r"^[ \t>*_`#-]*VERDICT[ \t*_`]*[:：][ \t*_`]*(pass|fail)\b[ \t*_`.]*$", re.I | re.M)
+# A verdict is a whole line of the member's own: a quoted one (">") is not.
+# A BLOCKING line may be quoted; it only makes the panel stricter.
+_VERDICT_RE = re.compile(r"^[ \t*_`#-]*VERDICT[ \t*_`]*[:：][ \t*_`]*(pass|fail)\b[ \t*_`.]*$", re.I | re.M)
 _BLOCKING_RE = re.compile(r"^[ \t>*_`#-]*BLOCKING[ \t*_`]*[:：][ \t*_`]*(.+?)[ \t*_`]*$", re.I | re.M)
 _NONE_POINTS = {"none", "n/a", "无"}
 _NO_POINTS_PREFIX = "No BLOCKING line; the answer said: "
@@ -57,6 +71,50 @@ class DraftError(ValueError):
     pass
 
 
+class UnsafeFile(OSError):
+    """A file the session left that is not a regular file, or is too long."""
+
+
+def read_bounded(path: str, limit: int) -> bytes:
+    """The bytes of the regular file at `path`, at most `limit` of them.
+
+    The session leaves these files, so nothing about them is taken on trust:
+    a symbolic link as the last path component is not followed, the open does
+    not wait on a FIFO, and anything but a regular file is refused, as is a
+    file longer than `limit`. Raises OSError (UnsafeFile for those two)."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise UnsafeFile("%s is not a regular file" % os.path.basename(path))
+        chunks, size = [], 0
+        while size <= limit:
+            chunk = os.read(fd, limit + 1 - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        if size > limit:
+            raise UnsafeFile("%s is longer than %d bytes" % (os.path.basename(path), limit))
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_text(path: str, limit: int, errors: str = "strict") -> str:
+    """read_bounded's bytes as UTF-8 text, with newlines translated as open() does."""
+    text = read_bounded(path, limit).decode("utf-8", errors)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _load_json(path: str):
+    """The JSON value of a panel or result file. Raises OSError or ValueError."""
+    text = read_text(path, REVIEW_FILE_MAX)
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError("%s is nested too deeply" % os.path.basename(path)) from None
+
+
 @dataclasses.dataclass(frozen=True)
 class Draft:
     title: str
@@ -64,11 +122,15 @@ class Draft:
     update_comment: Optional[str]
 
 
-def _read_text(path: str, what: str) -> str:
+def _read_text(path: str, what: str, limit: int, *, optional: bool = False) -> Optional[str]:
+    """The text of a draft file; None for an optional one that does not exist."""
     try:
-        with open(path, encoding="utf-8") as fh:
-            return fh.read()
+        return read_text(path, limit)
+    except UnsafeFile as exc:
+        raise DraftError(str(exc))
     except (OSError, UnicodeDecodeError) as exc:
+        if optional and isinstance(exc, FileNotFoundError):
+            return None
         raise DraftError("%s is unreadable (%s)" % (what, type(exc).__name__))
 
 
@@ -82,22 +144,23 @@ def _checked_text(text: str, what: str) -> str:
 
 def read_draft(workdir: str) -> Draft:
     d = os.path.join(workdir, DRAFT_DIR)
-    title = _read_text(os.path.join(d, TITLE_FILE), TITLE_FILE).strip()
+    title = _read_text(os.path.join(d, TITLE_FILE), TITLE_FILE, TITLE_FILE_MAX).strip()
     if not title:
         raise DraftError("the title is empty")
     if "\n" in title or "\r" in title:
         raise DraftError("the title has more than one line")
     if len(title) > MAX_TITLE:
         raise DraftError("the title is longer than %d characters" % MAX_TITLE)
-    body = _checked_text(_read_text(os.path.join(d, BODY_FILE), BODY_FILE), BODY_FILE)
+    body = _checked_text(_read_text(os.path.join(d, BODY_FILE), BODY_FILE, BODY_FILE_MAX),
+                         BODY_FILE)
     if any(line.strip() == ENG_REPORT_HEADING for line in body.splitlines()):
         raise DraftError("%s holds plan-eng-review's report (%r): that report belongs in its "
                          "report file, %s/eng-review-<round>.md, not in the draft; take it out "
                          "of %s" % (BODY_FILE, ENG_REPORT_HEADING, REVIEW_DIR, BODY_FILE))
-    update = None
-    update_path = os.path.join(d, UPDATE_COMMENT_FILE)
-    if os.path.exists(update_path):
-        update = _checked_text(_read_text(update_path, UPDATE_COMMENT_FILE), UPDATE_COMMENT_FILE)
+    update = _read_text(os.path.join(d, UPDATE_COMMENT_FILE), UPDATE_COMMENT_FILE,
+                        BODY_FILE_MAX, optional=True)
+    if update is not None:
+        update = _checked_text(update, UPDATE_COMMENT_FILE)
     return Draft(title, body, update)
 
 
@@ -113,10 +176,12 @@ class MemberAnswer:
 
 def parse_answer(text: str) -> Optional[MemberAnswer]:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    matches = list(_VERDICT_RE.finditer(text))
-    if not matches:
+    verdicts = {m.group(1).lower() for m in _VERDICT_RE.finditer(text)}
+    if not verdicts:
         return None
-    verdict = matches[-1].group(1).lower()
+    # Verdict lines that disagree fail: a later line never outvotes the
+    # member's own objection.
+    verdict = verdicts.pop() if len(verdicts) == 1 else "fail"
     points: List[str] = []
     for m in _BLOCKING_RE.finditer(text):
         point = m.group(1).strip(_STRIP).strip()
@@ -164,9 +229,9 @@ def collect_panel(out_dir: str, *, round_no: int, sha: str, min_responders: int)
     answers: Dict[str, MemberAnswer] = {}
     for name in sorted(names):
         try:
-            with open(os.path.join(out_dir, name + ".md"), encoding="utf-8", errors="replace") as fh:
-                parsed = parse_answer(fh.read())
-        except OSError:
+            parsed = parse_answer(read_text(os.path.join(out_dir, name + ".md"),
+                                            REVIEW_FILE_MAX, errors="replace"))
+        except OSError:  # missing, not a regular file, or too long: no answer
             parsed = None
         if parsed is not None:
             answers[name] = parsed
@@ -194,8 +259,7 @@ def _is_str_list(v) -> bool:
 
 
 def read_panel(path: str) -> Panel:
-    with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
+    data = _load_json(path)
     if not isinstance(data, dict) or set(data) != {"round", "draft_sha256", "min_responders",
                                                    "answers", "missing"}:
         raise ValueError("panel file has the wrong keys")
@@ -387,8 +451,7 @@ class Verdict:
 def _load_result(path: str) -> Optional[list]:
     """The validated `rounds` list of result.json, or None when it is unusable."""
     try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
+        data = _load_json(path)
     except (OSError, ValueError):
         return None
     rounds = data.get("rounds") if isinstance(data, dict) else None
@@ -461,6 +524,10 @@ def verify(workdir: str, *, min_responders: int) -> Verdict:
         if panel.round != entry["round"]:
             return Verdict("invalid", "panel", draft, tuple(rounds))
         rounds.append(_build_round(entry, panel))
+    if any(r.panel.responded < min_responders for r in rounds[:-1]):
+        # Every round needs the quorum. The session stops after an
+        # unavailable panel, so a later round cannot make up for it.
+        return Verdict("invalid", "panel", draft, tuple(rounds))
     last = rounds[-1]
     if last.panel.responded < min_responders:
         return Verdict("unavailable", "panel", draft, tuple(rounds))

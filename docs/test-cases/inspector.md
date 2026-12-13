@@ -52,7 +52,7 @@ test channel); not part of CI.
 
 | ID | Test | Expected |
 |---|---|---|
-| TC-INS-033 | `test_parse_answer_takes_last_whole_line_verdict`, `test_parse_answer_decorations_and_full_width_colon`, `test_parse_answer_mid_line_verdict_is_not_a_verdict` | A panel member's answer is judged by its last whole-line VERDICT, also with decorations or a full-width colon; a VERDICT in the middle of a sentence counts for nothing |
+| TC-INS-033 | `test_parse_answer_takes_last_whole_line_verdict`, `test_parse_answer_decorations_and_full_width_colon`, `test_parse_answer_mid_line_verdict_is_not_a_verdict` | A panel member's answer is judged by its whole-line VERDICT lines, also with decorations or a full-width colon; a VERDICT in the middle of a sentence or in a quote counts for nothing |
 | TC-INS-034 | `test_verify_bad_result_files`, `test_verify_missing_panel`, `test_verify_unavailable_last_round`, `test_verify_draft_changed_after_last_round` | The review files are checked: an incomplete or missing file, a panel with too few answers and a draft edited after the last round all mean the draft is not reviewed |
 | TC-INS-035 | `test_session_token_read_only`, `test_guard_config_has_no_write_repos`, `test_issue_writes_denied_without_write_repos`, `test_background_bash_denied` | The session's token is read-only and minted before the session; the write token comes after it; the guard has no writable repo, so `gh issue create/comment/edit` are denied; background commands are denied |
 | TC-INS-036 | `test_create_after_pass_files_issue_and_comments`, `test_apply_review_both_pass_swaps_labels` | After a passing review the program creates the issue, posts one comment per round and then swaps the label to `proposal-reviewed` |
@@ -80,3 +80,15 @@ test channel); not part of CI.
 | TC-INS-058 | `test_unreviewed_duplicate_is_closed_without_counting_against_the_key` | A duplicate that is not the ledger's issue for its key is closed without touching the key's attempts or its record |
 | TC-INS-059 | `test_closing_unreviewed_suggestion_says_it_is_not_reproposed` | Closing an unreviewed weekly suggestion says, in its comment and its Slack line, that it is not proposed again and how the owner goes ahead with it anyway |
 | TC-INS-060 | `test_new_suggestion_closed_after_a_failed_review_comment_says_it_is_not_reproposed` | A new suggestion issue closed because its review comment could not be posted gets the same comment |
+| TC-INS-061 | `test_parse_answer_blockquoted_verdict_is_no_answer` | A VERDICT line in a quote (`>`) is not the member's verdict, so an answer that only quotes one is no answer; a quoted BLOCKING line still counts |
+| TC-INS-062 | `test_parse_answer_conflicting_verdicts_fail` | An answer whose VERDICT lines disagree fails, with its BLOCKING points or the fail-closed point; the same verdict twice is no conflict |
+| TC-INS-063 | `test_verify_unavailable_first_round_is_invalid` | Every round needs the quorum: an earlier round with fewer answers than needed makes the review files unusable, even when the last round passes |
+| TC-INS-064 | `test_verify_fifo_body_is_invalid_without_blocking` | A draft body that is a FIFO makes the draft unusable at once; verify does not wait on it |
+| TC-INS-065 | `test_verify_symlinked_result_is_invalid` | A result, panel or draft file that is a symbolic link is not followed, and the review files are unusable |
+| TC-INS-066 | `test_oversized_panel_file_is_invalid` | A panel file of up to 1 MiB is read; one byte more makes the review files unusable |
+| TC-INS-067 | `test_deeply_nested_review_files_are_invalid` | A result or panel file nested too deeply for the JSON parser makes the review files unusable; verify raises nothing |
+| TC-INS-068 | `test_collect_panel_refuses_unsafe_answer_files` | A member's answer file that is a FIFO, a symbolic link or longer than 1 MiB counts as no answer, without blocking |
+| TC-INS-069 | `test_draft_files_over_their_byte_limit_are_refused` | The longest title, body and update comment, in four-byte characters, are read; a draft file longer than its byte limit is refused |
+| TC-INS-070 | `test_existing_session_dir_is_not_reused` | A run whose work directory name is taken (a failed run that started in the same second) works in a new directory: the leftover's reviewed draft is not filed when this run's session writes nothing, and the leftover is left as it was |
+| TC-INS-071 | `test_session_dir_made_before_its_session_stops_the_sessions` | A session directory that exists before its session starts (here left by an earlier session) is never reused: the remaining sessions stop with a configuration error and nothing is filed from it |
+| TC-INS-072 | `test_make_work_dir_is_new_each_time`, `test_prune_work_removes_suffixed_dirs` | A run's work directory is always new, mode 700: `<stamp>`, or `<stamp>-<random>` when that name is taken; pruning ages both forms by their stamp and leaves other names alone |

@@ -652,13 +652,13 @@ class _Run:
         self.report_sessions = 0
         self.report_kind = "fallback"
         self.root_ts: Optional[str] = None
-        self.work = None if dry_run else jobs.work_path(cfg, now)
+        self.work: Optional[str] = None  # made in execute, after the old ones are pruned
 
     def execute(self) -> int:
         try:
             if not self.dry_run:
                 jobs.prune_work(self.cfg, self.now)
-                os.makedirs(self.work, mode=0o700, exist_ok=True)
+                self.work = jobs.make_work_dir(self.cfg, self.now)
             self._run()
         except Exception as exc:  # noqa: BLE001 - reported below, never swallowed
             logger.error("weekly run failed at %s: %s", self.stage, error_text(exc),

@@ -6,7 +6,7 @@ import tempfile
 import types
 import unittest
 
-from inspector import daily, proposal_flow, review
+from inspector import daily, messages, proposal_flow, review
 from inspector.runner import Deps
 from world import ALPHA, BETA, NOW, JobCase, ci_run, drafts_issue
 
@@ -55,6 +55,27 @@ class SessionSetupTests(JobCase):
             repo=ALPHA, action="create"))
         self.assertEqual(seen[1][5].repo, BETA)
         self.assertEqual(seen[0][6], "0o600")
+
+    def test_session_dir_made_before_its_session_stops_the_sessions(self):
+        # alpha is private and runs first; its session also leaves a reviewed
+        # draft where the next session's directory goes.
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.runs[BETA] = [ci_run(BETA)]
+
+        def plant(world, sess):
+            drafts_issue()(world, sess)
+            planted = os.path.join(os.path.dirname(sess["cwd"]), "session-1")
+            os.makedirs(planted)
+            drafts_issue(title="Planted draft")(world, dict(sess, cwd=planted))
+            world.on_session = None
+
+        self.world.on_session = plant
+        self.run_daily()
+        self.assertEqual(len(self.world.sessions), 1)
+        self.assertEqual([c[0] for c in self.world.created], [ALPHA])
+        self.assertEqual(self.runs()[-1].get("session_error"), "config")
+        self.assertTrue(any(messages.sessions_stopped("config") in t for t in self.texts()),
+                        "the report says that the proposal sessions did not run")
 
     def test_prompt_names_review_commands(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]

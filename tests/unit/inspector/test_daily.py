@@ -8,7 +8,7 @@ import os
 import unittest
 from unittest import mock
 
-from inspector import cli, daily, messages, proposal_flow, proposals, session, slack
+from inspector import cli, daily, jobs, messages, proposal_flow, proposals, session, slack
 from inspector.model import Finding, Limits
 from inspector.runner import Deps, Result
 from inspector.state import Record, State, StateStore
@@ -181,6 +181,24 @@ class BasicRunTests(DailyCase):
             os.makedirs(os.path.join(work, name))
         self.run_daily()
         self.assertEqual(sorted(os.listdir(work)), ["20261211T000000Z", "notes"])
+
+    def test_existing_session_dir_is_not_reused(self):
+        # A run that started in the same second failed and kept its directory,
+        # with a reviewed draft in session-0.
+        stale = os.path.join(self.path("work"), NOW.strftime(jobs.WORK_STAMP))
+        leftover = os.path.join(stale, "session-0")
+        os.makedirs(leftover)
+        drafts_issue(title="Another run's draft")(self.world, {
+            "cwd": leftover, "input": {"action": "create", "findings": [{"ids": []}]}})
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]  # this run's session writes nothing
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(len(self.world.sessions), 1)
+        cwd = self.world.sessions[0]["cwd"]
+        self.assertTrue(cwd.startswith(stale + "-"), "the run works in a new directory")
+        self.assertEqual(self.world.created, [])
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertEqual(os.listdir(self.path("work")), [os.path.basename(stale)])
+        self.assertTrue(os.path.isfile(os.path.join(leftover, "review", "result.json")))
 
     def test_naive_clock_is_refused_by_the_message_layer(self):
         self.world.issues[ALPHA] = [stalled_issue(ALPHA)]

@@ -2,6 +2,7 @@ import json
 import os
 import stat
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -56,6 +57,34 @@ def three(verdict="pass", **extra):
     return out
 
 
+def finishes(test, fn, fifo, timeout=5.0):
+    """fn()'s result, run in a thread. A call still running after `timeout`
+    seconds waits on the FIFO `fifo`: the FIFO is opened for writing, so that
+    the thread can end, and the test fails."""
+    got = []
+
+    def target():
+        try:
+            got.append((True, fn()))
+        except BaseException as exc:  # noqa: BLE001 - raised again in the test's thread
+            got.append((False, exc))
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+        worker.join(timeout)
+        test.fail("still waiting on the FIFO %s after %s s" % (os.path.basename(fifo), timeout))
+    done, value = got[0]
+    if not done:
+        raise value
+    return value
+
+
 class ParseAnswerTests(unittest.TestCase):
     def test_parse_answer_takes_last_whole_line_verdict(self):
         text = 'Someone wrote "VERDICT: fail" above.\n> VERDICT: fail\nBLOCKING: x\n**VERDICT:** pass\n'
@@ -67,6 +96,28 @@ class ParseAnswerTests(unittest.TestCase):
 
     def test_parse_answer_mid_line_verdict_is_not_a_verdict(self):
         self.assertIsNone(review.parse_answer("The VERDICT: pass would be wrong here.\n"))
+
+    def test_parse_answer_blockquoted_verdict_is_no_answer(self):
+        # A quoted VERDICT line, such as a refusal that quotes the requested
+        # format, is not the member's verdict; a quoted BLOCKING line still counts.
+        for text in ("> VERDICT: pass\n", "I will not review this.\n> **VERDICT:** pass\n",
+                     ">VERDICT: fail\n", "  > VERDICT: pass\n"):
+            with self.subTest(text=text):
+                self.assertIsNone(review.parse_answer(text))
+        self.assertEqual(review.parse_answer("> BLOCKING: step 2 is wrong\nVERDICT: fail\n"),
+                         review.MemberAnswer("fail", ("step 2 is wrong",)))
+
+    def test_parse_answer_conflicting_verdicts_fail(self):
+        a = review.parse_answer("VERDICT: fail\nOn reflection it is fine.\nVERDICT: pass\n")
+        self.assertEqual(a.verdict, "fail")
+        self.assertEqual(len(a.blocking), 1)
+        self.assertTrue(a.blocking[0].startswith("No BLOCKING line; the answer said:"))
+        self.assertIn("On reflection it is fine.", a.blocking[0])
+        self.assertEqual(review.parse_answer("BLOCKING: x\nVERDICT: fail\n**VERDICT:** PASS\n"),
+                         review.MemberAnswer("fail", ("x",)))
+        # the same verdict twice is no conflict
+        self.assertEqual(review.parse_answer("VERDICT: pass\nVERDICT：PASS\n"),
+                         review.MemberAnswer("pass", ()))
 
     def test_parse_answer_caps_points(self):
         a = review.parse_answer("".join("BLOCKING: %s\n" % ("y" * 600) for _ in range(12)) + "VERDICT: fail\n")
@@ -135,6 +186,22 @@ class DraftTests(WorkCase):
         self.assertEqual((got.title, got.body, got.update_comment), ("T", "B\n", None))
         self.draft("T", "B", update="why")
         self.assertEqual(review.read_draft(self.work).update_comment, "why")
+
+    def test_draft_files_over_their_byte_limit_are_refused(self):
+        wide = "\U0001F600"  # four bytes in UTF-8
+        self.draft(wide * review.MAX_TITLE, wide * review.MAX_BODY, update=wide * review.MAX_BODY)
+        got = review.read_draft(self.work)
+        self.assertEqual((len(got.title), len(got.body), len(got.update_comment)),
+                         (review.MAX_TITLE, review.MAX_BODY, review.MAX_BODY))
+        for name, title, body, update in (
+                ("title", "T" + " " * review.TITLE_FILE_MAX, "B", None),
+                ("body", "T", "B" + " " * review.BODY_FILE_MAX, None),
+                ("update", "T", "B", "U" + " " * review.BODY_FILE_MAX)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                self.work = os.path.realpath(tmp)
+                self.draft(title, body, update=update)
+                with self.assertRaises(review.DraftError):
+                    review.read_draft(self.work)
 
     def test_read_draft_refuses_the_eng_review_report(self):
         # C1: plan-eng-review ends its report file with this heading; in the
@@ -327,6 +394,17 @@ class VerifyTests(WorkCase):
         v = review.verify(self.work, min_responders=3)
         self.assertEqual((v.outcome, v.reason), ("unavailable", "panel"))
 
+    def test_verify_unavailable_first_round_is_invalid(self):
+        # The session should have stopped after round 1's unavailable panel;
+        # a passing round 2 does not make up for it.
+        self.draft()
+        self.panel(1, "old", {"a": ans("pass"), "b": ans("pass")}, missing=("c",))
+        self.panel(2, self.sha(), three())
+        self.result([{"round": 1, "eng": self.eng("fail", ["step 2 is wrong"]), "team": []},
+                     {"round": 2, "eng": self.eng(), "team": []}])
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual((v.outcome, v.reason), ("invalid", "panel"))
+
     def test_verify_draft_changed_after_last_round(self):
         self.draft()
         self.panel(1, self.sha(), three())
@@ -396,6 +474,84 @@ class VerifyTests(WorkCase):
         self.result([{"round": 1, "eng": self.eng(), "team": []}])
         v = review.verify(self.work, min_responders=3)
         self.assertEqual((v.outcome, v.reason), ("invalid", "panel"))
+
+
+class ReviewFileTests(WorkCase):
+    """The review files are read only as regular files of bounded size; any
+    other file makes them unusable, at once and without an exception."""
+
+    def passing_review(self):
+        self.draft()
+        self.panel(1, review.draft_sha256("T", "B"), three())
+        self.result([{"round": 1, "eng": {"verdict": "pass", "points": []}, "team": []}])
+        self.assertEqual(self.verdict(), ("pass", None))
+
+    def verdict(self):
+        v = review.verify(self.work, min_responders=3)
+        return v.outcome, v.reason
+
+    def result_path(self):
+        return os.path.join(self.work, review.REVIEW_DIR, review.RESULT_FILE)
+
+    def panel_path(self):
+        return os.path.join(review.round_dir(self.work, 1), review.PANEL_FILE)
+
+    def test_verify_fifo_body_is_invalid_without_blocking(self):
+        self.passing_review()
+        body = os.path.join(self.work, review.DRAFT_DIR, review.BODY_FILE)
+        os.unlink(body)
+        os.mkfifo(body)
+        self.assertEqual(finishes(self, self.verdict, body), ("invalid", "draft"))
+
+    def test_verify_symlinked_result_is_invalid(self):
+        self.passing_review()
+        title = os.path.join(self.work, review.DRAFT_DIR, review.TITLE_FILE)
+        for reason, path in (("result", self.result_path()), ("panel", self.panel_path()),
+                             ("draft", title)):
+            with self.subTest(reason):
+                real = path + ".real"
+                os.rename(path, real)
+                os.symlink(real, path)
+                self.assertEqual(self.verdict(), ("invalid", reason))
+                os.unlink(path)
+                os.rename(real, path)
+        self.assertEqual(self.verdict(), ("pass", None))
+
+    def test_oversized_panel_file_is_invalid(self):
+        self.passing_review()
+        path = self.panel_path()
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read().rstrip()
+        for size, expected in ((review.REVIEW_FILE_MAX, ("pass", None)),
+                               (review.REVIEW_FILE_MAX + 1, ("invalid", "panel"))):
+            with self.subTest(size=size):
+                write(path, text + " " * (size - len(text.encode("utf-8"))))
+                self.assertEqual(os.path.getsize(path), size)
+                self.assertEqual(self.verdict(), expected)
+
+    def test_deeply_nested_review_files_are_invalid(self):
+        self.passing_review()
+        nested = "[" * 100000 + "]" * 100000
+        for reason, path in (("result", self.result_path()), ("panel", self.panel_path())):
+            with self.subTest(reason):
+                with open(path, encoding="utf-8") as fh:
+                    kept = fh.read()
+                write(path, nested)
+                self.assertEqual(self.verdict(), ("invalid", reason))
+                write(path, kept)
+
+    def test_collect_panel_refuses_unsafe_answer_files(self):
+        out = os.path.join(self.work, "out")
+        write(os.path.join(out, "a.md"), "VERDICT: pass\n")
+        os.mkfifo(os.path.join(out, "b.md"))
+        write(os.path.join(self.work, "answer.md"), "VERDICT: pass\n")
+        os.symlink(os.path.join(self.work, "answer.md"), os.path.join(out, "c.md"))
+        write(os.path.join(out, "d.md"), "x" * review.REVIEW_FILE_MAX + "\nVERDICT: pass\n")
+        panel = finishes(self, lambda: review.collect_panel(out, round_no=1, sha="s",
+                                                            min_responders=3),
+                         os.path.join(out, "b.md"))
+        self.assertEqual(set(panel.answers), {"a"})
+        self.assertEqual(panel.missing, ("b", "c", "d"))
 
 
 class TextTests(unittest.TestCase):

@@ -74,8 +74,10 @@ class _Run:
         self.outcome = Outcome()
         self.posted_items = 0
         self.crontab_text: Optional[str] = None
-        self.work = (tempfile.mkdtemp(prefix="inspector-dry-") if dry_run
-                     else jobs.work_path(cfg, now))
+        # A real run's work directory is made in execute, after the old ones
+        # are pruned.
+        self.work: Optional[str] = (tempfile.mkdtemp(prefix="inspector-dry-") if dry_run
+                                    else None)
 
     # -- top level ---------------------------------------------------------
 
@@ -83,7 +85,7 @@ class _Run:
         try:
             if not self.dry_run:
                 jobs.prune_work(self.cfg, self.now)
-            os.makedirs(self.work, mode=0o700, exist_ok=True)
+                self.work = jobs.make_work_dir(self.cfg, self.now)
             self._run()
         except Exception as exc:  # noqa: BLE001 - reported below, never swallowed
             logger.error("daily run failed at %s: %s", self.stage, error_text(exc),

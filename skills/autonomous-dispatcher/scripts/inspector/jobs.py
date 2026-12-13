@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import tempfile
+from typing import Optional
 
 from . import slack
 
@@ -63,23 +64,42 @@ def configure_logging(cfg, dry_run: bool, log_file: str) -> None:
         root.addHandler(handler)
 
 
-def work_path(cfg, now: datetime.datetime) -> str:
-    return os.path.join(cfg.state_dir, "work",
-                        now.astimezone(datetime.timezone.utc).strftime(WORK_STAMP))
+def make_work_dir(cfg, now: datetime.datetime) -> str:
+    """Create this run's work directory, state_dir/work/<stamp> named by the
+    run's start time, and return it. It is always a new directory: when that
+    name is taken (a run that started in the same second and failed keeps its
+    directory), the run gets <stamp>-<random> instead, so none of its
+    sessions can come upon another run's files."""
+    root = os.path.join(cfg.state_dir, "work")
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    stamp = now.astimezone(datetime.timezone.utc).strftime(WORK_STAMP)
+    path = os.path.join(root, stamp)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        return tempfile.mkdtemp(prefix=stamp + "-", dir=root)
+    return path
+
+
+def _work_stamp(name: str) -> Optional[datetime.datetime]:
+    """The start time a work directory's name carries (<stamp> or
+    <stamp>-<suffix>), or None when the name is not one of those."""
+    try:
+        return datetime.datetime.strptime(name.partition("-")[0], WORK_STAMP).replace(
+            tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
 
 
 def prune_work(cfg, now: datetime.datetime) -> None:
-    """Remove work directories (named by their start time) older than WORK_KEEP."""
+    """Remove work directories older than WORK_KEEP, aged by the start time
+    in their names (see make_work_dir)."""
     root = os.path.join(cfg.state_dir, "work")
     try:
         names = os.listdir(root)
     except FileNotFoundError:
         return
     for name in names:
-        try:
-            stamp = datetime.datetime.strptime(name, WORK_STAMP).replace(
-                tzinfo=datetime.timezone.utc)
-        except ValueError:
-            continue
-        if now - stamp > WORK_KEEP:
+        stamp = _work_stamp(name)
+        if stamp is not None and now - stamp > WORK_KEEP:
             shutil.rmtree(os.path.join(root, name), ignore_errors=True)
