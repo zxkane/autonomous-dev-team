@@ -236,19 +236,27 @@ that bypasses review; the owner can add the label on GitHub directly.
   follows. The program writes no draft that adds, changes or drops owner
   feedback, whatever form its heading takes: any heading form (#, underlined,
   HTML, a bold line or a short label line), a line of at most six words, or
-  a line that starts with a bold, italic or HTML span (read with the word
-  after it), a `#` run or a label (the words before a colon, a dash, a `|`
-  or one of `,` `;` `.` `(` `)` `!` `?` in its first six words) whose
-  letters, run together, hold owner and feedback. Each line and each
-  paragraph is read twice, as written and as GitHub shows it (character
-  references and backslash escapes decoded, a comment's words counted), and
-  is such a heading when either reading is one; an http or https URL's
-  words do not count, nor its colon and dots as separators. Both readings
-  follow Unicode normalisation, with format characters and the four Hangul
-  fillers dropped, and a letter of another script counts as a possible
-  look-alike of any letter. A letter of an East Asian script (CJK, kana,
-  Hangul, Bopomofo or Yi) counts as a possible look-alike only when it
-  stands next to a letter of another script; elsewhere it is ignored.
+  a line that starts with a bold, italic or HTML span (an HTML span runs
+  to the first closing tag after its text; spans are read with the word
+  after them), a `#` run or a label (the words before a punctuation mark
+  or a symbol in its first six words, other than an apostrophe or a
+  hyphen or dash between two letters, so code spans, links and
+  strikethroughs count too) whose letters, run together, hold owner and
+  feedback. Such a lead-in may also start on a later line of a paragraph,
+  read with as many of the lines after it as its first six words need.
+  Each line and each paragraph is read twice, as written and as GitHub
+  shows it (character references and backslash escapes decoded, a
+  comment's words counted, its markers read as spaces and a quote or list
+  marker after them stripped, `<!-->` and `<!--->` taken as whole
+  comments), and is such a heading when either reading is one; an http or
+  https URL's words do not count, and a URL ends at a space, a
+  parenthesis, an angle or square bracket or any character outside
+  printable ASCII. Both readings follow Unicode normalisation, with format
+  characters and the four Hangul fillers dropped, and a letter of another
+  script counts as a possible look-alike of any letter. A letter of an
+  East Asian script (CJK, kana, Hangul, Bopomofo or Yi) counts as a
+  possible look-alike only when it stands next to a letter of another
+  script; elsewhere it is ignored.
   Because only the letters count, `## Known errors and feedback` counts
   too ("known errors" holds "owner"), and so does a short line in
   Cyrillic, Greek or another script outside East Asia with a long enough

@@ -850,11 +850,10 @@ class PromptTests(unittest.TestCase):
                 "- Only the owner writes \"## Owner feedback\" sections: never add one. When the "
                 "issue has an Owner feedback section, keep everything from its first Owner "
                 "feedback heading to the end of the body exactly as it is, and make every change "
-                "above that heading. Never write the words \"owner\" and \"feedback\" together "
-                "in a heading, in a bold, italic, HTML or code span, in an HTML comment, in a "
-                "line of six words or fewer, or before a punctuation mark in the first six words "
-                "of a line, in any script or form; mention owner feedback only inside a longer "
-                "sentence."):
+                "above that heading. Never write the words \"owner\" and \"feedback\" within the "
+                "first six words of a line, or together in a heading, a bold, italic, HTML or "
+                "code span, or an HTML comment, in any script or form; mention owner feedback "
+                "only later in a longer sentence."):
             self.assertIn(rule, rules)
 
     def test_prompt_update_step_adds_advisories_above_owner_feedback(self):

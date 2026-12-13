@@ -195,15 +195,13 @@ _RULE_RE = re.compile(r"[-=*_ ]+")  # an underline or a thematic break
 _FENCE_RE = re.compile(r"`{3,}[^`]*|~{3,}.*")  # a code fence's own line
 _ESCAPE_RE = re.compile(r"\\([!-/:-@\[-`{-~])")  # a backslash before ASCII punctuation
 _COMMENT_MARK_RE = re.compile(r"<!--|-->")
-_URL_RE = re.compile(r"https?://[^\s()<>\[\]]*")  # casefolded text
+# A URL runs over printable ASCII other than ( ) < > [ ]: a space, a
+# non-ASCII character or a bracket ends it (casefolded text).
+_URL_RE = re.compile(r"https?://[!-'*-;=?-Z\\^-~]*")
 _SPAN_START_RE = re.compile(r"(\*{1,3}|_{1,3})|<[^\W\d_]")
-_CLOSING_TAG_RE = re.compile(r"</[^<>]*>")
 _SPACES_RE = re.compile(r" *")
 _WORD_RE = re.compile(r"\S+")
-_SEPARATOR_RE = re.compile(  # a colon or a look-alike, a dash, |, , ; . ( ) ! ? or hyphens
-    "[:\N{RATIO}\N{MODIFIER LETTER COLON}\N{MODIFIER LETTER TRIANGULAR COLON}"
-    "\N{MODIFIER LETTER RAISED COLON}\N{ARMENIAN FULL STOP}\N{HEBREW PUNCTUATION SOF PASUQ}"
-    "\N{TWO DOT PUNCTUATION}\N{EN DASH}\N{EM DASH}|,;.()!?]| -+(?= |$)")
+_APOSTROPHES = "'\N{RIGHT SINGLE QUOTATION MARK}"
 _OWNER_RE, _FEEDBACK_RE = (re.compile(r"\?*".join("[%s?]" % ch for ch in word))
                            for word in ("owner", "feedback"))
 _FILLERS = frozenset("\N{HANGUL CHOSEONG FILLER}\N{HANGUL JUNGSEONG FILLER}"
@@ -286,9 +284,10 @@ def _letters_name(text: str) -> bool:
 
 def _names_owner_feedback(text: str) -> bool:
     """True when `text` names owner and feedback (_letters_name) without
-    its http and https URLs (each from http:// or https:// to the next space
-    or bracket): read without its HTML tags, or with each < and > as a
-    space, so the words of a tag count."""
+    its http and https URLs (_URL_RE: each from http:// or https:// to the
+    next space, bracket or character outside printable ASCII): read without
+    its HTML tags, or with each < and > as a space, so the words of a tag
+    count."""
     text = _URL_RE.sub(" ", text)
     return (_letters_name(_TAG_RE.sub(" ", text))
             or _letters_name(text.replace("<", " ").replace(">", " ")))
@@ -316,8 +315,9 @@ def _word_end(text: str, count: int) -> int:
 
 def _shown(text: str) -> str:
     """`text` without its HTML comments, as GitHub shows it: each from <!--
-    to the next --> or to the end, and the text before a --> that no <!--
-    on the line opens (a comment's end)."""
+    to the next --> (so <!--> and <!---> are whole comments) or to the end,
+    and the text before a --> that no <!-- on the line opens (a comment's
+    end)."""
     parts: List[str] = []
     end, start = text.find("-->"), text.find("<!--")
     pos = end + 3 if end != -1 and (start == -1 or end < start) else 0
@@ -327,7 +327,7 @@ def _shown(text: str) -> str:
             parts.append(text[pos:])
             break
         parts.append(text[pos:start])
-        end = text.find("-->", start + 4)
+        end = text.find("-->", start + 2)
         if end == -1:
             break
         pos = end + 3
@@ -335,10 +335,24 @@ def _shown(text: str) -> str:
 
 
 def _views(text: str) -> Tuple[str, str]:
-    """The two readings of `text` _owner_heading checks: with the markers of
-    its HTML comments as spaces, so a comment's words count, and as GitHub
-    shows it (_shown)."""
-    return _COMMENT_MARK_RE.sub(" ", text).strip(), _shown(text).strip()
+    """The two readings of `text` _owner_heading checks, each less the
+    container prefixes it then starts with (_containers): with the markers
+    of its HTML comments as spaces, so a comment's words count, and as
+    GitHub shows it (_shown)."""
+    return _containers(_COMMENT_MARK_RE.sub(" ", text))[0], _containers(_shown(text))[0]
+
+
+def _html_span_end(text: str, pos: int) -> Tuple[int, int]:
+    """Where an HTML span whose opening tag ends at `pos` stops, and where
+    its closing tag ends: at the first closing tag that comes after a
+    letter or a digit outside tags; (-1, -1) when there is none."""
+    seen = False
+    for tag in _TAG_RE.finditer(text, pos):
+        seen = seen or any(ch.isalnum() for ch in text[pos:tag.start()])
+        if seen and tag.group().startswith("</"):
+            return tag.start(), tag.end()
+        pos = tag.end()
+    return -1, -1
 
 
 def _span_text(text: str) -> str:
@@ -347,8 +361,8 @@ def _span_text(text: str) -> str:
     together; "" when it starts with none. A span runs from an emphasis run
     (* to ***, _ to ___) to the next identical run, where an _ run that a
     letter or a digit follows is inside a word and does not count, or from
-    an HTML tag (< and a letter, so not a comment) to its first closing tag;
-    when there is none, to the end."""
+    an HTML tag (< and a letter, so not a comment) to the first closing tag
+    after its text (_html_span_end); when there is none, to the end."""
     parts: List[str] = []
     pos = 0
     match = _SPAN_START_RE.match(text)
@@ -361,9 +375,9 @@ def _span_text(text: str) -> str:
                 stop = text.find(run, stop + 1)
             after = stop + len(run)
         else:
-            close = _CLOSING_TAG_RE.search(text, match.end())
-            start, stop = match.start(), close.start() if close else -1
-            after = close.end() if close else -1
+            opening = _TAG_RE.match(text, match.start())
+            start = match.start()
+            stop, after = _html_span_end(text, opening.end() if opening else match.end())
         if stop == -1:
             return " ".join(parts + [text[start:]])
         parts.append(text[start:stop])
@@ -377,21 +391,29 @@ def _span_text(text: str) -> str:
     return " ".join(parts)
 
 
+def _separator(text: str, i: int) -> bool:
+    """True when text[i] is a separator: a punctuation mark or a symbol
+    (Unicode category P or S), but not an apostrophe, nor a hyphen or a
+    dash (Pd) between two letters."""
+    ch = text[i]
+    category = unicodedata.category(ch)
+    if category[0] not in "PS" or ch in _APOSTROPHES:
+        return False
+    return not (category == "Pd" and 0 < i < len(text) - 1
+                and text[i - 1].isalpha() and text[i + 1].isalpha())
+
+
 def _label_names(bare: str) -> bool:
-    """True when the text of `bare` before a separator has at most six words
-    (_word_end) and names owner and feedback. A separator is a colon, or a
-    colon look-alike that NFKC keeps; an en or em dash; a |; one of , ; . (
-    ) ! ?; or a run of hyphens with a space before it and a space or the
-    end after it; none counts inside an http or https URL. Only the last
-    separator in reach is tried: a longer text names whatever a shorter one
-    does."""
-    reach, last = _word_end(bare, 6), -1
-    unlinked = _URL_RE.sub(lambda url: " " * len(url.group()), bare)  # the same positions
-    for separator in _SEPARATOR_RE.finditer(unlinked):
-        if separator.start() > reach:
-            break
-        last = separator.start()
-    return last != -1 and _names_owner_feedback(bare[:last])
+    """True when the text of `bare` before a separator (_separator) has at
+    most six words (_word_end) and names owner and feedback. Separators
+    count as written, also inside a URL: only the names test drops URLs.
+    Only the last separator in reach is tried: a longer text names whatever
+    a shorter one does, also when the shorter one ends inside a URL, since
+    it then still starts with that URL's http."""
+    for i in range(min(_word_end(bare, 6), len(bare) - 1), -1, -1):
+        if _separator(bare, i):
+            return _names_owner_feedback(bare[:i])
+    return False
 
 
 def _wrapped(text: str) -> bool:
@@ -416,30 +438,34 @@ def _heading_form(text: str) -> bool:
                                   and any(ch.isalnum() for word in words for ch in word))
 
 
-def _view_names(text: str) -> bool:
-    """True when this text (one of _views) is an owner-feedback heading:
-    - a line in a heading form (_heading_form) that names owner and
-      feedback;
-    - a line that starts with a run of # whose first six words after it,
-      without their markup, name them (a # lead-in);
-    - a line of at most six words once its tags and emphasis markers are
-      gone that names them, whatever its markup;
-    - a line whose leading spans, read with the word after them, name them
-      (a span lead-in, _span_text);
-    - a line whose text before a separator names them (a label lead-in,
-      _label_names, with or without its tags).
-    Any other line, such as a longer one that names them only after its
-    lead-in, is prose."""
-    if _heading_form(text) and _names_owner_feedback(text):
-        return True
+def _lead_in(text: str) -> bool:
+    """True when this text (one of _views) starts with a lead-in that names
+    owner and feedback:
+    - a run of # whose first six words after it, without their markup,
+      name them (a # lead-in);
+    - leading spans that, read with the word after them, name them (a span
+      lead-in, _span_text);
+    - text before a separator that names them (a label lead-in,
+      _label_names, with or without its tags)."""
     hashes = _HASHES_RE.match(text)
     if hashes and any(_names_owner_feedback(bare[:_word_end(bare, 6)])
                       for bare in _bares(text[hashes.end():])):
         return True
-    bares = _bares(text)
-    return ((_word_end(bares[0], 6) == len(bares[0]) and _names_owner_feedback(text))
-            or _names_owner_feedback(_span_text(text))
-            or any(_label_names(bare) for bare in bares))
+    return (_names_owner_feedback(_span_text(text))
+            or any(_label_names(bare) for bare in _bares(text)))
+
+
+def _view_names(text: str) -> bool:
+    """True when this text (one of _views) is an owner-feedback heading: a
+    line in a heading form (_heading_form) that names owner and feedback, a
+    line of at most six words once its tags and emphasis markers are gone
+    that names them, whatever its markup, or a line that starts with a
+    lead-in that names them (_lead_in). Any other line, such as a longer
+    one that names them only after its lead-in, is prose."""
+    if _heading_form(text) and _names_owner_feedback(text):
+        return True
+    bare = _bares(text)[0]
+    return (_word_end(bare, 6) == len(bare) and _names_owner_feedback(text)) or _lead_in(text)
 
 
 def _owner_heading(text: str) -> bool:
@@ -466,35 +492,68 @@ def _paragraph_starts(lines: List[_Line]) -> List[Optional[int]]:
     return starts
 
 
+def _count_words(text: str) -> int:
+    """The number of words of `text`, as _word_end counts them."""
+    return sum(1 for word in text.split() if any(ch.isalnum() for ch in word))
+
+
+def _windows(lines: List[_Line], counts: List[Tuple[int, int]], i: int, last: int) -> Set[str]:
+    """Line i of a paragraph whose last line is `last`, joined with as many
+    of the paragraph's following lines as its first six words need, at most
+    seven, once as written and once as GitHub shows it (`counts` holds each
+    line's words in both readings). A reading that needs no following line
+    is left out: the line is read alone already."""
+    texts: Set[str] = set()
+    for k, name in enumerate(("text", "shown")):
+        j, words = i, counts[i][k]
+        while words < 7 and j < last and j - i < 7:
+            j += 1
+            words += counts[j][k]
+        if j > i:
+            texts.add(" ".join(getattr(line, name) for line in lines[i:j + 1]))
+    return texts
+
+
 def _owner_start(lines: List[_Line], starts: List[Optional[int]]) -> Optional[int]:
     """The first line of the first owner-feedback heading, or None. A
-    heading is a line, inside a code fence too, or a part of one between
-    line separators that Markdown does not break at (such as U+2028), or a
-    paragraph read as one line (its line breaks as spaces), or a paragraph
-    over an underline; a paragraph's heading starts at its first line. Each
-    is read twice, as written (`text`) and as GitHub shows it (`shown`), and
-    is a heading when either reading is one."""
-    found: List[int] = []
+    heading is:
+    - a line, inside a code fence too, or a part of one between line
+      separators that Markdown does not break at (such as U+2028);
+    - a paragraph read as one line (its line breaks as spaces), or a
+      paragraph over an underline, starting at the paragraph's first line;
+    - a lead-in (_lead_in) that starts at a later line of a paragraph, read
+      with the lines after it that its first six words need (_windows).
+    Each is read twice, as written (`text`) and as GitHub shows it
+    (`shown`), and is a heading when either reading is one. Every line is
+    read at most eight times, so this stays linear."""
+    ends: Dict[int, int] = {}
+    for i in range(len(lines) - 1, -1, -1):
+        if starts[i] is not None:
+            ends.setdefault(starts[i], i)
+    counts = [(_count_words(line.text), _count_words(line.shown)) for line in lines]
     for i, line in enumerate(lines):
         parts = line.raw.splitlines()
         reads = [line] + ([_read_line(part) for part in parts] if len(parts) > 1 else [])
         if any(_owner_heading(text) for read in reads for text in {read.text, read.shown}):
-            found.append(i)
-            break
-    for first in sorted({start for start in starts if start is not None}):
-        last = first
-        while last + 1 < len(lines) and starts[last + 1] == first:
-            last += 1
-        paragraph = lines[first:last + 1]
-        texts = {" ".join(line.text for line in paragraph),
-                 " ".join(line.shown for line in paragraph)}
+            return i
+        first = starts[i]
+        if first is None:
+            continue
+        last = ends[first]
+        if first != i:
+            if any(_lead_in(view) for text in _windows(lines, counts, i, last)
+                   for view in _views(text)):
+                return i
+            continue
+        paragraph = lines[i:last + 1]
+        texts = {" ".join(each.text for each in paragraph),
+                 " ".join(each.shown for each in paragraph)}
         under = lines[last + 1].text if last + 1 < len(lines) else ""
-        if ((last > first and any(map(_owner_heading, texts)))
+        if ((last > i and any(map(_owner_heading, texts)))
                 or (_UNDERLINE_RE.fullmatch(under)
                     and any(_names_owner_feedback(view) for text in texts for view in _views(text)))):
-            found.append(first)
-            break
-    return min(found, default=None)
+            return i
+    return None
 
 
 def _section_text(raws: List[str]) -> str:
