@@ -31,6 +31,7 @@ test channel); not part of CI.
 | TC-INS-012 | `test_failed_collection_keeps_findings_active` | A failed read does not mark existing findings resolved |
 | TC-INS-013 | `test_one_repo_failure_reports_and_continues` | One repository failing yields a "data read failed" line; the others proceed |
 | TC-INS-014 | `test_tick_completed_after_the_run_clock_is_fresh` | A tick that completes after the run read its clock, before it read the log, is today's; a complete line later than the log's last write is still a day old |
+| TC-INS-015 | `test_ci_ignores_pull_request_runs` | A run that a pull request triggered (`pull_request`, `pull_request_target`, `pull_request_review`) neither reports a CI failure on `main` nor clears one, whatever its workflow is named |
 
 ## Messages and issues
 
@@ -64,3 +65,8 @@ test channel); not part of CI.
 | TC-INS-043 | `test_unreviewed_issue_closed_and_detached` | A proposal with no passing review marker is closed as not planned, with a comment, and its finding is unbound |
 | TC-INS-044 | `test_review_waiting_rules`, `test_review_waiting_edit_after_the_failure_ends_the_wait`, `test_failed_draft_waits_with_same_evidence`, `test_new_advisory_retries_next_day`, `test_waiting_suggestion_not_proposed` | After a failed review the same evidence waits 7 days; a new advisory ID or an edited issue body ends the wait on the next day; a waiting finding opens no session (a waiting weekly suggestion still shows in the message) |
 | TC-INS-045 | `test_cap_counts_create_sessions`, `test_cap_exhausted_defers_all_creates_but_not_updates` | The daily limit counts only new-proposal sessions, taken before the session starts; updates and re-reviews do not use a slot |
+| TC-INS-046 | `test_public_ci_key_with_private_name_writes_nothing` | In a public repository, a CI key whose workflow name holds a private project's name is refused before the session: no token, no session, no daily slot and nothing on GitHub; one failed attempt, the content-check note, and the finding is reported |
+| TC-INS-047 | `test_ci_key_with_comment_delimiter_writes_nothing` | A key that could end its HTML comment (`-->`) is refused the same way, in a private repository too |
+| TC-INS-048 | `test_key_refusal_refuses_what_breaks_the_key_line` | A key with a control character (newline included), a line separator, `--`, `<` or `>`, surrounding spaces or the `inspector-key` marker is refused |
+| TC-INS-049 | `test_key_refusal_accepts_the_keys_the_inspector_makes` | CI, CVE and suggestion keys, with spaces, `&`, parentheses or Chinese text, pass in a public repository |
+| TC-INS-050 | `test_key_refusal_applies_the_checks_of_every_posted_text` | The key gets `check_post`'s checks: deny patterns in a public repository only, registered secrets and token shapes, with no token in the reason |

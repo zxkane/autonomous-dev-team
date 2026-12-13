@@ -68,6 +68,36 @@ class SessionSetupTests(JobCase):
                 n, shlex.quote(proposal_flow.TEAM_SCRIPT), shlex.quote(panel), n), prompt)
 
 
+class KeyTests(unittest.TestCase):
+    """What may go into an issue's key line."""
+
+    def refusal(self, key, public=False):
+        return proposal_flow.key_refusal(key, repo="example-org/one", public=public,
+                                         deny_patterns=["secret-word"], secrets=["s3cr3t-value"])
+
+    def test_key_refusal_accepts_the_keys_the_inspector_makes(self):
+        for key in ("ci:example-org/one:CI", "ci:example-org/one:Build & test (arm64)",
+                    "cveissue:example-org/one", "suggestion:example-org/one:retry-slack",
+                    "ci:example-org/one:构建 测试"):
+            with self.subTest(key=key):
+                self.assertIsNone(self.refusal(key, public=True))
+
+    def test_key_refusal_refuses_what_breaks_the_key_line(self):
+        for key in ("ci:o/r:x --> shown <!-- y", "ci:o/r:a\nb", "ci:o/r:a\rb", "ci:o/r:a\tb",
+                    "ci:o/r:a\x00b", "ci:o/r:a\x85b", "ci:o/r:a\u2028b", "ci:o/r:x --y",
+                    "ci:o/r:<b>", "ci:o/r:a>b", "ci:o/r:x ", " ci:o/r:x", "ci:o/r:inspector-key"):
+            with self.subTest(key=key):
+                self.assertIsNotNone(self.refusal(key))
+
+    def test_key_refusal_applies_the_checks_of_every_posted_text(self):
+        self.assertIsNone(self.refusal("ci:o/r:secret-word"))  # a private repo
+        self.assertIsNotNone(self.refusal("ci:o/r:secret-word", public=True))
+        self.assertIsNotNone(self.refusal("ci:o/r:s3cr3t-value"))
+        reason = self.refusal("ci:o/r:x ghs_" + "Z9y8X7w6" * 5)
+        self.assertIsNotNone(reason)
+        self.assertNotIn("Z9y8X7w6", reason)
+
+
 class ReviewCommandTests(unittest.TestCase):
     def test_review_commands_quote_their_paths(self):
         one, two = proposal_flow.review_commands("/work/a dir/panel-0.json")

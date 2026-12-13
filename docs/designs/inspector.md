@@ -23,7 +23,8 @@ acts on the reply.
 
 In scope:
 
-- Daily checks: failing workflows on `main`, `stalled` issues,
+- Daily checks: failing workflows on `main` (runs triggered by pull requests
+  are ignored), `stalled` issues,
   pipeline-state issues with no activity for a while, whether the dispatcher
   is ticking, high/critical vulnerabilities.
 - Weekly analysis over a 7-day window, plus at most three suggestions.
@@ -71,7 +72,11 @@ Checks per project:
 1. CI: the latest run of each workflow on `main` that is still
    failing. Workflow runs are retained for only a few days, so the finding key
    uses the workflow name, never a run id; otherwise the first failing run of a
-   streak changes as old runs expire and the finding is re-sent.
+   streak changes as old runs expire and the finding is re-sent. Runs that a
+   pull request triggered (`pull_request`, `pull_request_target` and the other
+   `pull_request` events) are ignored: they check the pull request, whose
+   author, a fork's included, chooses what runs, and they are not the health
+   of `main`.
 2. Pipeline issues: any issue labelled `stalled`, and any issue in an
    in-flight state label (`in-progress`, `pending-review`, `reviewing`,
    `pending-dev`) with no activity for the idle threshold. The last pipeline
@@ -121,7 +126,9 @@ Findings and weekly suggestions that need a code change share one flow.
 2. A restricted, read-only model session drafts the issue locally (title and
    body files in its work directory). It cannot write to GitHub. The inspector
    program adds the `<!-- inspector-key: ... -->` line to the body for
-   de-duplication.
+   de-duplication. It checks the key before the session starts, as it checks
+   every text it posts, and refuses a key that could end the comment or would
+   not read back.
 3. The same session reviews the draft before anything is filed: an engineering
    plan review (plan-eng-review) plus an llm-team panel, in at most two rounds.
    Only after the review passes does the inspector program create the issue

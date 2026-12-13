@@ -23,10 +23,11 @@ import re
 import shlex
 import shutil
 import tempfile
-from typing import Dict, List, Optional, Set, Tuple
+import unicodedata
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import guard, messages, osv, proposals, review, session
-from .github import GhError, GitHub
+from . import guard, messages, osv, proposals, review, session, slack
+from .github import MARKER_RE, GhError, GitHub
 from .jobs import error_text, write_json
 from .messages import Item
 from .model import Finding
@@ -120,6 +121,33 @@ def private_patterns(cfg) -> List[str]:
             if pattern and pattern not in out:
                 out.append(pattern)
     return out
+
+
+def key_refusal(key: str, *, repo: str, public: bool, deny_patterns: List[str],
+                secrets: Sequence[str] = ()) -> Optional[str]:
+    """Why `key` must not go into an issue's key line, or None.
+
+    A key is made from outside data (a CI key holds the workflow's name), and
+    the program adds the key line after the draft's texts were checked. So
+    the key gets the checks of every posted text (check_post: private details
+    in a public repo, tokens, markers; the key, not its line, or the line's
+    own marker would be refused), and its line must read back as exactly this
+    key: no control character, no "--", "<" or ">" (they could end the HTML
+    comment and show the rest as text), and one line, for strip_key, from
+    which MARKER_RE reads the whole key."""
+    reason = guard.check_post("the key", key, repo=repo, public=public,
+                              deny_patterns=deny_patterns, secrets=secrets)
+    if reason:
+        return reason
+    if any(unicodedata.category(ch) == "Cc" for ch in key):
+        return "the key contains a control character"
+    for part in ("--", "<", ">"):
+        if part in key:
+            return "the key contains %r" % part
+    line = review.key_line(key)
+    if line.splitlines() != [line] or MARKER_RE.findall(line) != [key]:
+        return "the key does not read back from its key line"
+    return None
 
 
 def _write_snapshot(workdir: str, snapshot: Tuple[str, str]) -> None:
@@ -282,6 +310,18 @@ class ProposalRunner:
             if snapshot is None:
                 return
         public = action.repo in self.public_repos()
+        refused = key_refusal(action.key, repo=action.repo, public=public,
+                              deny_patterns=private_patterns(cfg),
+                              secrets=slack.registered_secrets())
+        if refused:
+            # The key goes into the prompt, input.json and the issue's key
+            # line: refuse it before a token, a slot or a session is spent.
+            logger.warning("%s %r: %s; no session, nothing written", action.kind, action.key,
+                           refused)
+            held = self._failed(action, "check", self._fallback_title(action, snapshot))
+            if action.kind in ("create", "update") and not held:
+                out.acted.extend(action.findings)
+            return
         workdir = os.path.join(self.work, "session-%d" % index)
         os.makedirs(workdir, mode=0o700, exist_ok=True)
         guard_path = os.path.join(self.work, "guard-%d.json" % index)
@@ -446,6 +486,9 @@ class ProposalRunner:
             out.root_notes[action.key] = messages.stuck_at(title, stage)
             code = "review-cve" if cve else "review"
         elif action.kind == "update":
+            # plan_actions makes update actions only for CVE keys (a new
+            # advisory folded into the repo's open CVE proposal), so the CVE
+            # note fits every update.
             out.states[action.key] = "unchanged"
             code = "review-cve"
         else:

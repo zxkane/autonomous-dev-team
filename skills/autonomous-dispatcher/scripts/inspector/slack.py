@@ -22,6 +22,11 @@ def register_secret(value) -> None:
         _SECRETS.add(value)
 
 
+def registered_secrets() -> "tuple[str, ...]":
+    """Every value register_secret was given (the Slack token, minted App tokens)."""
+    return tuple(_SECRETS)
+
+
 def redact(text: str) -> str:
     for secret in sorted(_SECRETS, key=len, reverse=True):
         text = text.replace(secret, "***")

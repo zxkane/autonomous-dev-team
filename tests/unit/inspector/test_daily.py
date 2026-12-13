@@ -8,7 +8,7 @@ import os
 import unittest
 from unittest import mock
 
-from inspector import cli, daily, proposal_flow, proposals, session, slack
+from inspector import cli, daily, messages, proposal_flow, proposals, session, slack
 from inspector.model import Finding, Limits
 from inspector.runner import Deps, Result
 from inspector.state import Record, State, StateStore
@@ -837,6 +837,44 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.notes(out), ["「%s」没建：内容检查没过（可能含私有项目名或凭据），没有写入"
                                            % CI_TITLE])
         self.assertEqual(self.state().attempts, {"ci:%s:CI" % BETA: 1})
+
+    def _refused_before_the_session(self, out, key, title):
+        """A refused key: no token, no session, no slot and nothing on GitHub;
+        one failed attempt, the check's note, and the finding is reported."""
+        self.assertEqual(self.world.count("bash"), 0)
+        self.assertEqual(self.world.count("cc"), 0)
+        self.assertEqual(self.world.github_writes(), [])
+        self.assertEqual(out.states, {key: "create-retry"})
+        self.assertEqual(self.notes(out),
+                         [messages.review_note(title, created=True, code="check")])
+        self.assertEqual([f.key for f in out.acted], [key])
+        state = self.state()
+        self.assertEqual(state.attempts, {key: 1})
+        self.assertEqual(state.created_today(NOW, "UTC"), 0)
+        self.assertIsNone(state.findings[key].issue)
+
+    def test_public_ci_key_with_private_name_writes_nothing(self):
+        # beta is public, and its failing workflow is named after the private
+        # alpha: a draft that leaves the name out would still publish it in
+        # its key line
+        self.world.runs[BETA] = [ci_run(BETA, "Deploy alpha")]
+        self.world.on_session = drafts_issue()
+        with self.assertLogs("inspector.proposal_flow", "WARNING") as logs:
+            out = self.run_outcome()
+        self.assertIn("the key matches the private-detail pattern", "\n".join(logs.output))
+        self._refused_before_the_session(out, "ci:%s:Deploy alpha" % BETA,
+                                         "CI failing on main: Deploy alpha")
+
+    def test_ci_key_with_comment_delimiter_writes_nothing(self):
+        # alpha is private, so no pattern applies; a name that ends the HTML
+        # comment would still show the rest of the key line and change the key
+        # GitHub reads back
+        name = "CI --> shown <!-- x"
+        self.world.runs[ALPHA] = [ci_run(ALPHA, name)]
+        self.world.on_session = drafts_issue()
+        out = self.run_outcome()
+        self._refused_before_the_session(out, "ci:%s:%s" % (ALPHA, name),
+                                         "CI failing on main: " + name)
 
     def test_comment_failure_closes_new_issue(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
