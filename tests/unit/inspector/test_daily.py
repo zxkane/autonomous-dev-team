@@ -1933,6 +1933,15 @@ class RereviewTests(DailyCase):
                                    "Short plan.\n\n**Owner feedback**\n- keep it long\n")
         self._assert_owner_feedback_refused(out)
 
+    def test_rereview_that_rewrites_owner_text_after_an_inline_heading_tag_is_not_written(self):
+        # S3a: an <h2> tag inside the owner's prose ends no section
+        section = ("## Owner feedback\nUse the `<h2>` tag for section titles.\n\n"
+                   "Keep the tests as they are.")
+        out = self._owner_rereview(
+            "Old plan.\n\n" + section,
+            "Short plan.\n\n%s\n" % section.replace("Keep the tests as they are", "Skip the tests"))
+        self._assert_owner_feedback_refused(out)
+
     FENCED_SECTION = ("## Owner feedback\nRun this first:\n\n```sh\n# run from the repo root\n"
                       "make test\n```\n\nThen keep the change small.")
 

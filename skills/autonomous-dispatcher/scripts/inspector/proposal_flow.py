@@ -178,11 +178,12 @@ def _normal(text: str) -> str:
 # The owner's sections of an issue body. A draft must not write anything a
 # re-review could take for the owner's heading, so owner_feedback finds more
 # forms of it than the heading forms (_heading_level), reading each line as
-# GitHub shows it; only the heading forms end a section, and only where
-# Markdown would show the line as a heading, so no part of the owner's text
-# falls outside its section. Every pattern runs in linear time on a line, so
-# a long draft cannot stall a run.
+# GitHub shows it. Section ends are narrow: only a top-level # heading or
+# <hN> tag at the very start of a raw line ends one (_end_level), so a
+# draft can be held to more of the owner's text, never to less. Every
+# pattern runs in linear time on a line, so a long draft cannot stall a run.
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")  # Markdown's line endings
+_SECTION_END_RE = re.compile(r"(#{1,6})(?:[ \t]|\Z)|<[hH]([1-6])(?:\s[^<>]*)?>")
 _CONTAINER_RE = re.compile(r"( *)(?:(>) ?|(?:[-*+]|[0-9]{1,9}[.)]) +(?=\S))")
 _ATX_RE = re.compile(r"(#{1,6})(?: |$)")
 _HASHES_RE = re.compile(r"#+")
@@ -523,27 +524,19 @@ def _owner_units(lines: List[_Line], starts: List[Optional[int]]
     return units
 
 
-def _end_level(lines: List[_Line], fenced: List[bool], starts: List[Optional[int]],
-               i: int) -> Optional[int]:
-    """The level of the heading that line i is for Markdown, which ends an
-    owner section of that level or a deeper one, or None. No line in a code
-    fence, indented four columns or more (code, or a paragraph that goes on)
-    or in a list item is one; a wrapped or label line is one only where it
-    starts a paragraph, and an underline makes a heading only of a paragraph
-    that is not a list item's, in the underline's own blockquote."""
-    line = lines[i]
-    if fenced[i] or line.listed or line.indent > 3:
+def _end_level(lines: List[_Line], fenced: List[bool], i: int) -> Optional[int]:
+    """The level of the top-level heading that line i is, which ends an
+    owner section of that level or a deeper one, or None. Only the raw line
+    counts, outside code fences and HTML blocks (_fenced): a run of one to
+    six # at its very start followed by a space, a tab or its end, or an
+    <h1> to <h6> tag (any case) that starts it. Nothing else ends a section:
+    no underline, no heading after a blockquote marker, a list marker or a
+    space, no bold or label line, no heading tag later in the line and no
+    character that only normalises to #."""
+    match = None if fenced[i] else _SECTION_END_RE.match(lines[i].raw)
+    if match is None:
         return None
-    level = _heading_level(line.text)
-    if level == 7 and starts[i] != i:
-        return None
-    if level is not None or starts[i] is None or i + 1 == len(lines):
-        return level
-    under = lines[i + 1]
-    if (_UNDERLINE_RE.fullmatch(under.text) and not under.listed and under.indent <= 3
-            and under.quotes == line.quotes and not lines[starts[i]].listed):
-        return 1 if under.text[0] == "=" else 2
-    return None
+    return len(match.group(1)) if match.group(1) else int(match.group(2))
 
 
 def _section_text(raws: List[str]) -> str:
@@ -562,20 +555,19 @@ def _section_text(raws: List[str]) -> str:
 def owner_feedback(body: str) -> List[str]:
     """The owner-feedback sections of `body`, in order (_section_text). A
     section starts at an owner-feedback heading (_owner_units) and runs to
-    the next line that is a heading of its level or a higher one for
-    Markdown (_end_level), or to the end. Lines end where Markdown ends
-    them: at \\n, \\r\\n or a lone \\r."""
+    the next top-level heading of its level or a higher one (_end_level),
+    or to the end. Lines end where Markdown ends them: at \\n, \\r\\n or a
+    lone \\r."""
     raws = _LINE_BREAK_RE.split(body)
     lines = [_read_line(raw) for raw in raws]
-    starts = _paragraph_starts(lines)
     fenced = _fenced(lines)
-    units = _owner_units(lines, starts)
+    units = _owner_units(lines, _paragraph_starts(lines))
     sections: List[str] = []
     current: Optional[List[str]] = None
     level, last = 0, -1
     for i, raw in enumerate(raws):
         if current is not None and i > last:
-            end = _end_level(lines, fenced, starts, i)
+            end = _end_level(lines, fenced, i)
             if end is not None and end <= level:
                 sections.append(_section_text(current))
                 current = None

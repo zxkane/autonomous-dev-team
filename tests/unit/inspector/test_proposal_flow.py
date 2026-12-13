@@ -327,17 +327,63 @@ class OwnerFeedbackTests(unittest.TestCase):
 
     def test_owner_feedback_sections_of_other_heading_forms(self):
         # an underlined heading has level 1 or 2, an HTML one its tag's level,
-        # and a bold or label line level 7, so any heading ends its section;
-        # a bold line that goes on a list item's paragraph is no heading, and
-        # an HTML bold line is no heading form
+        # and a bold or label line level 7; each section runs to the next #
+        # heading or <hN> tag at the start of a line of its level or a higher
+        # one (S3a), so an underline, a bold line or an HTML bold line ends none
         body = ("Plan.\n\nOwner feedback\n---\n- one\n### Details\n- two\n\nNext\n===\n- three\n\n"
+                "## Next\n- after\n\n"
                 "**Owner feedback**\n- four\n**Note**\n\n<b>Aside</b>\n- more\n\n"
-                "**Plan**\n- five\n\n"
-                "<h3>Owner feedback</h3>\n- six\n#### Deeper\n- seven\n### Last\n- eight\n")
+                "**Plan**\n- five\n\n###### Plan\n- after\n\n"
+                "<h3>Owner feedback</h3>\n- six\n#### Deeper\n- seven\n"
+                "<H3 class=\"x\">Last</H3>\n- eight\n")
         self.assertEqual(proposal_flow.owner_feedback(body), [
-            "Owner feedback\n---\n- one\n### Details\n- two",
-            "**Owner feedback**\n- four\n**Note**\n\n<b>Aside</b>\n- more",
+            "Owner feedback\n---\n- one\n### Details\n- two\n\nNext\n===\n- three",
+            "**Owner feedback**\n- four\n**Note**\n\n<b>Aside</b>\n- more\n\n**Plan**\n- five",
             "<h3>Owner feedback</h3>\n- six\n#### Deeper\n- seven"])
+
+    # S3a: a section ends only at a run of # or an <hN> tag at the very start
+    # of a line, in the raw text; a re-review that rewrites the owner's text
+    # after any of these lines changes the owner's section
+    NO_SECTION_END = (
+        ("an HTML heading tag in code", "Use the `<h2>` tag for section titles."),
+        ("an HTML heading tag in prose", "Titles stay in <h1> as now."),
+        ("a rule under a paragraph", "Keep it short.\n---"),
+        ("an = underline under a paragraph", "Keep it short.\n==="),
+        ("a quoted heading", "> ## Plan"),
+        ("fullwidth number signs", "\N{FULLWIDTH NUMBER SIGN}\N{FULLWIDTH NUMBER SIGN} "
+                                   "\N{CJK UNIFIED IDEOGRAPH-53E6}\N{CJK UNIFIED IDEOGRAPH-5916}"),
+        ("a no-break space after the #s", "##\N{NO-BREAK SPACE}Plan"),
+        ("an indented heading", "  ## Indented"),
+    )
+
+    def _rereview_refusal(self, section, line, kept):
+        """owner_feedback_refusal for a re-review of an issue whose owner
+        section (from `section`) holds `line` and then owner text, by a draft
+        that rewrites that text, or keeps it when `kept`."""
+        issue = "Old plan.\n\n%s\n- keep it short\n\n%s\n\nKeep the tests as they are.\n" % (
+            section, line)
+        draft = issue.replace("Old plan", "Short plan")
+        if not kept:
+            draft = draft.replace("Keep the tests as they are", "Skip the tests")
+        return proposal_flow.owner_feedback_refusal("rereview", draft, issue)
+
+    def test_rereview_that_rewrites_owner_text_after_a_line_that_ends_no_section_is_refused(self):
+        for name, line in self.NO_SECTION_END:
+            with self.subTest(form=name):
+                self.assertIsNotNone(self._rereview_refusal("## Owner feedback", line, False))
+        for name, line in (("a bold line", "**Also:**"), ("a label line", "Also:")):
+            with self.subTest(form=name + " in a bold-form section"):
+                self.assertIsNotNone(self._rereview_refusal("**Owner feedback**", line, False))
+
+    def test_rereview_may_rewrite_text_after_a_top_level_heading(self):
+        # a guard: `## Next` and `<h2>Next</h2>` at the start of a line end
+        # the section, and a draft that keeps the whole section is written
+        for name, line in (("an ATX heading", "## Next"), ("an HTML heading", "<h2>Next</h2>")):
+            with self.subTest(form=name):
+                self.assertIsNone(self._rereview_refusal("## Owner feedback", line, False))
+        for name, line in self.NO_SECTION_END:
+            with self.subTest(form=name + ", kept"):
+                self.assertIsNone(self._rereview_refusal("## Owner feedback", line, True))
 
     def test_owner_feedback_section_runs_through_code(self):
         # R1: a `#` line in a fenced or an indented code block, an HTML <pre>

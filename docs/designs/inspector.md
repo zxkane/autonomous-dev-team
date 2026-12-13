@@ -236,9 +236,12 @@ that bypasses review; the owner can add the label on GitHub directly.
   escapes decoded, a comment's words counted) and after Unicode
   normalisation, and a letter of another script counts as a possible
   look-alike of any letter, so a heading-like line in another script with a
-  long enough run of letters counts too. A section runs to the next heading
-  of its level or a higher one outside code blocks, and is compared apart
-  from trailing spaces and runs of blank lines.
+  long enough run of letters counts too. A section runs to the next `#`
+  heading or `<h1>` to `<h6>` tag at the very start of a raw line, of its
+  level or a higher one and outside code blocks; no other line ends it (no
+  underline, quoted, indented or normalised heading, bold or label line), so
+  a draft can be held to more of the owner's text, never to less. It is
+  compared apart from trailing spaces and runs of blank lines.
 - The session's GitHub token is minted per repository with only `issues: read`
   and `metadata: read`. The inspector program mints a separate token with
   `issues: write` for each write it makes, after the session has ended.
