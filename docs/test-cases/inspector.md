@@ -30,6 +30,7 @@ test channel); not part of CI.
 | TC-INS-011 | `test_tick_freshness_uses_mtime_and_wraps_midnight` | Tick freshness uses file mtime and handles a midnight wrap |
 | TC-INS-012 | `test_failed_collection_keeps_findings_active` | A failed read does not mark existing findings resolved |
 | TC-INS-013 | `test_one_repo_failure_reports_and_continues` | One repository failing yields a "data read failed" line; the others proceed |
+| TC-INS-014 | `test_tick_completed_after_the_run_clock_is_fresh` | A tick that completes after the run read its clock, before it read the log, is today's; a complete line later than the log's last write is still a day old |
 
 ## Messages and issues
 

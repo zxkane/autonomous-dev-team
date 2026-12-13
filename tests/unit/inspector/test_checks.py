@@ -128,6 +128,25 @@ class DispatcherTests(unittest.TestCase):
         got = self.run_checks(at(8, 50), at(8, 49), tail)
         self.assertEqual(got["dispatcher:demo:tick_stale"].detail, "110")
 
+    def test_tick_completed_after_the_run_clock_is_fresh(self):
+        # The run reads its clock before it reads the log. A tick that completes
+        # in between carries a time of day after "now"; it is today's, not a day old.
+        now = datetime.datetime(2026, 12, 11, 2, 49, 51, tzinfo=UTC)
+        mtime = datetime.datetime(2026, 12, 11, 2, 50, 7, tzinfo=UTC)
+        tail = ("[dispatcher-tick] 02:45:07 Tick complete. Dispatched: <none>\n"
+                "[dispatcher-tick] 02:50:07 Tick complete. Dispatched: <none>\n")
+        self.assertNotIn("dispatcher:demo:tick_stale", self.run_checks(now, mtime, tail))
+
+    def test_complete_line_later_than_the_log_mtime_is_a_day_old(self):
+        # Ticks still write the log but stopped completing: the last complete
+        # line is yesterday's even when the log was written after "now".
+        now = datetime.datetime(2026, 12, 11, 2, 49, 51, tzinfo=UTC)
+        mtime = datetime.datetime(2026, 12, 11, 2, 50, 7, tzinfo=UTC)
+        tail = ("[dispatcher-tick] 02:55:00 Tick complete. Dispatched: <none>\n"
+                "[dispatcher-tick] 02:50:03 Step 0: scanning for terminal-label residue...\n")
+        got = self.run_checks(now, mtime, tail)
+        self.assertEqual(got["dispatcher:demo:tick_stale"].detail, "1434")
+
     def test_missing_tick_log(self):
         found = checks.dispatcher_findings(PROJECT, self.CRON, None, None, at(9, 0), 15)
         self.assertEqual([f.key for f in found], ["dispatcher:demo:tick_stale"])

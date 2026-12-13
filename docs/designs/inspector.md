@@ -79,8 +79,9 @@ Checks per project:
 3. Dispatcher: the cron line is installed, the tick log shows a completed tick
    within the freshness window, and the recent log has no errors. Tick log
    lines carry a time of day but no date, so freshness uses the file's
-   modification time and treats a `Tick complete` time later than "now" as
-   belonging to the previous day.
+   modification time and treats a `Tick complete` time later than both "now"
+   and that modification time as belonging to the previous day. The run reads
+   its clock before the log, so a tick that completes in between is today's.
 4. Vulnerabilities: `main` is downloaded as a tarball into a
    scratch directory and scanned with a version-pinned, checksum-verified
    OSV-Scanner. The local checkout is never scanned or modified.
