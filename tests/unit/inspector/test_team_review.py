@@ -37,7 +37,7 @@ class TeamReviewTests(unittest.TestCase):
         os.mkdir(self.work)
         self.cfg_path = os.path.join(self.work, "panel-config.json")
         review.write_panel_config(self.cfg_path, review.PanelConfig(
-            self.work, "/s/llm_team.sh", "inspector", 900, 3, "o/r", "create"))
+            self.work, "/s/llm_team.sh", "/s/team.yaml", "inspector", 900, 3, "o/r", "create"))
 
     def call(self, argv, runner=None):
         out, err = io.StringIO(), io.StringIO()

@@ -65,6 +65,7 @@ class Watchdog:
 class ReviewCfg:
     """The llm-team panel that reviews a draft before it reaches GitHub."""
     llm_team: str = ""
+    team_config: str = ""
     team: str = "inspector"
     min_responders: int = 3
     timeout_seconds: int = 900
@@ -119,6 +120,7 @@ class Config:
             need("trusted_authors", self.trusted_authors)
             need("pipeline_repo.repo", self.pipeline_repo.repo)
             need("review.llm_team", self.review.llm_team)
+            need("review.team_config", self.review.team_config)
             if job == "daily":
                 need("osv_binary", self.osv_binary)
         if missing:
@@ -232,7 +234,7 @@ def load_config(path: str) -> Config:
     # A path on the remote host: never expanded with the local home.
     if watchdog.last_success_path and not watchdog.last_success_path.startswith("/"):
         raise ConfigError("watchdog.last_success_path must be an absolute path")
-    review = _fields(ReviewCfg, _obj(data, "review"), "review", path_fields=("llm_team",))
+    review = _fields(ReviewCfg, _obj(data, "review"), "review", path_fields=("llm_team", "team_config"))
     for key in ("min_responders", "timeout_seconds"):
         if getattr(review, key) < 1:
             raise ConfigError("review.%s must be at least 1" % key)

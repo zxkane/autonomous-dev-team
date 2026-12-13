@@ -169,7 +169,8 @@ class PanelFileTests(WorkCase):
             review.read_panel(path)
 
     def test_panel_config_exact_keys_and_mode(self):
-        cfg = review.PanelConfig(self.work, "/s/llm_team.sh", "inspector", 900, 3, "o/r", "create")
+        cfg = review.PanelConfig(self.work, "/s/llm_team.sh", "/s/team.yaml", "inspector", 900, 3,
+                                 "o/r", "create")
         path = os.path.join(self.work, "cfg.json")
         review.write_panel_config(path, cfg)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
@@ -177,7 +178,8 @@ class PanelFileTests(WorkCase):
         with open(path) as fh:
             data = json.load(fh)
         for bad in (dict(data, extra=1), {k: v for k, v in data.items() if k != "repo"},
-                    dict(data, timeout_seconds="900")):
+                    {k: v for k, v in data.items() if k != "team_config"},
+                    dict(data, team_config=5), dict(data, timeout_seconds="900")):
             write(path, json.dumps(bad))
             with self.assertRaises(ValueError):
                 review.load_panel_config(path)
@@ -197,7 +199,8 @@ class WritingRunner(Runner):
 
 class RunPanelTests(WorkCase):
     def cfg(self):
-        return review.PanelConfig(self.work, "/s/llm_team.sh", "inspector", 900, 3, "o/r", "create")
+        return review.PanelConfig(self.work, "/s/llm_team.sh", "/s/team.yaml", "inspector", 900, 3,
+                                  "o/r", "create")
 
     def test_run_panel_command_env_and_prompt(self):
         self.draft("My title", "My body")
@@ -209,7 +212,8 @@ class RunPanelTests(WorkCase):
         rd = review.round_dir(self.work, 1)
         call = runner.calls[0]
         self.assertEqual(call["argv"], ["bash", "/s/llm_team.sh", "--prompt", rd + "/prompt.md",
-                                        "--out", rd + "/panel", "--mode", "inspector"])
+                                        "--out", rd + "/panel", "--mode", "inspector",
+                                        "--config", "/s/team.yaml"])
         self.assertEqual(call["timeout"], 900)
         self.assertFalse("GH_TOKEN" in call["env"] or "GITHUB_TOKEN" in call["env"],
                          "the panel env must not carry a GitHub token")

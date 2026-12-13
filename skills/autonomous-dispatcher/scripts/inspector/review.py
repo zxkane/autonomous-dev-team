@@ -209,6 +209,7 @@ def read_panel(path: str) -> Panel:
 class PanelConfig:
     workdir: str
     llm_team: str
+    team_config: str
     team: str
     timeout_seconds: int
     min_responders: int
@@ -216,8 +217,8 @@ class PanelConfig:
     action: str
 
 
-_CONFIG_TYPES = {"workdir": str, "llm_team": str, "team": str, "timeout_seconds": int,
-                 "min_responders": int, "repo": str, "action": str}
+_CONFIG_TYPES = {"workdir": str, "llm_team": str, "team_config": str, "team": str,
+                 "timeout_seconds": int, "min_responders": int, "repo": str, "action": str}
 
 
 def write_panel_config(path: str, cfg: PanelConfig) -> None:
@@ -323,7 +324,7 @@ def run_panel(runner, cfg: PanelConfig, round_no: int, *, nonce: str) -> Panel:
                               title=draft.title, body=draft.body, nonce=nonce))
     env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
     result = runner.run(["bash", cfg.llm_team, "--prompt", prompt_path, "--out", out_dir,
-                         "--mode", cfg.team], timeout=cfg.timeout_seconds, env=env)
+                         "--mode", cfg.team, "--config", cfg.team_config], timeout=cfg.timeout_seconds, env=env)
     with open(os.path.join(rd, "llm-team.log"), "w", encoding="utf-8") as fh:
         fh.write("exit %d\n--- stdout ---\n%s\n--- stderr ---\n%s\n"
                  % (result.returncode, result.stdout, result.stderr))

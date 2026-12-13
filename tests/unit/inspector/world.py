@@ -318,7 +318,7 @@ class JobCase(unittest.TestCase):
             trusted_authors=["example-owner"], deny_patterns=["secret-word"],
             extra_write_dirs=[], limits=Limits(lock_wait_seconds=1),
             pipeline_repo=PipelineRepo(repo=PIPELINE, public=True), projects=projects,
-            host=Host(), watchdog=Watchdog(), review=ReviewCfg(llm_team="/s/llm_team.sh"))
+            host=Host(), watchdog=Watchdog(), review=ReviewCfg(llm_team="/s/llm_team.sh", team_config="/s/team.yaml"))
         base.update(over)
         return Config(**base)
 

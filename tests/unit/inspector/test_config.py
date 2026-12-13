@@ -64,6 +64,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.review.min_responders, 3)
         self.assertEqual(cfg.review.timeout_seconds, 900)
         self.assertEqual(cfg.review.llm_team, "")
+        self.assertEqual(cfg.review.team_config, "")
 
     def test_review_section_validated(self):
         data = _example()
@@ -96,6 +97,24 @@ class ConfigTests(unittest.TestCase):
         cfg = config.load_config(self._write(data))
         self.assertEqual(cfg.review.llm_team, os.path.expanduser("~/x"))
         self.assertFalse(cfg.review.llm_team.startswith("~"))
+
+    def test_review_team_config_required_for_daily_and_weekly(self):
+        data = _example()
+        data["review"]["team_config"] = ""
+        cfg = config.load_config(self._write(data))
+        for job in ("daily", "weekly"):
+            with self.subTest(job=job):
+                with self.assertRaises(config.ConfigError) as ctx:
+                    cfg.require(job)
+                self.assertIn("review.team_config", str(ctx.exception))
+        cfg.require("watchdog")
+
+    def test_review_team_config_path_expanded(self):
+        data = _example()
+        data["review"]["team_config"] = "~/t.yaml"
+        cfg = config.load_config(self._write(data))
+        self.assertEqual(cfg.review.team_config, os.path.expanduser("~/t.yaml"))
+        self.assertFalse(cfg.review.team_config.startswith("~"))
 
     def test_unknown_top_level_key_rejected(self):
         data = _example()
