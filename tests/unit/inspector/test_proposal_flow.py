@@ -629,6 +629,41 @@ class OwnerFeedbackTests(unittest.TestCase):
                 body = "Intro line.\n\n%s\n%s\n\nPlease do it.\n" % (self.NAMES_IN_PROSE, line)
                 self.assertIsNotNone(refusal("create", body, None))
 
+    # S5n: a list item's content starts further right, so an underline or a
+    # thematic break a few spaces into it, more than three from the start
+    # of the line, still ends the item's paragraph on GitHub
+    ITEM_UNDERLINES = (
+        ("- and four spaces", "- %s\n    ---"),
+        ("1. and six spaces", "1. %s\n      ==="),
+        ("10. and five spaces", "10. %s\n     ---"),
+        ("- - and six spaces", "- - %s\n      ---"),
+        ("- and five spaces", "- %s\n     ---"),
+    )
+
+    def test_create_refuses_prose_over_an_underline_inside_a_list_item(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, item in self.ITEM_UNDERLINES:
+            with self.subTest(form=name):
+                body = "Intro line.\n\n%s\n\nPlease do it.\n" % (item % self.NAMES_IN_PROSE)
+                self.assertIsNotNone(refusal("create", body, None))
+
+    def test_create_refuses_a_paragraph_after_a_break_inside_a_list_item(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, line in (("an underline", "    ---"),
+                           # a guard: the emphasis opener's window reads it too
+                           ("a thematic break", "    ***")):
+            with self.subTest(form=name):
+                body = ("Intro line.\n\n- Some earlier item text that runs past six words "
+                        "here.\n%s\nOwner\nfeedback\n\nPlease do it.\n" % line)
+                self.assertIsNotNone(refusal("create", body, None))
+
+    def test_create_refuses_a_lead_in_over_an_indented_line_of_dashes(self):
+        # a guard: at the top level GitHub joins the three lines into one
+        # paragraph, whose label lead-in names owner feedback
+        refusal = proposal_flow.owner_feedback_refusal
+        body = "Intro line.\n\nOwner\n    ---\nfeedback:%s\n\nPlease do it.\n" % self.APPROVE
+        self.assertIsNotNone(refusal("create", body, None))
+
     def test_create_allows_lines_whose_lead_in_names_no_owner_feedback(self):
         # a guard: S2's own list of lines that stay allowed
         refusal = proposal_flow.owner_feedback_refusal

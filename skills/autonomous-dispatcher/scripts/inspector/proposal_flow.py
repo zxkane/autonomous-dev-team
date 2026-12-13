@@ -238,6 +238,8 @@ class _Line:
     blank: bool  # True when only spaces and tabs follow its container prefixes as written
     rule: bool  # True when it is a thematic break as written (_breaks)
     underline: bool  # True when it is a setext underline as written (_breaks)
+    loose_rule: bool  # the same as `rule`, with any number of spaces before it
+    loose_underline: bool  # the same as `underline`, with any number of spaces before it
 
 
 def _flat(line: str) -> str:
@@ -273,9 +275,10 @@ def _containers(line: str) -> Tuple[str, int, bool]:
     return line[pos:].strip(), quotes, listed
 
 
-def _breaks(written: str) -> Tuple[bool, bool, bool]:
+def _breaks(written: str) -> Tuple[bool, bool, bool, bool, bool]:
     """Whether the line `written` (tabs expanded) is blank, a thematic break
-    and a setext underline, as GitHub reads them:
+    and a setext underline, as GitHub reads them outside a list item, and a
+    loose break and a loose underline:
     - blank: only spaces after its container prefixes (_prefixes);
     - a thematic break: three or more *, - or _ of one kind, with only
       spaces between and after them and at most three before them, after
@@ -283,7 +286,10 @@ def _breaks(written: str) -> Tuple[bool, bool, bool]:
       hold one; so `- - -` and `* * *` are breaks, not list markers;
     - an underline: a run of = or of - after its container prefixes, none of
       them a list marker, with at most three spaces before it and only
-      spaces after it.
+      spaces after it;
+    - a loose break or a loose underline: the same with any number of
+      spaces before it. A list item's content starts further right, so
+      `    ---` under `- text` is an underline inside the item.
     It reads the prefixes once and the line from its end once, so it runs
     in linear time."""
     bounds, listed = [0], False  # where each container prefix ends
@@ -294,9 +300,9 @@ def _breaks(written: str) -> Tuple[bool, bool, bool]:
         match = _CONTAINER_RE.match(written, match.end())
     rest = written[bounds[-1]:]
     marks = rest.strip(" ")
-    underline = (not listed and _UNDERLINE_RE.fullmatch(marks) is not None
-                 and len(rest) - len(rest.lstrip(" ")) <= 3)
-    rule = False
+    loose_underline = not listed and _UNDERLINE_RE.fullmatch(marks) is not None
+    underline = loose_underline and len(rest) - len(rest.lstrip(" ")) <= 3
+    rule = loose_rule = False
     if marks[-1:] in ("*", "-", "_"):
         # A break starts at the first prefix end in the tail of the line that
         # holds only that mark and spaces.
@@ -306,8 +312,9 @@ def _breaks(written: str) -> Tuple[bool, bool, bool]:
         at = next((bound for bound in bounds if bound >= start), None)
         if at is not None:
             tail = written[at:]
-            rule = len(tail) - len(tail.lstrip(" ")) <= 3 and tail.count(mark) >= 3
-    return not marks, rule, underline
+            loose_rule = tail.count(mark) >= 3
+            rule = loose_rule and len(tail) - len(tail.lstrip(" ")) <= 3
+    return not marks, rule, underline, loose_rule, loose_underline
 
 
 def _short_reference(match: "re.Match[str]") -> str:
@@ -331,13 +338,13 @@ def _read_line(raw: str) -> _Line:
     GitHub shows it for `shown`: its character references decoded first
     (_unescape, so &#101; is an e and &shy; a format character), then
     normalised with each backslash that escapes ASCII punctuation dropped.
-    Whether it is blank, a thematic break or an underline is read as
-    written, as on GitHub (_breaks): a line of format characters, Hangul
-    fillers or other spaces, whose `text` is empty, is not blank."""
+    Whether it is blank, a thematic break or an underline, strictly or
+    loosely, is read as written, as on GitHub (_breaks): a line of format
+    characters, Hangul fillers or other spaces, whose `text` is empty, is
+    not blank."""
     text, quotes, listed = _containers(_flat(raw))
     shown = _containers(_ESCAPE_RE.sub(r"\1", _flat(_unescape(raw))))[0]
-    blank, rule, underline = _breaks(raw.expandtabs(4))
-    return _Line(raw, text, shown, quotes, listed, blank, rule, underline)
+    return _Line(raw, text, shown, quotes, listed, *_breaks(raw.expandtabs(4)))
 
 
 def _east_asian(ch: str) -> bool:
@@ -673,16 +680,20 @@ def _ends(starts: List[Optional[int]]) -> Dict[int, int]:
 
 def _pieces(lines: List[_Line], starts: List[Optional[int]]) -> List[Optional[int]]:
     """The paragraphs of `starts` split at each line whose text is empty,
-    such as a line of invisible characters or no-break spaces: for each
-    line, the first line of its piece, or None for such a line and a line
-    in no paragraph. These are the paragraphs as read before such a line
-    continued one, and as a reader who takes it for a blank line reads
-    them."""
+    such as a line of invisible characters or no-break spaces, at each
+    loose break and at each loose underline at the blockquote depth of the
+    paragraph's first line (_breaks): for each line, the first line of its
+    piece, or None for such a line and a line in no paragraph. These are the
+    paragraphs as read before such a line continued one, as a reader who
+    takes it for a blank line reads them, and as GitHub reads them inside a
+    list item, whose content starts further right."""
     pieces: List[Optional[int]] = []
     for i, line in enumerate(lines):
-        if starts[i] is None or not line.text:
+        first = starts[i]
+        if (first is None or not line.text or line.loose_rule
+                or (line.loose_underline and line.quotes == lines[first].quotes)):
             pieces.append(None)
-        elif i and pieces[i - 1] is not None and starts[i - 1] == starts[i]:
+        elif i and pieces[i - 1] is not None and starts[i - 1] == first:
             pieces.append(pieces[i - 1])
         else:
             pieces.append(i)
@@ -693,14 +704,15 @@ def _paragraph_heading(lines: List[_Line], first: int, last: int) -> bool:
     """True when the lines `first` to `last`, as a paragraph, are an
     owner-feedback heading: read as one line (their line breaks as spaces)
     when there are several, or over an underline (the line after them a
-    setext underline at the blockquote depth of the first, _breaks), in
-    either reading."""
+    setext underline at the blockquote depth of the first, also a loose
+    one, as inside a list item, _breaks), in either reading."""
     paragraph = lines[first:last + 1]
     texts = {" ".join(each.text for each in paragraph),
              " ".join(each.shown for each in paragraph)}
     under = lines[last + 1] if last + 1 < len(lines) else None
     return bool((last > first and any(map(_owner_heading, texts)))
-                or (under is not None and under.underline and under.quotes == lines[first].quotes
+                or (under is not None and under.loose_underline
+                    and under.quotes == lines[first].quotes
                     and any(_names_owner_feedback(view) for text in texts for view in _views(text))))
 
 
@@ -712,8 +724,8 @@ def _owner_start(lines: List[_Line], starts: List[Optional[int]]) -> Optional[in
     - a paragraph read as one line (its line breaks as spaces), or a
       paragraph over an underline, starting at the paragraph's first line
       (_paragraph_heading); and the same for each piece of a paragraph
-      between lines whose text is empty (_pieces), starting at the piece's
-      first line;
+      between lines whose text is empty, loose breaks and loose underlines
+      (_pieces), starting at the piece's first line;
     - a lead-in (_lead_in) that starts at a later line of a paragraph, read
       with the lines after it until they hold seven words
       (_paragraph_windows).

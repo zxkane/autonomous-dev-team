@@ -263,7 +263,14 @@ that bypasses review; the owner can add the label on GitHub directly.
   spaces, and a line quoted less deeply (a lazy continuation line). The
   lines after a line whose text is empty (invisible characters, no-break
   spaces) are also read as a paragraph of their own, up to the next such
-  line, as a reader who takes it for a blank line reads them.
+  line, as a reader who takes it for a blank line reads them. A list
+  item's content starts further right, so a thematic break or an
+  underline indented four or more spaces, as GitHub reads one inside an
+  item (`- text` over `    ---` is a heading in the item), also splits a
+  paragraph: the lines on each side of it are read as paragraphs of their
+  own too, and an underline also underlines the lines above it. At the top
+  level GitHub reads such a line as text, so a paragraph that names owner
+  feedback over `    ---` is refused there too (a known over-refusal).
   Each line and each paragraph is read twice, as written and as GitHub
   shows it (character references and backslash escapes decoded, a
   decimal reference with more than seven digits after its leading zeros
