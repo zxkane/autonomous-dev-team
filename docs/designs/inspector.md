@@ -199,8 +199,9 @@ that bypasses review; the owner can add the label on GitHub directly.
   none.
 - A draft that failed its review is not tried again while its evidence is
   unchanged: it waits 7 local days. New evidence ends the wait on the next
-  day: a new advisory ID for the vulnerability issue, or an issue body edited
-  after the failure for a re-review. An unavailable panel (fewer than the
+  day: a new advisory ID for the vulnerability issue, or, for a re-review, an
+  issue body edited after the session's issue was read (an edit made earlier
+  in the run was in what it reviewed). An unavailable panel (fewer than the
   required members answered in the last round) or incomplete review files
   (an earlier round with fewer answers included) are retried the next day and
   reported as stuck after two attempts.

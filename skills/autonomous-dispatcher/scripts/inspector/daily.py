@@ -307,7 +307,9 @@ class _Run:
             logger.warning("cannot promote %s#%d: %s", action.repo, n, error_text(exc))
             return
         if review == "reviewed":
-            proposals.record_reviewed(self.state, action.key)
+            # Only the attempts go. A review failure recorded since the review
+            # that passed (an update's draft that did not pass) keeps its wait.
+            self.state.attempts.pop(action.key, None)
             self.outcome.rereviews.append(("%s#%d" % (action.repo, n), n, review))
 
     def _close_unreviewed(self, action: proposals.Action) -> None:

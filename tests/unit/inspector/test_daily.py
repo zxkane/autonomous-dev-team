@@ -612,6 +612,43 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.state().findings["cveissue:" + ALPHA].issue, "%s#30" % ALPHA)
         self.assertEqual(out.rereviews, [])
 
+    def test_promote_keeps_update_cooldown(self):
+        # C16: #30 passed its review, but the swap to proposal-reviewed failed
+        # then; an update for new advisories fails its review. The promote of
+        # the next day completes the old review and leaves the update's wait.
+        key = "cveissue:" + ALPHA
+        day = datetime.timedelta(days=1)
+        self._seed_cve_issue(status(("proposal",)))
+        self.world.marked[ALPHA] = [{"number": 30, "author": {"login": "app/example-app"},
+                                     "body": self.world.bodies[(ALPHA, 30)]}]
+        self.world.comments[(ALPHA, 30)] = [bot_comment(PASS2, "2026-12-11T20:30:00Z")]
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
+        self.assertEqual(self.world.edits, [])  # the day's promote gives way to the update
+        self.assertIn(key, self.state().review_failures)
+        # the next day the same advisories wait, and the promote makes the swap
+        self.assertEqual(self.run_daily(now=NOW + day), 0)
+        self.assertEqual([e[1:] for e in self.world.edits],
+                         [(ALPHA, 30, ["proposal-reviewed"], ["proposal"])])
+        self.assertIn(key, self.state().review_failures)
+        self.assertEqual(self.state().attempts, {})
+        # the day after, the update still waits
+        self.assertEqual(self.run_daily(now=NOW + 2 * day), 0)
+        self.assertEqual(self.world.count("cc"), 1)
+
+    def test_failed_update_is_stamped_before_its_issue_is_read(self):
+        # C18: an update's failed review is stamped with the clock just before
+        # #30 was read, not with the run's start
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        before_read = NOW + datetime.timedelta(hours=2)
+        deps = Deps(self.world, self.http_post, lambda: before_read)
+        self.assertEqual(daily.run_daily(self.cfg, deps, NOW, False), 0)
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
+        self.assertEqual(self.state().review_failures["cveissue:" + ALPHA].at,
+                         before_read - proposal_flow.EDIT_TIME_STEP)
+
     def _update_goes_hands_off(self, during_session, drafts=None):
         """An update of #30 for an advisory posted earlier; `during_session` is
         #30's status from the update session on. The session first does
@@ -965,6 +1002,59 @@ class ProposalTests(DailyCase):
         self.assertIn("→ 提案 <https://github.com/%s/issues/77|#77>（评审通过）" % ALPHA,
                       self.posts[0]["text"])
 
+    def test_recovered_create_with_other_text_gets_no_marker(self):
+        # C2: the issue found by its key after a failed create does not read as
+        # the reviewed draft, so no review goes on it
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue()
+        self.world.fail_create = "lost"
+
+        def other_text(world, repo, number):
+            world.set_text(repo, number, None,
+                           "Other text.\n\n<!-- inspector-key: %s -->" % CI_KEY)
+
+        self.world.on_create = other_text
+        out = self.run_outcome()
+        self.assertEqual(self.world.write_log(), ["create"])  # no review comment, no swap
+        self.assertEqual(self.world.comments[(ALPHA, 77)], [])
+        state = self.state()
+        self.assertIsNone(state.findings[CI_KEY].issue)
+        self.assertEqual(state.attempts, {CI_KEY: 1})
+        self.assertEqual(out.states[CI_KEY], "create-retry")
+        # the next daily run closes it as unreviewed
+        self.world.fail_create, self.world.on_create = False, None
+        self.assertEqual(self.run_daily(now=NOW + datetime.timedelta(days=1)), 0)
+        self.assertEqual(self.world.closes, [(ALPHA, 77)])
+
+    def test_recovered_create_with_another_title_gets_no_marker(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue()
+        self.world.fail_create = "lost"
+
+        def other_title(world, repo, number):
+            world.set_text(repo, number, "Another title", world.bodies[(repo, number)])
+
+        self.world.on_create = other_title
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.write_log(), ["create"])
+        self.assertEqual(self.state().attempts, {CI_KEY: 1})
+
+    def test_recovered_create_differing_only_in_line_endings_is_reviewed(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue()
+        self.world.fail_create = "lost"
+
+        def crlf(world, repo, number):
+            title = world.titles[(repo, number)]
+            world.set_text(repo, number, " %s \n" % title,
+                           world.bodies[(repo, number)].replace("\n", "\r\n") + "\r\n")
+
+        self.world.on_create = crlf
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.world.write_log(),
+                         ["create", "comment", "label +proposal-reviewed -proposal"])
+        self.assertEqual(self.state().findings[CI_KEY].issue, "%s#77" % ALPHA)
+
     def test_create_error_with_no_issue_made_is_a_failure(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
         self.world.on_session = drafts_issue()
@@ -1078,6 +1168,14 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.world.count("cc"), 1)
         self.assertEqual(self.run_daily(now=NOW + 7 * day), 0)
         self.assertEqual(self.world.count("cc"), 2)
+
+    def test_failed_create_is_stamped_with_the_job_start(self):
+        # a create reads no issue: its failed review keeps the run's start time
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        deps = Deps(self.world, self.http_post, lambda: NOW + datetime.timedelta(hours=2))
+        self.assertEqual(daily.run_daily(self.cfg, deps, NOW, False), 0)
+        self.assertEqual(self.state().review_failures[CI_KEY].at, NOW)
 
     def test_new_advisory_retries_next_day(self):
         with open(os.path.join(HERE, "fixtures", "osv.json"), encoding="utf-8") as fh:
@@ -1546,6 +1644,49 @@ class RereviewTests(DailyCase):
         self.assertEqual(self.posts[0]["text"], "#40 复评：没过评审，issue 没改，要点见线程")
         self.assertIn(CI_KEY, self.state().review_failures)
         self.assertEqual(self.state().attempts, {})
+
+    def _rereview_fails_later_in_the_run(self, edited, edited_during_session=None):
+        """#40 passed its review at 20:30 and was edited at `edited`. The run
+        starts at 01:00 (NOW). The clock reads 03:00:00.5 when the re-review
+        is about to read #40, after earlier sessions, and 04:00 from its
+        session on, during which #40's edit time becomes `edited_during_session`
+        when given. The draft fails its review."""
+        StateStore(self.state_dir).save(
+            self._proposal([bot_comment(PASS2, "2026-12-11T20:30:00Z")], edited=edited))
+        before_read = NOW + datetime.timedelta(hours=2, milliseconds=500)
+        clock = [before_read]
+
+        def fails(world, sess):
+            clock[0] = NOW + datetime.timedelta(hours=3)
+            drafts_issue(rounds=("fail", "fail"))(world, sess)
+            if edited_during_session:
+                world.status[(ALPHA, 40)]["data"]["repository"]["issue"]["lastEditedAt"] = (
+                    edited_during_session)
+
+        self.world.on_session = fails
+        deps = Deps(self.world, self.http_post, lambda: clock[0])
+        self.assertEqual(daily.run_daily(self.cfg, deps, NOW, False), 0)
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["rereview"])
+        self.assertEqual(self.state().review_failures[CI_KEY].at,
+                         before_read - proposal_flow.EDIT_TIME_STEP)
+
+    def test_edit_before_the_rereview_snapshot_is_not_new_evidence(self):
+        # C18: the owner edited #40 at 02:00, while earlier sessions ran; the
+        # re-review read that text and failed, so the edit is not new evidence
+        self._rereview_fails_later_in_the_run("2026-12-12T02:00:00Z")
+        self.assertEqual(self.run_daily(now=NOW + datetime.timedelta(days=1)), 0)
+        self.assertEqual(self.world.count("cc"), 1)  # still waiting: no new session
+
+    def test_edit_after_the_rereview_snapshot_ends_the_wait(self):
+        # An edit made after the read was never reviewed, so it ends the wait.
+        # GitHub gives edit times in whole seconds: one made in the second of
+        # the clock reading shows 03:00:00. Stamping the failure with the
+        # session's end (04:00) or the reading itself would keep it waiting.
+        self._rereview_fails_later_in_the_run("2026-12-12T00:58:00Z",
+                                              edited_during_session="2026-12-12T03:00:00Z")
+        self.assertEqual(self.run_daily(now=NOW + datetime.timedelta(days=1)), 0)
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions],
+                         ["rereview", "rereview"])
 
     def test_rereview_whose_issue_changes_during_review_writes_nothing(self):
         self._edited_proposal()

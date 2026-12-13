@@ -42,6 +42,11 @@ PROPOSAL_LABELS = ["proposal"]  # the labels of a new proposal
 NO_LINK_CODES = ("create-retry", "create-stuck", "create-failed", "update-retry",
                  "update-stuck", "deferred", "review-failed")
 TEAM_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "team_review.py")
+# GitHub gives an issue's lastEditedAt in whole seconds, so a failed review of
+# an issue is stamped this much before the clock reading taken just before
+# the issue was read: an edit made after the read, in that same second, is
+# still newer than the failure (review_waiting).
+EDIT_TIME_STEP = datetime.timedelta(seconds=1)
 
 
 def review_commands(panel_cfg_path: str) -> Tuple[str, str]:
@@ -159,6 +164,11 @@ def _write_snapshot(workdir: str, snapshot: Tuple[str, str]) -> None:
     for name, text in ((review.TITLE_FILE, title), (review.BODY_FILE, review.strip_key(body))):
         with open(os.path.join(draft, name), "w", encoding="utf-8") as fh:
             fh.write(text)
+
+
+def _normal(text: str) -> str:
+    """`text` with \\r\\n line endings as \\n and no surrounding whitespace."""
+    return text.replace("\r\n", "\n").strip()
 
 
 def _same_text(draft: review.Draft, snapshot: Tuple[str, str]) -> bool:
@@ -305,7 +315,13 @@ class ProposalRunner:
                            action.repo, action.kind, action.key)
             return
         snapshot = None
+        read_at = self.now  # a create reads no issue: a failed review keeps the run's time
         if action.kind in ("update", "rereview"):
+            # Taken before the read, not at the job's start or the session's
+            # end: an edit made while earlier sessions ran is in the snapshot
+            # and reviewed now; only one made after the read ends the wait of
+            # a failed review.
+            read_at = self.deps.clock() - EDIT_TIME_STEP
             snapshot = self._snapshot(action)
             if snapshot is None:
                 return
@@ -378,7 +394,7 @@ class ProposalRunner:
         if not result.ok:
             logger.warning("session for %s %s ended rc!=0 (timed out: %s)", action.kind,
                            action.key, result.timed_out)
-        self._after_session(action, workdir, token, snapshot, public)
+        self._after_session(action, workdir, token, snapshot, public, read_at)
 
     # -- after the session -------------------------------------------------
 
@@ -386,15 +402,17 @@ class ProposalRunner:
         return "%s#%d" % (action.repo, action.issue_no)
 
     def _after_session(self, action: proposals.Action, workdir: str, token: str,
-                       snapshot: Optional[Tuple[str, str]], public: bool) -> None:
+                       snapshot: Optional[Tuple[str, str]], public: bool,
+                       read_at: datetime.datetime) -> None:
         """Write a draft that passed its review; for any other verdict write
         nothing and say why. A create's or an update's findings are reported
-        whatever happened, unless they are held."""
+        whatever happened, unless they are held. `read_at` stamps a failed
+        review (see _review_failed)."""
         verdict = review.verify(workdir, min_responders=self.cfg.review.min_responders)
         if verdict.outcome == "pass":
             held = self._write(action, verdict, token, snapshot, public)
         else:
-            held = self._not_passed(action, verdict, snapshot)
+            held = self._not_passed(action, verdict, snapshot, read_at)
         if action.kind in ("create", "update") and not held:
             self.outcome.acted.extend(action.findings)
 
@@ -453,11 +471,11 @@ class ProposalRunner:
         return False
 
     def _not_passed(self, action: proposals.Action, verdict: review.Verdict,
-                    snapshot: Optional[Tuple[str, str]]) -> bool:
+                    snapshot: Optional[Tuple[str, str]], read_at: datetime.datetime) -> bool:
         """Say why nothing is written. Returns True when the issue turned out
         to be no longer the inspector's (see _left_alone)."""
         if verdict.outcome == "fail":
-            return self._review_failed(action, verdict)
+            return self._review_failed(action, verdict, read_at)
         title = (verdict.draft.title if verdict.draft is not None
                  else self._fallback_title(action, snapshot))
         if verdict.outcome == "unavailable":
@@ -470,22 +488,26 @@ class ProposalRunner:
                        action.kind, action.key, verdict.reason)
         return self._failed(action, "invalid", title)
 
-    def _review_failed(self, action: proposals.Action, verdict: review.Verdict) -> bool:
+    def _review_failed(self, action: proposals.Action, verdict: review.Verdict,
+                       read_at: datetime.datetime) -> bool:
         """The draft did not pass: write nothing, remember the evidence it
         covered (review_waiting holds the key until it is worth another try)
-        and say where it stuck, with the points of its last round. Returns
-        True, with nothing remembered or said, as _failed does."""
+        and say where it stuck, with the points of its last round. The failure
+        is stamped `read_at`: for an update or a rereview a time just before
+        its issue was read, so only a later edit is new evidence; for a create
+        the run's start. Returns True, with nothing remembered or said, as
+        _failed does."""
         if self._left_alone(action):
             return True
         out, cfg = self.outcome, self.cfg
         last = verdict.rounds[-1]
         cve = action.key.startswith(proposals.CVE_PREFIX)
         ids = {i for f in action.findings for i in f.ids} if cve else ()
-        proposals.record_review_failure(self.state, action.key, ids, self.now)
+        proposals.record_review_failure(self.state, action.key, ids, read_at)
         stage = messages.stage_text(not last.eng_pass, not last.team_pass)
         points = ["plan-eng-review: " + p for p in last.eng_points]
         points += ["[%s] %s" % (p.member, p.text) for p in last.confirmed_points]
-        retry = (local_day(self.now, cfg.timezone)
+        retry = (local_day(read_at, cfg.timezone)
                  + datetime.timedelta(days=proposals.REVIEW_RETRY_DAYS)).strftime("%m-%d")
         title = verdict.draft.title
         if action.kind == "create":
@@ -561,6 +583,10 @@ class ProposalRunner:
         except GhError as exc:
             logger.warning("cannot create the issue of %s: %s", action.key, error_text(exc))
             number = self._find_new(action)
+            if number is not None and not self._reads_as_draft(action.repo, number, title, body):
+                # No review goes on text the panel did not see. The issue
+                # keeps no passing marker, so the next daily run closes it.
+                number = None
             if number is None:
                 self._failed(action, "github", title)
                 return
@@ -588,6 +614,25 @@ class ProposalRunner:
         except GhError as exc:
             logger.warning("cannot look for the issue of %s: %s", action.key, error_text(exc))
             return None
+
+    def _reads_as_draft(self, repo: str, number: int, title: str, body: str) -> bool:
+        """True when the issue that _find_new found reads as the reviewed
+        draft: the same title, and the same body without its key line, once
+        line endings are \\n and surrounding whitespace is gone. A read error
+        gives False."""
+        ref = "%s#%d" % (repo, number)
+        try:
+            live_title, live_body = self.gh.issue_text(repo, number)
+        except GhError as exc:
+            logger.warning("cannot read %s, found after its create failed: %s", ref,
+                           error_text(exc))
+            return False
+        if (_normal(live_title) == _normal(title)
+                and _normal(review.strip_key(live_body)) == _normal(review.strip_key(body))):
+            return True
+        logger.warning("%s, found after its create failed, does not read as the reviewed "
+                       "draft; no review is posted on it", ref)
+        return False
 
     def _close_new(self, action: proposals.Action, number: int) -> None:
         """Close a new issue whose review comments are not all there, as not
