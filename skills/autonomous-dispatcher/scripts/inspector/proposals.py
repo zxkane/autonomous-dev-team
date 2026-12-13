@@ -135,19 +135,20 @@ def record_review_failure(state: State, key: str, ids: Iterable[str],
 
 def review_waiting(state: State, key: str, ids: Iterable[str], now: datetime.datetime,
                    tz: str, *, edited: Optional[datetime.datetime] = None) -> bool:
-    """True while a failed review for `key` blocks another try. Never when the
-    issue body was edited after the failure; otherwise on the day of the
-    failure always; later not when a CVE key has an ID the failed draft did
-    not cover; otherwise until REVIEW_RETRY_DAYS local days have passed."""
+    """True while a failed review for `key` blocks another try: on the day of
+    the failure always; later not when a CVE key has an ID the failed draft did
+    not cover, nor when the issue body was edited after the failure (new
+    evidence waits for the next local day); otherwise until REVIEW_RETRY_DAYS
+    local days have passed."""
     failure = state.review_failures.get(key)
     if failure is None:
         return False
-    if edited is not None and edited > failure.at:
-        return False  # new evidence, even on the day of the failure
     days = (local_day(now, tz) - local_day(failure.at, tz)).days
     if days < 1:
         return True
     if key.startswith(CVE_PREFIX) and set(ids) - set(failure.ids):
+        return False
+    if edited is not None and edited > failure.at:
         return False
     return days < REVIEW_RETRY_DAYS
 

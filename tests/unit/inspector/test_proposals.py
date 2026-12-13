@@ -308,8 +308,8 @@ class ReviewWaitingTests(unittest.TestCase):
         after = NOON + datetime.timedelta(hours=1)
         self.assertTrue(proposals.review_waiting(st, "k", (), NOON + DAY, "UTC", edited=before))
         self.assertFalse(proposals.review_waiting(st, "k", (), NOON + DAY, "UTC", edited=after))
-        # an edit after the failure counts on the day of the failure too
-        self.assertFalse(proposals.review_waiting(st, "k", (), NOON, "UTC", edited=after))
+        # on the day of the failure an edit does not end the wait yet
+        self.assertTrue(proposals.review_waiting(st, "k", (), NOON, "UTC", edited=after))
         self.assertTrue(proposals.review_waiting(st, "k", (), NOON, "UTC", edited=before))
 
     def test_review_waiting_counts_local_days(self):
@@ -466,11 +466,20 @@ class RereviewTests(unittest.TestCase):
         # the body was last edited before the failure: wait
         gh = FakeGh({KEY: [8]}, {8: status(0, edited_minutes=90)}, passing)
         self.assertEqual(self.rereviews(gh, st), [])
-        # edited after the failure: review again
-        edited_later = (failed_at - datetime.datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
-                        ).total_seconds() / 60 + 5
-        gh = FakeGh({KEY: [8]}, {8: status(0, edited_minutes=edited_later)}, passing)
-        self.assertEqual([a.kind for a in self.rereviews(gh, st)], ["rereview"])
+        base = datetime.datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+
+        def minutes_after(moment):
+            return (moment - base).total_seconds() / 60 + 5
+
+        # failure today, edited after it: still the same day, so wait
+        gh = FakeGh({KEY: [8]}, {8: status(0, edited_minutes=minutes_after(failed_at))},
+                    passing)
+        self.assertEqual(self.rereviews(gh, st), [])
+        # failure on the previous local day, edited after it: review again
+        yesterday = State(review_failures={KEY: ReviewFailure(failed_at - DAY)})
+        gh = FakeGh({KEY: [8]},
+                    {8: status(0, edited_minutes=minutes_after(failed_at - DAY))}, passing)
+        self.assertEqual([a.kind for a in self.rereviews(gh, yesterday)], ["rereview"])
         # the failure is 7 days old
         gh = FakeGh({KEY: [8]}, {8: status(0, edited_minutes=90)}, passing)
         self.assertEqual([a.kind for a in self.rereviews(gh, st, now=failed_at + 7 * DAY)],
