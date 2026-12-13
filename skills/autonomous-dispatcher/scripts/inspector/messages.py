@@ -71,13 +71,18 @@ def clean(text) -> str:
     return _escape(_plain(text))
 
 
+def _plain_cut(text, limit: int) -> str:
+    """_plain(), cut to `limit` visible characters; a cut adds an ellipsis."""
+    plain = _plain(text)
+    if len(plain) <= limit:
+        return plain
+    return plain[:limit].rstrip() + "…"
+
+
 def _clean_cut(text, limit: int) -> str:
     """clean(), after cutting the visible text to `limit` characters (so an
     escape such as &amp; is never split); a cut adds an ellipsis."""
-    plain = _plain(text)
-    if len(plain) <= limit:
-        return _escape(plain)
-    return _escape(plain[:limit].rstrip()) + "…"
+    return _escape(_plain_cut(text, limit))
 
 
 def _link(url, text: str) -> str:
@@ -287,7 +292,10 @@ def stage_text(eng_failed: bool, team_failed: bool) -> str:
 
 
 def stuck_at(title: str, stage: str) -> str:
-    return "「%s」卡在 %s" % (_clean_cut(title, TITLE_MAX), clean(stage))
+    """An Item's note: raw text, like every Item field, with the title cut to
+    TITLE_MAX visible characters. _proposal escapes it once when it renders
+    the line."""
+    return "「%s」卡在 %s" % (_plain_cut(title, TITLE_MAX), _plain(stage))
 
 
 def review_note(title: str, *, created: bool, code: str, points: Sequence[str] = (),

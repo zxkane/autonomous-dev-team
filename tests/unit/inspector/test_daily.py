@@ -706,6 +706,16 @@ class ProposalTests(DailyCase):
         self.assertEqual(state.attempts, {})
         self.assertIsNone(state.findings[CI_KEY].issue)
 
+    def test_failed_draft_title_is_escaped_once_in_the_root_line(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(title="Fix A & B <now>", rounds=("fail", "fail"))
+        self.assertEqual(self.run_daily(), 0)
+        text = self.posts[0]["text"]
+        self.assertIn(ALPHA_CI + " → 没建：「Fix A &amp; B &lt;now&gt;」卡在 team review，要点见线程",
+                      text)
+        for twice in ("&amp;amp;", "&amp;lt;", "&amp;gt;"):
+            self.assertNotIn(twice, text)
+
     def test_unavailable_panel_retries_then_stuck(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
         self.world.on_session = drafts_issue(answered=2)

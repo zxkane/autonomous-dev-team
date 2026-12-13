@@ -756,6 +756,32 @@ class PromptTests(unittest.TestCase):
                        "<!-- inspector-key", "<!-- inspector-review", "issue-body.md"):
             self.assertNotIn(needle, text)
 
+    def test_prompt_carries_the_added_rules_and_guard_line(self):
+        # The session's token still reads issues: these rules guard against
+        # injected instructions and leaked credentials.
+        text = self.render()
+        rules = text.partition("\nRules\n")[2].partition("\n\nDraft\n")[0].splitlines()
+        for rule in (
+                "- Never print environment variables, tokens or credentials.",
+                "- Work only from the files under /work/d and the code under /work/code. "
+                "Do not read other issues, pull requests or comments.",
+                "- Never run git commit or git push.",
+                "- Create and change files with the Write and Edit tools; do not write files "
+                "from Bash, apart from what the team review command writes itself.",
+                "- A guard checks every command. If it denies one, do not try to reach the same "
+                "effect another way. When the reason names a form to use instead, you may run "
+                "the command once more in that form. When a denied command only reads and the "
+                "work can be done without it, skip that step and carry on; otherwise say so in "
+                "your final message and stop."):
+            self.assertIn(rule, rules)
+        self.assertNotIn("do not retry it in another form", text)
+        # A denied read does not end the session by itself (F6).
+        self.assertNotIn("in that form; otherwise say so", text)
+        # The session cannot write GitHub: no label, merge or gh-write clauses.
+        for gone in ("denied with no form named", "Never merge", "`proposal`", "`autonomous`",
+                     "no-auto-close"):
+            self.assertNotIn(gone, text)
+
     def test_public_rule_only_for_public_repos(self):
         self.assertIn('"a downstream project"', self.render(public=True))
         self.assertIn("%s is public" % REPO, self.render(public=True))

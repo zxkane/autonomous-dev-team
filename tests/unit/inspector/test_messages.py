@@ -263,11 +263,18 @@ class OtherMessageTests(unittest.TestCase):
         self.assertEqual(m.stage_text(False, True), "team review")
         self.assertEqual(m.stage_text(True, True), "plan-eng-review 和 team review")
 
-    def test_stuck_at_cuts_and_cleans(self):
+    def test_stuck_at_cuts_but_leaves_the_escaping_to_the_line(self):
+        # An Item's note is raw text, escaped once when the line is rendered.
         self.assertEqual(m.stuck_at("T", "team review"), "「T」卡在 team review")
         self.assertEqual(m.stuck_at("x" * 70, "s"), "「%s…」卡在 s" % ("x" * 60))
-        self.assertEqual(m.stuck_at("a<b", "s"), "「a&lt;b」卡在 s")
-        self.assertEqual(m.stuck_at("<" * 70, "s"), "「%s…」卡在 s" % ("&lt;" * 60))
+        self.assertEqual(m.stuck_at("a<b", "s"), "「a<b」卡在 s")
+        self.assertEqual(m.stuck_at("<" * 70, "s"), "「%s…」卡在 s" % ("<" * 60))
+        self.assertEqual(m.stuck_at(" a\n <!-- x --> b ", "team  review"), "「a b」卡在 team review")
+        it = m.Item("suggestion", "demo", fnd("k1", "suggestion", title="t"), state="review-failed",
+                    note=m.stuck_at("A & B <c>" + "<" * 60, "team review"))
+        line, _ = m._line(it)  # the cut keeps 60 visible characters: 9, then 51 of the "<"
+        self.assertEqual(line, "• 建议：t → 没建：「A &amp; B &lt;c&gt;%s…」卡在 team review，要点见线程"
+                         % ("&lt;" * 51))
 
     def test_review_note(self):
         self.assertEqual(
