@@ -510,23 +510,26 @@ class RereviewTests(unittest.TestCase):
     def test_find_rereviews_closes_unreviewed_duplicate(self):
         # C15: #5 holds the key and is proposal-reviewed; #9 is a second open
         # issue with the same key and no passing review. #9 is closed, as a
-        # duplicate.
+        # duplicate; S3e: its action names the key's other open issues, so the
+        # run can tell whether one of them stays open
         passing = [comment(BOT, marker(1, "pass", "pass"), 30)]
         gh = FakeGh({KEY: [5, 9]}, {5: status(0, labels=("proposal-reviewed",)), 9: status(0)},
                     {5: passing})
-        self.assertEqual([(a.kind, a.issue_no, a.duplicate) for a in self.rereviews(gh)],
-                         [("close", 9, True)])
+        self.assertEqual([(a.kind, a.issue_no, a.duplicate, a.others)
+                          for a in self.rereviews(gh)], [("close", 9, True, (5,))])
         # both without a passing review: both are closed, both as duplicates
         gh = FakeGh({KEY: [5, 9]}, {5: status(0), 9: status(0)}, {})
-        self.assertEqual([(a.kind, a.issue_no, a.duplicate) for a in self.rereviews(gh)],
-                         [("close", 5, True), ("close", 9, True)])
+        self.assertEqual([(a.kind, a.issue_no, a.duplicate, a.others)
+                          for a in self.rereviews(gh)],
+                         [("close", 5, True, (9,)), ("close", 9, True, (5,))])
         # promote and re-review stay with the first number
         gh = FakeGh({KEY: [5, 9]}, {5: status(0), 9: status(0, edited_minutes=90)},
                     {5: passing, 9: passing})
         self.assertEqual([(a.kind, a.issue_no) for a in self.rereviews(gh)], [("promote", 5)])
         # an issue alone with its key is no duplicate
         gh = FakeGh({KEY: [8]}, {8: status(0)}, {})
-        self.assertEqual([(a.kind, a.duplicate) for a in self.rereviews(gh)], [("close", False)])
+        self.assertEqual([(a.kind, a.duplicate, a.others) for a in self.rereviews(gh)],
+                         [("close", False, ())])
 
     def test_review_markers_from_other_authors_ignored(self):
         gh = FakeGh({KEY: [8]}, {8: status(0)},

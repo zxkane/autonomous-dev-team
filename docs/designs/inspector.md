@@ -145,11 +145,13 @@ Findings and weekly suggestions that need a code change share one flow.
    again and only while it still has `proposal`, no passing marker and no
    pipeline label; an update planned for it runs first. The close comes
    before the comment that explains it. A weekly suggestion is not proposed
-   again, and its comment says how to go ahead with it anyway. A duplicate
-   (an issue of a key that the ledger ties to another issue or to none)
-   counts no failed attempt, and its comment instead names the issue that
-   carries the finding. A close that reports an error counts only when the
-   issue now reads as closed as not planned.
+   again, and its comment says how to go ahead with it anyway. A close
+   counts no failed attempt only when the key has several open issues and
+   the closed one is not the ledger's. While an issue of the key stays open
+   after the run's closes, the comment of such a close instead says it is a
+   duplicate and names the issue that carries the finding; when the run
+   closes them all, it is worded like any other close. A close that reports
+   an error counts only when the issue now reads as closed as not planned.
 4. The chat message links the issue and states the replies understood: OK adds
    `autonomous`, "no" closes it.
 5. A `proposal` or `proposal-reviewed` issue with no reply after 14 days is
@@ -231,12 +233,14 @@ that bypasses review; the owner can add the label on GitHub directly.
   section, whatever form its heading takes: any heading form (#, underlined,
   HTML, a bold line or a short label line), a line of at most six words, or
   a line that starts with a bold, italic or HTML span, a `#` run or a label
-  (the words before a colon, a dash or a `|`) that names owner and feedback.
-  Each line is read as GitHub shows it (character references and backslash
-  escapes decoded, a comment's words counted) and after Unicode
-  normalisation, and a letter of another script counts as a possible
-  look-alike of any letter, so a heading-like line in another script with a
-  long enough run of letters counts too. A section runs to the next `#`
+  (the words before a colon, a dash or a `|`) whose letters, run together,
+  hold owner and feedback. Each line is read as GitHub shows it (character
+  references and backslash escapes decoded, a comment's words counted) and
+  after Unicode normalisation, and a letter of another script counts as a
+  possible look-alike of any letter. Because only the letters count,
+  `## Known errors and feedback` counts too ("known errors" holds "owner"),
+  and so does a heading-like line in another script with a long enough run
+  of letters. A section runs to the next `#`
   heading or `<h1>` to `<h6>` tag at the very start of a raw line, of its
   level or a higher one and outside code blocks; no other line ends it (no
   underline, quoted, indented or normalised heading, bold or label line), so

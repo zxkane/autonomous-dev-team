@@ -612,6 +612,46 @@ class ProposalTests(DailyCase):
         self.assertEqual(self.state().findings["cveissue:" + ALPHA].issue, "%s#30" % ALPHA)
         self.assertEqual(out.rereviews, [])
 
+    def test_duplicate_closed_before_the_ledger_issue_is_worded_once_that_one_is_closed(self):
+        # S3e: #30, the ledger's issue, and #34 both lack a passing review.
+        # #30's close waits for its update, so #34 is closed first, while #30
+        # is still open. The update fails its review and #30 is closed after
+        # it: no issue of the key stays open, so #34's comment and Slack line
+        # are the standard ones, not a duplicate's
+        self._unreviewed_cve_issue()
+        self.world.marked[ALPHA].append({"number": 34, "author": {"login": "app/example-app"},
+                                         "body": "b\n<!-- inspector-key: cveissue:%s -->" % ALPHA})
+        self.world.status[(ALPHA, 34)] = status(("proposal",))
+        self.world.on_session = drafts_issue(rounds=("fail", "fail"))
+        out = self.run_outcome()
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
+        self.assertEqual(self.world.closes, [(ALPHA, 34), (ALPHA, 30)])
+        self.assertEqual(self.world.issue_comments, [(ALPHA, 30, proposals.UNREVIEWED_COMMENT),
+                                                     (ALPHA, 34, proposals.UNREVIEWED_COMMENT)])
+        self.assertEqual(out.rereviews, [("%s#30" % ALPHA, 30, "closed"),
+                                         ("%s#34" % ALPHA, 34, "closed")])
+        self.assertNotIn("重复", "\n".join(p["text"] for p in self.posts))
+
+    def test_duplicate_close_is_explained_before_the_sessions(self):
+        # S3e guard: #34 duplicates #30, the ledger's issue, which is reviewed
+        # and has an update planned but no close. No close of the key waits,
+        # so #34's duplicate comment is posted before the update's session
+        self._seed_cve_issue(status(("proposal-reviewed",)))
+        self.world.marked[ALPHA] = [
+            {"number": n, "author": {"login": "app/example-app"},
+             "body": "b\n<!-- inspector-key: cveissue:%s -->" % ALPHA} for n in (30, 34)]
+        self.world.status[(ALPHA, 34)] = status(("proposal",))
+        self.world.on_session = drafts_issue()
+        out = self.run_outcome()
+        self.assertEqual([s["input"]["action"] for s in self.world.sessions], ["update"])
+        self.assertEqual(self.world.closes, [(ALPHA, 34)])
+        self.assertEqual(self.world.issue_comments[0], (ALPHA, 34, proposals.duplicate_comment(30)))
+        calls = self.world.calls
+        comment_at = next(i for i, c in enumerate(calls) if c["argv"][1:3] == ["issue", "comment"])
+        session_at = next(i for i, c in enumerate(calls) if c["argv"][0] == "cc")
+        self.assertLess(comment_at, session_at)
+        self.assertIn(("%s#34" % ALPHA, 34, "closed-duplicate"), out.rereviews)
+
     def test_promote_keeps_update_cooldown(self):
         # C16: #30 passed its review, but the swap to proposal-reviewed failed
         # then; an update for new advisories fails its review. The promote of
@@ -1426,7 +1466,11 @@ class RereviewTests(DailyCase):
         # Q4: the comment comes after the close, so it never claims a close that failed
         StateStore(self.state_dir).save(self._proposal([]))
         self.world.fail.add((ALPHA, "close"))
-        self.assertEqual(self.run_daily(), 0)
+        with self.assertLogs("inspector.daily", "WARNING") as logs:
+            self.assertEqual(self.run_daily(), 0)
+        # S3h guard: an issue that is still open was not closed, and the log says so
+        self.assertTrue(any("cannot close the unreviewed proposal %s#40" % ALPHA in line
+                            for line in logs.output), logs.output)
         self.assertEqual(self.world.issue_comments, [])
         self.assertEqual(self.state().findings[CI_KEY].issue, "%s#40" % ALPHA)
         self.assertEqual(self.state().attempts, {})
@@ -1506,6 +1550,28 @@ class RereviewTests(DailyCase):
         self.assertIn("#44 复评：没有通过的评审记录，同一发现另有 issue，已按重复关闭",
                       "\n".join(p["text"] for p in self.posts))
 
+    def test_unreviewed_duplicates_closed_together_get_the_standard_wording(self):
+        # S3e: #40, the ledger's issue, and #44 both lack a passing review, so
+        # the run closes both, #40 first. No issue of the key stays open: #44's
+        # comment and Slack line are the standard ones, not a duplicate's, and
+        # the key is counted once
+        StateStore(self.state_dir).save(self._proposal([]))
+        self.world.marked[ALPHA].append({"number": 44, "author": {"login": "app/example-app"},
+                                         "body": "c\n<!-- inspector-key: %s -->" % CI_KEY})
+        self.world.status[(ALPHA, 44)] = status(created="2026-12-11T22:00:00Z")
+        out = self.run_outcome()
+        self.assertEqual(self.world.closes, [(ALPHA, 40), (ALPHA, 44)])
+        self.assertEqual(self.world.issue_comments, [(ALPHA, 40, proposals.UNREVIEWED_COMMENT),
+                                                     (ALPHA, 44, proposals.UNREVIEWED_COMMENT)])
+        self.assertEqual(out.rereviews, [("%s#40" % ALPHA, 40, "closed"),
+                                         ("%s#44" % ALPHA, 44, "closed")])
+        after = self.state()
+        self.assertIsNone(after.findings[CI_KEY].issue)
+        self.assertEqual(after.attempts, {CI_KEY: 1})
+        lines = "\n".join(p["text"] for p in self.posts)
+        self.assertIn("#44 复评：没有通过的评审记录，已关闭，之后重新提案", lines)
+        self.assertNotIn("重复", lines)
+
     def test_unreviewed_suggestion_duplicate_is_closed_as_a_duplicate(self):
         # R4: a duplicate's wording wins over a suggestion's, whose advice to
         # relabel it would put a second issue for the suggestion into the
@@ -1536,7 +1602,12 @@ class RereviewTests(DailyCase):
         self.world.fail.add((ALPHA, "close"))
         with self.assertLogs("inspector.daily", "INFO") as logs:
             out = self.run_outcome()
-        self.assertTrue(any("COMPLETED" in line for line in logs.output), logs.output)
+        # S3h: one line says why, and no "cannot close" warning follows it
+        meanwhile = [line for line in logs.output if "closed meanwhile" in line]
+        self.assertEqual(len(meanwhile), 1, logs.output)
+        self.assertIn("COMPLETED", meanwhile[0])
+        self.assertIn("left alone", meanwhile[0])
+        self.assertFalse(any("cannot close" in line for line in logs.output), logs.output)
         tried = [c for c in self.world.calls if c["argv"][:3] == ["gh", "issue", "close"]]
         self.assertEqual(len(tried), 1)  # the close was made, and it failed
         self.assertEqual(self.world.closes, [])

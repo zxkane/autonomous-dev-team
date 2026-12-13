@@ -52,7 +52,12 @@ class Action:
     key: str
     findings: List[Finding] = dataclasses.field(default_factory=list)
     issue_no: Optional[int] = None
-    duplicate: bool = False  # a close: another open issue carries the same key
+    others: Tuple[int, ...] = ()  # a close: the other open issues with the same key
+
+    @property
+    def duplicate(self) -> bool:
+        """A close of one of several open issues with the same key."""
+        return bool(self.others)
 
 
 def cve_issue_key(repo: str) -> str:
@@ -349,7 +354,7 @@ def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.da
     in the pipeline: a close action when it has no passing review record (no
     marker, or the latest one did not pass), whatever its age and attempts.
     Every open issue of a key is looked at for that; a close of one of
-    several issues with the same key is marked `duplicate`. Otherwise, for
+    several issues with the same key names the others in `others`. Otherwise, for
     the key's first issue only and while the key is under retry_limit: a
     rereview action when its body was edited after the passing marker
     (unless a failed re-review is still being waited out, see
@@ -364,7 +369,8 @@ def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.da
                 continue
             markers = _bot_markers(gh, repo, n, app_login)
             if not _passed(markers):
-                actions.append(Action("close", repo, key, [], n, duplicate=len(numbers) > 1))
+                actions.append(Action("close", repo, key, [], n,
+                                      others=tuple(m for m in numbers if m != n)))
                 continue
             if n != numbers[0] or state.attempts.get(key, 0) >= retry_limit:
                 continue
