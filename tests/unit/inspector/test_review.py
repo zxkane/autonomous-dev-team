@@ -7,7 +7,6 @@ from unittest import mock
 
 from inspector import github, review
 from inspector.runner import Result, Runner
-from fakes import FakeRunner
 
 
 def write(path, text):
@@ -78,11 +77,45 @@ class ParseAnswerTests(unittest.TestCase):
         self.assertEqual(review.parse_answer("BLOCKING: none\nVERDICT: pass\n").blocking, ())
 
 
+class ParseAnswerFailClosedTests(unittest.TestCase):
+    def test_parse_answer_fail_without_points_keeps_the_answer(self):
+        a = review.parse_answer("Blocking issues:\n1. Step 2 deletes the lockfile\nVERDICT: fail")
+        self.assertEqual(a.verdict, "fail")
+        self.assertEqual(len(a.blocking), 1)
+        self.assertTrue(a.blocking[0].startswith("No BLOCKING line; the answer said:"))
+        self.assertIn("Step 2 deletes the lockfile", a.blocking[0])
+        self.assertNotIn("VERDICT", a.blocking[0])
+        long = review.parse_answer("z " * 600 + "\nVERDICT: fail\n")
+        self.assertLessEqual(len(long.blocking[0]), 500)
+
+    def test_parse_answer_pass_without_points_has_none(self):
+        self.assertEqual(review.parse_answer("fine\nVERDICT: pass\n").blocking, ())
+
+    def test_parse_answer_crlf_and_none_punctuation(self):
+        self.assertEqual(review.parse_answer("BLOCKING: x\r\nVERDICT: pass\r\n"),
+                         review.MemberAnswer("pass", ("x",)))
+        for none in ("none.", "None.", "N/A.", "无。", "none!", "NONE"):
+            with self.subTest(none):
+                self.assertEqual(review.parse_answer("BLOCKING: %s\nVERDICT: pass\n" % none).blocking, ())
+
+    def test_summary_text_shows_the_fail_closed_point(self):
+        a = review.parse_answer("1. bad\nVERDICT: fail\n")
+        p = review.Panel(1, "s", 1, {"a": a}, ())
+        self.assertIn("[a #1] No BLOCKING line; the answer said: 1. bad", review.summary_text(p).split("\n"))
+
+
 class DraftTests(WorkCase):
     def test_read_draft_rejects_bad_drafts(self):
-        d = os.path.join(self.work, review.DRAFT_DIR)
+        def only_body():
+            write(os.path.join(self.work, review.DRAFT_DIR, review.BODY_FILE), "B")
+
+        def only_title():
+            write(os.path.join(self.work, review.DRAFT_DIR, review.TITLE_FILE), "T")
+
         cases = {
-            "missing title": lambda: write(os.path.join(d, review.BODY_FILE), "B"),
+            "missing title": only_body,
+            "missing body": only_title,
+            "empty title": lambda: self.draft(" \n", "B"),
             "blank body": lambda: self.draft("T", "  \n "),
             "long title": lambda: self.draft("t" * 257, "B"),
             "two-line title": lambda: self.draft("a\nb", "B"),
@@ -90,8 +123,8 @@ class DraftTests(WorkCase):
             "empty update": lambda: self.draft("T", "B", update=" \n"),
         }
         for name, setup in cases.items():
-            with self.subTest(name):
-                self.setUp()
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                self.work = os.path.realpath(tmp)
                 setup()
                 with self.assertRaises(review.DraftError):
                     review.read_draft(self.work)
@@ -311,6 +344,23 @@ class VerifyTests(WorkCase):
         v = review.verify(self.work, min_responders=3)
         self.assertEqual((v.outcome, v.reason), ("invalid", "result"))
 
+    def test_verify_fail_without_points_blocks(self):
+        self.draft()
+        failing = review.parse_answer("1. step 2 is wrong\nVERDICT: fail\n")
+        self.panel(1, self.sha(), three(a=failing))
+        self.result([{"round": 1, "eng": self.eng(), "team": []}])
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual(v.outcome, "fail")
+        self.assertEqual(v.rounds[0].confirmed_points[0].index, 1)
+
+    def test_verify_panel_round_mismatch(self):
+        self.draft()
+        p = review.Panel(2, self.sha(), 3, three(), ())
+        review.write_panel(os.path.join(review.round_dir(self.work, 1), review.PANEL_FILE), p)
+        self.result([{"round": 1, "eng": self.eng(), "team": []}])
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual((v.outcome, v.reason), ("invalid", "panel"))
+
     def test_verify_missing_panel(self):
         self.draft()
         self.result([{"round": 1, "eng": self.eng(), "team": []}])
@@ -320,7 +370,7 @@ class VerifyTests(WorkCase):
 
 class TextTests(unittest.TestCase):
     def make_round(self, number=2, eng_pass=True, points=(), answers=None, missing=()):
-        panel = review.Panel(number, "s", 3, answers or three(), tuple(missing))
+        panel = review.Panel(number, "s", 3, three() if answers is None else answers, tuple(missing))
         return review.Round(number, eng_pass, (), tuple(points), panel)
 
     def test_marker_matches_review_re(self):
@@ -347,6 +397,16 @@ class TextTests(unittest.TestCase):
         body = review.comment_body(self.make_round(1, True, pts, answers=members), 2)
         self.assertLessEqual(len(body), 60000)
         self.assertRegex(body.rstrip().split("\n")[-1], r"^\(… \d+ more points not shown\)$")
+
+    def test_comment_body_without_answers(self):
+        rnd = self.make_round(1, True, (), answers={}, missing=("a", "b"))
+        self.assertIn("Team review: 0 of 2 members answered.", review.comment_body(rnd, 2))
+
+    def test_evidence_text_wrong_types_is_value_error(self):
+        for data in ({"findings": "x"}, {"findings": [1]}, {"dependabot_prs": [None]}):
+            with self.subTest(str(data)):
+                with self.assertRaises(ValueError):
+                    review.evidence_text(data)
 
     def test_strip_key_and_key_line(self):
         k = review.key_line("ci:o/r:CI")

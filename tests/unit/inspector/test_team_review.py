@@ -70,6 +70,15 @@ class TeamReviewTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("draft", out + err)
 
+    def test_main_bad_input_json_types_exit_2(self):
+        d = os.path.join(self.work, review.DRAFT_DIR)
+        write(os.path.join(d, review.TITLE_FILE), "T")
+        write(os.path.join(d, review.BODY_FILE), "B")
+        write(os.path.join(self.work, "input.json"), json.dumps({"findings": "nope"}))
+        rc, out, err = self.call([self.cfg_path, "1"], PanelWriter({}))
+        self.assertEqual(rc, 2)
+        self.assertIn("panel:", out + err)
+
     def test_entry_point_runs_isolated(self):
         script = os.path.join(os.path.dirname(inspector.__file__), "team_review.py")
         proc = subprocess.run([sys.executable, "-I", script], capture_output=True, text=True,

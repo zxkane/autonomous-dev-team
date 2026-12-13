@@ -42,6 +42,9 @@ def main(argv, runner=None):
     except review.DraftError as exc:
         print("draft: %s" % exc)
         return 2
+    except (OSError, ValueError) as exc:
+        print("panel: %s" % exc)
+        return 2
     print(review.summary_text(panel))
     return 0
 

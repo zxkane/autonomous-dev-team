@@ -45,6 +45,7 @@ _STRIP = " \t*_`"
 _VERDICT_RE = re.compile(r"^[ \t>*_`#-]*VERDICT[ \t*_`]*[:：][ \t*_`]*(pass|fail)\b[ \t*_`.]*$", re.I | re.M)
 _BLOCKING_RE = re.compile(r"^[ \t>*_`#-]*BLOCKING[ \t*_`]*[:：][ \t*_`]*(.+?)[ \t*_`]*$", re.I | re.M)
 _NONE_POINTS = {"none", "n/a", "无"}
+_NO_POINTS_PREFIX = "No BLOCKING line; the answer said: "
 _ROUND_DIR_RE = re.compile(r"^round-(\d+)$")
 
 
@@ -103,18 +104,24 @@ class MemberAnswer:
 
 
 def parse_answer(text: str) -> Optional[MemberAnswer]:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     matches = list(_VERDICT_RE.finditer(text))
     if not matches:
         return None
+    verdict = matches[-1].group(1).lower()
     points: List[str] = []
     for m in _BLOCKING_RE.finditer(text):
         point = m.group(1).strip(_STRIP).strip()
-        if not point or point.lower() in _NONE_POINTS:
+        if not point or point.rstrip(" .。!").lower() in _NONE_POINTS:
             continue
         points.append(point[:POINT_MAX])
         if len(points) == POINTS_PER_MEMBER:
             break
-    return MemberAnswer(matches[-1].group(1).lower(), tuple(points))
+    if verdict == "fail" and not points:
+        # Fail closed: a failing answer without BLOCKING lines still blocks.
+        said = " ".join(_VERDICT_RE.sub("", text).split())
+        points.append((_NO_POINTS_PREFIX + said)[:POINT_MAX])
+    return MemberAnswer(verdict, tuple(points))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -239,6 +246,16 @@ def round_dir(workdir: str, n: int) -> str:
 # ---- evidence and prompt ----------------------------------------------------
 
 def evidence_text(input_data: dict) -> str:
+    try:
+        return _evidence_text(input_data)
+    except (TypeError, AttributeError, KeyError) as exc:
+        raise ValueError("input.json has fields of the wrong type (%s)" % type(exc).__name__)
+
+
+def _evidence_text(input_data: dict) -> str:
+    for key in ("findings", "dependabot_prs"):
+        if not isinstance(input_data.get(key) or [], list):
+            raise TypeError(key)
     parts = []
     for f in input_data.get("findings") or []:
         parts.append("Finding: %s\nkey: %s\ntitle: %s\nseverity: %s\nids: %s\nurl: %s\ndetail: %s" % (
@@ -458,7 +475,8 @@ def comment_body(rnd: Round, total: int) -> str:
     head += ["- %s" % p for p in rnd.eng_points] or ["- no blocking points"]
     members = len(panel.answers) + len(panel.missing)
     verdicts = ", ".join("%s %s" % (m, panel.answers[m].verdict) for m in sorted(panel.answers))
-    head += ["", "Team review: %d of %d members answered (%s)." % (panel.responded, members, verdicts)]
+    team = "Team review: %d of %d members answered" % (panel.responded, members)
+    head += ["", team + (" (%s)." % verdicts if verdicts else ".")]
     items = []
     for p in rnd.points:
         status = "Confirmed." if p.confirmed else "Not confirmed: %s" % p.why
