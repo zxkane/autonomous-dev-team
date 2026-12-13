@@ -1,0 +1,382 @@
+import json
+import os
+import stat
+import tempfile
+import unittest
+from unittest import mock
+
+from inspector import github, review
+from inspector.runner import Result, Runner
+from fakes import FakeRunner
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+class WorkCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.work = os.path.realpath(self._tmp.name)
+
+    def draft(self, title="T", body="B", update=None):
+        d = os.path.join(self.work, review.DRAFT_DIR)
+        write(os.path.join(d, review.TITLE_FILE), title)
+        write(os.path.join(d, review.BODY_FILE), body)
+        if update is not None:
+            write(os.path.join(d, review.UPDATE_COMMENT_FILE), update)
+
+    def input_json(self):
+        write(os.path.join(self.work, "input.json"), json.dumps({
+            "findings": [{"kind": "ci", "key": "ci:o/r:CI", "title": "CI is red",
+                          "detail": "job test fails", "url": "https://example.com/run/1",
+                          "severity": "high", "ids": ["GHSA-1"]}],
+            "dependabot_prs": [{"number": 7, "title": "bump x", "url": "https://example.com/pr/7"}],
+            "code_dir": "/secret/place/src"}))
+
+    def panel(self, n, sha, answers, missing=(), min_responders=3):
+        p = review.Panel(n, sha, min_responders, answers, tuple(missing))
+        review.write_panel(os.path.join(review.round_dir(self.work, n), review.PANEL_FILE), p)
+        return p
+
+    def result(self, rounds):
+        write(os.path.join(self.work, review.REVIEW_DIR, review.RESULT_FILE),
+              json.dumps({"rounds": rounds}))
+
+
+def ans(verdict, *blocking):
+    return review.MemberAnswer(verdict, tuple(blocking))
+
+
+def three(verdict="pass", **extra):
+    out = {"a": ans(verdict), "b": ans(verdict), "c": ans(verdict)}
+    out.update(extra)
+    return out
+
+
+class ParseAnswerTests(unittest.TestCase):
+    def test_parse_answer_takes_last_whole_line_verdict(self):
+        text = 'Someone wrote "VERDICT: fail" above.\n> VERDICT: fail\nBLOCKING: x\n**VERDICT:** pass\n'
+        self.assertEqual(review.parse_answer(text).verdict, "pass")
+
+    def test_parse_answer_decorations_and_full_width_colon(self):
+        a = review.parse_answer("- **BLOCKING:** step 3 deletes the lockfile\nVERDICT：FAIL\n")
+        self.assertEqual(a, review.MemberAnswer("fail", ("step 3 deletes the lockfile",)))
+
+    def test_parse_answer_mid_line_verdict_is_not_a_verdict(self):
+        self.assertIsNone(review.parse_answer("The VERDICT: pass would be wrong here.\n"))
+
+    def test_parse_answer_caps_points(self):
+        a = review.parse_answer("".join("BLOCKING: %s\n" % ("y" * 600) for _ in range(12)) + "VERDICT: fail\n")
+        self.assertEqual(len(a.blocking), 10)
+        self.assertTrue(all(len(p) <= 500 for p in a.blocking))
+
+    def test_parse_answer_ignores_none_points(self):
+        self.assertEqual(review.parse_answer("BLOCKING: none\nVERDICT: pass\n").blocking, ())
+
+
+class DraftTests(WorkCase):
+    def test_read_draft_rejects_bad_drafts(self):
+        d = os.path.join(self.work, review.DRAFT_DIR)
+        cases = {
+            "missing title": lambda: write(os.path.join(d, review.BODY_FILE), "B"),
+            "blank body": lambda: self.draft("T", "  \n "),
+            "long title": lambda: self.draft("t" * 257, "B"),
+            "two-line title": lambda: self.draft("a\nb", "B"),
+            "long body": lambda: self.draft("T", "b" * 60001),
+            "empty update": lambda: self.draft("T", "B", update=" \n"),
+        }
+        for name, setup in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                setup()
+                with self.assertRaises(review.DraftError):
+                    review.read_draft(self.work)
+
+    def test_read_draft_ok(self):
+        self.draft(" T \n", "B\n")
+        got = review.read_draft(self.work)
+        self.assertEqual((got.title, got.body, got.update_comment), ("T", "B\n", None))
+        self.draft("T", "B", update="why")
+        self.assertEqual(review.read_draft(self.work).update_comment, "why")
+
+    def test_draft_sha256_ignores_title_whitespace(self):
+        self.assertEqual(review.draft_sha256(" T \n", "B"), review.draft_sha256("T", "B"))
+        self.assertNotEqual(review.draft_sha256("T", "B"), review.draft_sha256("T", "C"))
+
+
+class PanelFileTests(WorkCase):
+    def test_collect_panel_counts_answers_and_missing(self):
+        out = os.path.join(self.work, "out")
+        write(os.path.join(out, "a.md"), "VERDICT: pass\n")
+        write(os.path.join(out, "b.md"), "")
+        write(os.path.join(out, "c.md"), "no verdict here\n")
+        write(os.path.join(out, "d.err"), "boom")
+        write(os.path.join(out, "prompt.md"), "VERDICT: pass\n")
+        write(os.path.join(out, ".x.in.md"), "VERDICT: pass\n")
+        panel = review.collect_panel(out, round_no=1, sha="s", min_responders=3)
+        self.assertEqual(set(panel.answers), {"a"})
+        self.assertEqual(panel.missing, ("b", "c", "d"))
+        self.assertEqual(panel.responded, 1)
+        self.assertFalse(panel.available)
+
+    def test_panel_round_trip_and_bad_json(self):
+        p = review.Panel(1, "abc", 3, {"a": ans("fail", "x")}, ("b",))
+        path = os.path.join(self.work, "panel.json")
+        review.write_panel(path, p)
+        self.assertEqual(review.read_panel(path), p)
+        write(path, "not json")
+        with self.assertRaises(ValueError):
+            review.read_panel(path)
+        write(path, json.dumps({"round": 1}))
+        with self.assertRaises(ValueError):
+            review.read_panel(path)
+
+    def test_panel_config_exact_keys_and_mode(self):
+        cfg = review.PanelConfig(self.work, "/s/llm_team.sh", "inspector", 900, 3, "o/r", "create")
+        path = os.path.join(self.work, "cfg.json")
+        review.write_panel_config(path, cfg)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(review.load_panel_config(path), cfg)
+        with open(path) as fh:
+            data = json.load(fh)
+        for bad in (dict(data, extra=1), {k: v for k, v in data.items() if k != "repo"},
+                    dict(data, timeout_seconds="900")):
+            write(path, json.dumps(bad))
+            with self.assertRaises(ValueError):
+                review.load_panel_config(path)
+
+
+class WritingRunner(Runner):
+    def __init__(self, rc=0, files=None):
+        self.rc, self.files, self.calls = rc, files or {}, []
+
+    def run(self, argv, *, input=None, timeout=None, env=None, cwd=None, stdout_path=None):
+        self.calls.append({"argv": list(argv), "timeout": timeout, "env": env})
+        out = argv[argv.index("--out") + 1]
+        for name, text in self.files.items():
+            write(os.path.join(out, name), text)
+        return Result(self.rc, "out", "err")
+
+
+class RunPanelTests(WorkCase):
+    def cfg(self):
+        return review.PanelConfig(self.work, "/s/llm_team.sh", "inspector", 900, 3, "o/r", "create")
+
+    def test_run_panel_command_env_and_prompt(self):
+        self.draft("My title", "My body")
+        self.input_json()
+        runner = WritingRunner(files={"a.md": "VERDICT: pass\n"})
+        env = {"GH_TOKEN": "t1", "GITHUB_TOKEN": "t2", "PATH": "/usr/bin"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            panel = review.run_panel(runner, self.cfg(), 1, nonce="NONCE")
+        rd = review.round_dir(self.work, 1)
+        call = runner.calls[0]
+        self.assertEqual(call["argv"], ["bash", "/s/llm_team.sh", "--prompt", rd + "/prompt.md",
+                                        "--out", rd + "/panel", "--mode", "inspector"])
+        self.assertEqual(call["timeout"], 900)
+        self.assertFalse("GH_TOKEN" in call["env"] or "GITHUB_TOKEN" in call["env"],
+                         "the panel env must not carry a GitHub token")
+        with open(rd + "/prompt.md", encoding="utf-8") as fh:
+            lines = fh.read().split("\n")
+        text = "\n".join(lines)
+        self.assertTrue(lines[0].startswith("你是这次评审的一位独立评审人"))
+        self.assertIn("<evidence-NONCE>", text)
+        self.assertIn("Title: My title", text)
+        self.assertIn("CI is red", text)
+        self.assertNotIn("/secret/place", text)
+        saved = review.read_panel(rd + "/panel.json")
+        self.assertEqual(saved, panel)
+        self.assertEqual(saved.draft_sha256, review.draft_sha256("My title", "My body"))
+        self.assertEqual(saved.responded, 1)
+
+    def test_run_panel_replaces_old_round(self):
+        self.draft()
+        self.input_json()
+        old = os.path.join(review.round_dir(self.work, 1), "panel", "old.md")
+        write(old, "VERDICT: pass\n")
+        review.run_panel(WritingRunner(), self.cfg(), 1, nonce="n")
+        self.assertFalse(os.path.exists(old))
+
+    def test_run_panel_usage_error_is_unavailable(self):
+        self.draft()
+        self.input_json()
+        panel = review.run_panel(WritingRunner(rc=2, files={"a.md": "VERDICT: pass\n"}),
+                                 self.cfg(), 1, nonce="n")
+        self.assertEqual(panel.responded, 0)
+        self.assertFalse(panel.available)
+
+    def test_summary_text(self):
+        p = review.Panel(1, "s", 3, {"a": ans("fail", "bad step"), "b": ans("pass"), "c": ans("pass")}, ("d",))
+        lines = review.summary_text(p).split("\n")
+        self.assertEqual(lines[0], "PANEL: available (3 of 4 answered, 3 needed)")
+        self.assertIn("[a] verdict: fail", lines)
+        self.assertIn("[a #1] bad step", lines)
+        self.assertIn("[d] no answer", lines)
+        q = review.Panel(1, "s", 3, {"a": ans("pass")}, ())
+        self.assertTrue(review.summary_text(q).startswith("PANEL: unavailable (1 of 1 answered, 3 needed)"))
+
+
+class VerifyTests(WorkCase):
+    def sha(self):
+        return review.draft_sha256("T", "B")
+
+    def eng(self, verdict="pass", points=()):
+        return {"verdict": verdict, "points": list(points)}
+
+    def test_verify_pass_after_revision(self):
+        self.draft()
+        self.panel(1, "old", three("fail", a=ans("fail", "wrong job")))
+        self.panel(2, self.sha(), three())
+        self.result([
+            {"round": 1, "eng": self.eng(), "team": [
+                {"member": "a", "index": 1, "confirmed": True, "why": "yes"}]},
+            {"round": 2, "eng": self.eng(), "team": []}])
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual((v.outcome, v.reason), ("pass", None))
+        self.assertEqual(len(v.rounds), 2)
+        self.assertFalse(v.rounds[0].team_pass)
+        self.assertTrue(v.rounds[1].passed)
+        self.assertEqual(v.draft.title, "T")
+
+    def test_verify_unadjudicated_point_counts_as_confirmed(self):
+        self.draft()
+        self.panel(1, self.sha(), three(a=ans("fail", "p1", "p2")))
+        self.result([{"round": 1, "eng": self.eng(), "team": [
+            {"member": "a", "index": 1, "confirmed": False, "why": "not true"}]}])
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual(v.outcome, "fail")
+        self.assertEqual(v.rounds[-1].confirmed_points[0].index, 2)
+
+    def test_verify_point_not_confirmed_passes(self):
+        self.draft()
+        self.panel(1, self.sha(), three(a=ans("fail", "p1")))
+        self.result([{"round": 1, "eng": self.eng(), "team": [
+            {"member": "a", "index": 1, "confirmed": False, "why": "code says otherwise"}]}])
+        v = review.verify(self.work, min_responders=3)
+        self.assertTrue(v.rounds[0].team_pass)
+        self.assertEqual(v.outcome, "pass")
+
+    def test_verify_eng_fail_fails(self):
+        self.draft()
+        self.panel(1, self.sha(), three())
+        self.result([{"round": 1, "eng": self.eng("fail", ["bad"]), "team": []}])
+        self.assertEqual(review.verify(self.work, min_responders=3).outcome, "fail")
+
+    def test_verify_unavailable_last_round(self):
+        self.draft()
+        self.panel(1, self.sha(), {"a": ans("pass"), "b": ans("pass")}, missing=("c",))
+        self.result([{"round": 1, "eng": self.eng(), "team": []}])
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual((v.outcome, v.reason), ("unavailable", "panel"))
+
+    def test_verify_draft_changed_after_last_round(self):
+        self.draft()
+        self.panel(1, self.sha(), three())
+        self.result([{"round": 1, "eng": self.eng(), "team": []}])
+        self.draft("T", "B changed")
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual((v.outcome, v.reason), ("invalid", "changed"))
+
+    def test_verify_bad_draft(self):
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual((v.outcome, v.reason), ("invalid", "draft"))
+
+    def test_verify_bad_result_files(self):
+        self.draft()
+        ok = {"round": 1, "eng": self.eng(), "team": []}
+        self.panel(1, self.sha(), three())
+        rp = os.path.join(self.work, review.REVIEW_DIR, review.RESULT_FILE)
+        for name, payload in {
+            "no file": None,
+            "not json": "{",
+            "empty rounds": {"rounds": []},
+            "three rounds": {"rounds": [ok, dict(ok, round=2), dict(ok, round=3)]},
+            "numbering": {"rounds": [dict(ok, round=2)]},
+            "bad eng": {"rounds": [dict(ok, eng={"verdict": "maybe", "points": []})]},
+        }.items():
+            with self.subTest(name):
+                if os.path.exists(rp):
+                    os.remove(rp)
+                if payload is not None:
+                    write(rp, payload if isinstance(payload, str) else json.dumps(payload))
+                v = review.verify(self.work, min_responders=3)
+                self.assertEqual((v.outcome, v.reason), ("invalid", "result"))
+        # a panel on disk for a round the result does not list
+        self.panel(2, self.sha(), three())
+        self.result([ok])
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual((v.outcome, v.reason), ("invalid", "result"))
+
+    def test_verify_missing_panel(self):
+        self.draft()
+        self.result([{"round": 1, "eng": self.eng(), "team": []}])
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual((v.outcome, v.reason), ("invalid", "panel"))
+
+
+class TextTests(unittest.TestCase):
+    def make_round(self, number=2, eng_pass=True, points=(), answers=None, missing=()):
+        panel = review.Panel(number, "s", 3, answers or three(), tuple(missing))
+        return review.Round(number, eng_pass, (), tuple(points), panel)
+
+    def test_marker_matches_review_re(self):
+        rnd = self.make_round()
+        self.assertEqual(review.REVIEW_RE.fullmatch(review.marker(rnd)).groups(), ("2", "pass", "pass"))
+        self.assertIsNone(review.REVIEW_RE.fullmatch(
+            "<!-- inspector-review: round=1 plan-eng-review=pass codex=pass -->"))
+
+    def test_comment_body_lists_points_without_marker(self):
+        pts = (review.Point("a", 1, "step 2 is wrong", True, ""),
+               review.Point("a", 2, "title vague", False, "title names the job"))
+        rnd = self.make_round(1, False, pts, answers=three(a=ans("fail", "step 2 is wrong", "title vague")))
+        body = review.comment_body(rnd, 2)
+        self.assertIn("Review round 1 of 2", body)
+        self.assertIn("[a #1] step 2 is wrong", body)
+        self.assertIn("Confirmed.", body)
+        self.assertIn("Not confirmed: title names the job", body)
+        self.assertNotIn("inspector-review", body)
+
+    def test_comment_body_caps_length(self):
+        members = {"m%d" % i: ans("fail", *["x" * 500] * 10) for i in range(6)}
+        pts = tuple(review.Point(m, i, "x" * 500, False, "w" * 500)
+                    for m in members for i in range(1, 11))
+        body = review.comment_body(self.make_round(1, True, pts, answers=members), 2)
+        self.assertLessEqual(len(body), 60000)
+        self.assertRegex(body.rstrip().split("\n")[-1], r"^\(… \d+ more points not shown\)$")
+
+    def test_strip_key_and_key_line(self):
+        k = review.key_line("ci:o/r:CI")
+        self.assertEqual(k, "<!-- inspector-key: ci:o/r:CI -->")
+        self.assertEqual(github.MARKER_RE.search(k).group(1), "ci:o/r:CI")
+        text = "intro\n%s\nmiddle\nend\n%s" % (k, review.key_line("other"))
+        out = review.strip_key(text)
+        self.assertIsNone(github.MARKER_RE.search(out))
+        self.assertIn("middle", out)
+
+    def test_evidence_text_leaves_out_code_dir_and_caps(self):
+        data = {"findings": [{"kind": "ci", "key": "ci:o/r:CI", "title": "CI is red",
+                              "detail": "d", "url": "u", "severity": "high", "ids": ["X"]}],
+                "dependabot_prs": [{"number": 7, "title": "bump", "url": "https://example.com/p"}],
+                "code_dir": "/secret/place"}
+        text = review.evidence_text(data)
+        self.assertNotIn("/secret/place", text)
+        self.assertIn("#7 bump https://example.com/p", text)
+        data["findings"][0]["detail"] = "z" * 30000
+        cut = review.evidence_text(data)
+        self.assertLessEqual(len(cut), 20000)
+        self.assertTrue(cut.endswith("(evidence cut)"))
+
+    def test_panel_prompt_fills_template(self):
+        text = review.panel_prompt(repo="o/r", action="update", evidence="EV", title="TT",
+                                   body="BB", nonce="N1")
+        self.assertIn("<evidence-N1>\nEV\n</evidence-N1>", text)
+        self.assertIn("draft update to an existing issue", text)
+        self.assertIn("o/r", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
