@@ -178,11 +178,11 @@ def _normal(text: str) -> str:
 # The owner's feedback in an issue body. A draft must not write anything a
 # re-review could take for the owner's heading, so owner_feedback_tail finds
 # more forms of it than the heading forms (_heading_form), reading each line
-# as GitHub shows it. Where the owner's feedback ends is not computed (only
-# a CommonMark-exact block parser could tell it the way GitHub does): a
-# draft keeps everything from the first such heading to the end of the
-# body. Every pattern runs in linear time on a line, so a long draft cannot
-# stall a run.
+# as written and as GitHub shows it. Where the owner's feedback ends is not
+# computed (only a CommonMark-exact block parser could tell it the way
+# GitHub does): a draft keeps everything from the first such heading to the
+# end of the body. Every pattern runs in linear time on a line, so a long
+# draft cannot stall a run.
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")  # Markdown's line endings
 _CONTAINER_RE = re.compile(r" *(?:(>) ?|(?:[-*+]|[0-9]{1,9}[.)]) +(?=\S))")
 _ATX_RE = re.compile(r"#{1,6}(?: |$)")
@@ -206,6 +206,10 @@ _SEPARATOR_RE = re.compile(  # a colon or a look-alike, a dash, |, , ; . ( ) ! ?
     "\N{TWO DOT PUNCTUATION}\N{EN DASH}\N{EM DASH}|,;.()!?]| -+(?= |$)")
 _OWNER_RE, _FEEDBACK_RE = (re.compile(r"\?*".join("[%s?]" % ch for ch in word))
                            for word in ("owner", "feedback"))
+_FILLERS = frozenset("\N{HANGUL CHOSEONG FILLER}\N{HANGUL JUNGSEONG FILLER}"
+                     "\N{HANGUL FILLER}\N{HALFWIDTH HANGUL FILLER}")  # letters that show nothing
+_EAST_ASIAN = ("CJK ", "IDEOGRAPHIC ", "HIRAGANA ", "KATAKANA ", "HALFWIDTH KATAKANA ",
+               "HANGUL ", "HALFWIDTH HANGUL ", "BOPOMOFO ", "YI ")  # prefixes of letter names
 
 
 @dataclasses.dataclass(frozen=True)
@@ -213,16 +217,17 @@ class _Line:
     """One line of a body as owner_feedback_tail reads it."""
     raw: str  # as written
     text: str  # normalised, after its container prefixes, without surrounding spaces
-    shown: str  # the same as GitHub shows it, for finding owner-feedback headings
+    shown: str  # the same as GitHub shows it, the second reading for owner-feedback headings
     quotes: int  # the blockquote markers among those prefixes
     listed: bool  # True when a list marker is among them
 
 
 def _flat(line: str) -> str:
     """`line` in NFKC, without format characters (such as a zero-width
-    character, word joiner, BOM, soft hyphen or bidi control)."""
+    character, word joiner, BOM, soft hyphen or bidi control) and without
+    the four Hangul fillers, which show nothing either."""
     return "".join(ch for ch in unicodedata.normalize("NFKC", line)
-                   if unicodedata.category(ch) != "Cf")
+                   if unicodedata.category(ch) != "Cf" and ch not in _FILLERS)
 
 
 def _containers(line: str) -> Tuple[str, int, bool]:
@@ -252,13 +257,22 @@ def _read_line(raw: str) -> _Line:
     return _Line(raw, text, shown, quotes, listed)
 
 
+def _letter(ch: str) -> str:
+    """How _letters_name reads the letter `ch`: an ASCII letter as itself, a
+    letter of an East Asian script (its name starts with one of _EAST_ASIAN)
+    as a space, which matches nothing, and any other letter as ?, a possible
+    look-alike of any letter."""
+    if ch.isascii():
+        return ch
+    return " " if unicodedata.name(ch, "").startswith(_EAST_ASIAN) else "?"
+
+
 def _letters_name(text: str) -> bool:
     """True when the letters of `text`, run together and without accents
-    (NFKD), hold "owner" and "feedback". Each letter outside ASCII counts as
-    any letter, a possible look-alike, and any number of them may also stand
-    between two letters of a word."""
-    letters = "".join(ch if ch.isascii() else "?"
-                      for ch in unicodedata.normalize("NFKD", text) if ch.isalpha())
+    (NFKD), hold "owner" and "feedback". Each letter outside ASCII and the
+    East Asian scripts counts as any letter (_letter), and any number of
+    them may also stand between two letters of a word."""
+    letters = "".join(_letter(ch) for ch in unicodedata.normalize("NFKD", text) if ch.isalpha())
     return bool(_OWNER_RE.search(letters) and _FEEDBACK_RE.search(letters))
 
 
@@ -449,24 +463,27 @@ def _owner_start(lines: List[_Line], starts: List[Optional[int]]) -> Optional[in
     heading is a line, inside a code fence too, or a part of one between
     line separators that Markdown does not break at (such as U+2028), or a
     paragraph read as one line (its line breaks as spaces), or a paragraph
-    over an underline; a paragraph's heading starts at its first line."""
+    over an underline; a paragraph's heading starts at its first line. Each
+    is read twice, as written (`text`) and as GitHub shows it (`shown`), and
+    is a heading when either reading is one."""
     found: List[int] = []
     for i, line in enumerate(lines):
         parts = line.raw.splitlines()
-        texts = [line.shown] + ([_read_line(part).shown for part in parts]
-                                if len(parts) > 1 else [])
-        if any(map(_owner_heading, texts)):
+        reads = [line] + ([_read_line(part) for part in parts] if len(parts) > 1 else [])
+        if any(_owner_heading(text) for read in reads for text in {read.text, read.shown}):
             found.append(i)
             break
     for first in sorted({start for start in starts if start is not None}):
         last = first
         while last + 1 < len(lines) and starts[last + 1] == first:
             last += 1
-        text = " ".join(line.shown for line in lines[first:last + 1])
+        paragraph = lines[first:last + 1]
+        texts = {" ".join(line.text for line in paragraph),
+                 " ".join(line.shown for line in paragraph)}
         under = lines[last + 1].text if last + 1 < len(lines) else ""
-        if ((last > first and _owner_heading(text))
+        if ((last > first and any(map(_owner_heading, texts)))
                 or (_UNDERLINE_RE.fullmatch(under)
-                    and any(map(_names_owner_feedback, _views(text))))):
+                    and any(_names_owner_feedback(view) for text in texts for view in _views(text)))):
             found.append(first)
             break
     return min(found, default=None)

@@ -359,6 +359,58 @@ class OwnerFeedbackTests(unittest.TestCase):
                 body = "Intro line.\n\n%s\n\nPlease do it.\n" % line
                 self.assertIsNone(refusal("create", body, None))
 
+    # S4c: a letter of an East Asian script is no look-alike of a Latin one,
+    # so a short line in Chinese, Japanese or Korean names nothing; weekly
+    # suggestion titles are in Chinese
+    EAST_ASIAN_LINES = (
+        ("Chinese", "加快持续集成的速度以减少等待时间"),
+        ("Chinese with a Latin word", "加快 CI 的速度以减少等待"),
+        ("Japanese", "テストの待ち時間を短くする"),
+        ("Korean", "빌드 대기 시간 줄이기"),
+    )
+
+    def test_create_allows_short_lines_in_east_asian_scripts(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, line in self.EAST_ASIAN_LINES:
+            with self.subTest(form=name):
+                body = "Intro line.\n\n%s\n\nPlease do it.\n" % line
+                self.assertIsNone(refusal("create", body, None))
+        with self.subTest(form="a quoted suggestion title"):
+            body = ("## Problem\n\nThe weekly report made this suggestion:\n\n"
+                    "> 加快持续集成的速度以减少等待时间\n\n## Proposal\n\n"
+                    "- Cache the dependencies between runs.\n")
+            self.assertIsNone(refusal("create", body, None))
+
+    # S4c: the four Hangul fillers show nothing, so they are no words
+    FILLER_PADDED = (
+        ("Hangul fillers", "Owner feedback" + " \N{HANGUL FILLER}" * 5),
+        ("filler references", "Owner feedback" + " &#x3164;" * 5),
+        ("halfwidth Hangul fillers", "Owner feedback" + " \N{HALFWIDTH HANGUL FILLER}" * 5),
+    )
+
+    def test_create_refuses_a_short_line_padded_with_hangul_fillers(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, line in self.FILLER_PADDED:
+            with self.subTest(form=name):
+                body = "Intro line.\n\n%s\n\nPlease do it.\n" % line
+                self.assertIsNotNone(refusal("create", body, None))
+
+    # S4d: a line or a paragraph is a heading when either reading names
+    # owner feedback, as written or as GitHub shows it; as written,
+    # "feed&backsim;" spells feedbacksim
+    AS_WRITTEN = (
+        ("ATX heading", "## Owner feed&backsim;"),
+        ("underlined heading", "Owner feed&backsim;\n---"),
+        ("bold over two lines", "**Owner\nfeed&backsim;**"),
+    )
+
+    def test_create_refuses_owner_feedback_that_only_the_written_text_names(self):
+        refusal = proposal_flow.owner_feedback_refusal
+        for name, text in self.AS_WRITTEN:
+            with self.subTest(form=name):
+                body = "Intro line.\n\n%s\n\nPlease do it.\n" % text
+                self.assertIsNotNone(refusal("create", body, None))
+
     def test_owner_feedback_tail_starts_at_the_first_line_of_its_first_heading(self):
         # S4a: a heading over several lines, an underlined one included,
         # starts at its paragraph's first line; a body without a heading has
