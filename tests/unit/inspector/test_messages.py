@@ -74,7 +74,7 @@ class LineTests(unittest.TestCase):
 
     def test_proposal_states(self):
         base = fnd("ci:%s:CI" % REPO, "ci", url="")
-        texts = {"reviewed": "评审通过", "needs-decision": "评审未通过，需要你决定",
+        texts = {"reviewed": "评审通过",
                  "pending": "评审未完成，明天重试", "review-stuck": "两次没评审完，需要你看日志"}
         for code, text in texts.items():
             it = m.Item("ci", "demo", base, issue_url=URL, issue_no=12, state=code)
@@ -229,7 +229,9 @@ class OtherMessageTests(unittest.TestCase):
         self.assertEqual(m.sessions_stopped("token_mint_failed <x>"),
                          "提案会话没有运行：token_mint_failed &lt;x&gt;")
         self.assertEqual(m.rereview(12, "reviewed"), "#12 复评：评审通过")
-        self.assertEqual(m.rereview(12, "needs-decision"), "#12 复评：评审未通过，需要你决定")
+        self.assertEqual(m.rereview(12, "closed"), "#12 复评：没有通过的评审记录，已关闭，之后重新提案")
+        with self.assertRaises(ValueError):
+            m.rereview(12, "needs-decision")
         with self.assertRaises(ValueError):
             m.rereview(12, "create-retry")
         self.assertEqual(m.watchdog_stale(30, "12-10 09:00", "东京"),
@@ -243,6 +245,65 @@ class OtherMessageTests(unittest.TestCase):
         self.assertEqual(m.watchdog_future("<t>", "a<b>"),
                          "巡检的最后成功时间（&lt;t&gt;）在未来，两台主机的时钟可能不一致，"
                          "请检查a&lt;b&gt;和看门狗所在主机的时钟")
+
+    def test_review_failed_suffix(self):
+        it = m.Item("suggestion", "demo", fnd("k1", "suggestion", title="t"),
+                    state="review-failed", note="「Bump x」卡在 team review")
+        self.assertEqual(m._line(it), ("• 建议：t → 没建：「Bump x」卡在 team review，要点见线程", False))
+        it = m.Item("suggestion", "demo", fnd("k1", "suggestion", title="t"), state="review-failed")
+        with self.assertRaises(ValueError):
+            m._proposal(it)
+
+    def test_rereview_unchanged_and_closed(self):
+        self.assertEqual(m.rereview(12, "unchanged"), "#12 复评：没过评审，issue 没改，要点见线程")
+        self.assertEqual(m.rereview(12, "closed"), "#12 复评：没有通过的评审记录，已关闭，之后重新提案")
+
+    def test_stage_text(self):
+        self.assertEqual(m.stage_text(True, False), "plan-eng-review")
+        self.assertEqual(m.stage_text(False, True), "team review")
+        self.assertEqual(m.stage_text(True, True), "plan-eng-review 和 team review")
+
+    def test_stuck_at_cuts_but_leaves_the_escaping_to_the_line(self):
+        # An Item's note is raw text, escaped once when the line is rendered.
+        self.assertEqual(m.stuck_at("T", "team review"), "「T」卡在 team review")
+        self.assertEqual(m.stuck_at("x" * 70, "s"), "「%s…」卡在 s" % ("x" * 60))
+        self.assertEqual(m.stuck_at("a<b", "s"), "「a<b」卡在 s")
+        self.assertEqual(m.stuck_at("<" * 70, "s"), "「%s…」卡在 s" % ("<" * 60))
+        self.assertEqual(m.stuck_at(" a\n <!-- x --> b ", "team  review"), "「a b」卡在 team review")
+        it = m.Item("suggestion", "demo", fnd("k1", "suggestion", title="t"), state="review-failed",
+                    note=m.stuck_at("A & B <c>" + "<" * 60, "team review"))
+        line, _ = m._line(it)  # the cut keeps 60 visible characters: 9, then 51 of the "<"
+        self.assertEqual(line, "• 建议：t → 没建：「A &amp; B &lt;c&gt;%s…」卡在 team review，要点见线程"
+                         % ("&lt;" * 51))
+
+    def test_review_note(self):
+        self.assertEqual(
+            m.review_note("T", created=True, code="review", points=["a"],
+                          stage="team review", retry="12-20"),
+            "「T」没建：卡在 team review；证据不变时 12-20 再试\n• a")
+        self.assertEqual(m.review_note("T", created=False, code="invalid"),
+                         "「T」没改：会话没有留下完整的评审结果")
+        self.assertEqual(m.review_note("T", created=True, code="unavailable", responded=2, needed=3),
+                         "「T」没建：评审面板只有 2 个成员回复（至少要 3 个）")
+        out = m.review_note("T", created=True, code="check", points=["p%d" % i for i in range(10)])
+        lines = out.split("\n")
+        self.assertEqual(lines[1:], ["• p%d" % i for i in range(8)] + ["（另有 2 条）"])
+        long = m.review_note("T", created=True, code="github", points=["<" + "y" * 400])
+        self.assertEqual(long.split("\n")[1], "• &lt;" + "y" * 299 + "…")
+        with self.assertRaises(KeyError):
+            m.review_note("T", created=True, code="nope")
+
+    def test_review_note_for_a_refused_key_or_owner_feedback(self):
+        # R3: the approved wording, not the content check's
+        self.assertEqual(m.review_note("T", created=True, code="key"),
+                         "「T」没建：发现的键含不能写进 issue 的字符，没有写入")
+        self.assertEqual(m.review_note("T", created=False, code="owner-feedback"),
+                         "「T」没改：草稿新加或改动了 Owner feedback 段，没有写入")
+
+    def test_rereview_closed_as_a_duplicate(self):
+        # R4: the approved wording
+        self.assertEqual(m.rereview(12, "closed-duplicate"),
+                         "#12 复评：没有通过的评审记录，同一发现另有 issue，已按重复关闭")
 
     def test_dates_render_in_configured_timezone(self):
         when = datetime.datetime(2026, 12, 11, 23, 30, tzinfo=datetime.timezone.utc)

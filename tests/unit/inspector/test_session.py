@@ -18,7 +18,7 @@ REPO = "example-org/example-repo"
 TOKEN = "ghs_" + "A1b2C3d4" * 5
 
 
-def make_cfg(launcher=None, timeout=1800):
+def make_cfg(launcher=None, timeout=3600):
     return Config(
         timezone="UTC", state_dir="/tmp/unused", osv_binary="", slack=Slack(),
         model=ModelCfg(launcher=launcher or ["cc"], model="opus[1m]", cc_project="proj-x"),
@@ -81,6 +81,15 @@ class MintTokenTests(unittest.TestCase):
         self.assertEqual(call["timeout"], 60)
         self.assertEqual(slack.redact("x " + TOKEN + " y"), "x *** y")
 
+    def test_mint_token_permissions_argument(self):
+        r = FakeRunner({("bash",): Result(0, TOKEN + "\n", "")})
+        app = make_cfg().session_app
+        session.mint_token(r, app, REPO)
+        session.mint_token(r, app, REPO, session.SESSION_PERMISSIONS)
+        self.assertEqual(r.calls[0]["argv"][-1], session.TOKEN_PERMISSIONS)
+        self.assertEqual(r.calls[1]["argv"][-1], '{"issues":"read","metadata":"read"}')
+        self.assertEqual(session.SESSION_PERMISSIONS, '{"issues":"read","metadata":"read"}')
+
     def test_mint_token_failure_has_no_output(self):
         for res in (Result(1, TOKEN, "secret-looking stderr"), Result(0, "  \n", "")):
             r = FakeRunner({("bash",): res})
@@ -116,8 +125,10 @@ class RunSessionTests(TmpDirCase):
         self.assertNotIn("CC_USAGE", env)
         self.assertNotIn("GITHUB_TOKEN", env)
         self.assertEqual(env["KEEP_ME"], "yes")
+        self.assertEqual(env["BASH_DEFAULT_TIMEOUT_MS"], "1200000")
+        self.assertEqual(env["BASH_MAX_TIMEOUT_MS"], "1200000")
         self.assertEqual(call["cwd"], self.work)
-        self.assertEqual(call["timeout"], 1800)
+        self.assertEqual(call["timeout"], 3600)
         self.assertEqual(call["stdout_path"], os.path.join(self.work, "session-output.txt"))
 
     def test_hooks_json_has_one_pre_tool_use_guard(self):

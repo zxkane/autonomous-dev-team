@@ -26,10 +26,17 @@ def _label_names(issue) -> List[str]:
 
 
 def ci_findings(project, runs) -> List[Finding]:
-    """One finding per workflow whose latest completed run failed."""
+    """One finding per workflow whose latest completed run failed. Runs that a
+    pull request triggered (pull_request, pull_request_target, ...) are left
+    out, whichever branch they are listed under: they check the pull request,
+    whose author, a fork's included, picks what they run (for pull_request
+    even the workflow file, and so its name) and how they end. They are not
+    the health of main."""
     latest: dict[str, dict] = {}
     for run in runs:
         if run.get("status") != "completed":
+            continue
+        if str(run.get("event") or "").startswith("pull_request"):
             continue
         name = run["workflowName"]
         if name not in latest or run["createdAt"] > latest[name]["createdAt"]:

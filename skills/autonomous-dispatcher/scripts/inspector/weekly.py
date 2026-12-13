@@ -652,13 +652,13 @@ class _Run:
         self.report_sessions = 0
         self.report_kind = "fallback"
         self.root_ts: Optional[str] = None
-        self.work = None if dry_run else jobs.work_path(cfg, now)
+        self.work: Optional[str] = None  # made in execute, after the old ones are pruned
 
     def execute(self) -> int:
         try:
             if not self.dry_run:
                 jobs.prune_work(self.cfg, self.now)
-                os.makedirs(self.work, mode=0o700, exist_ok=True)
+                self.work = jobs.make_work_dir(self.cfg, self.now)
             self._run()
         except Exception as exc:  # noqa: BLE001 - reported below, never swallowed
             logger.error("weekly run failed at %s: %s", self.stage, error_text(exc),
@@ -782,19 +782,21 @@ class _Run:
         findings: Dict[str, Finding] = {}  # key -> finding, for the configured repos
         order: List[Tuple[str, Optional[Finding]]] = []  # (how to show it, finding)
         for e in entries:
-            key = "suggestion:%s:%s" % (e["repo"], e["slug"])
+            key = proposals.SUGGESTION_PREFIX + "%s:%s" % (e["repo"], e["slug"])
             finding = Finding(key=key, kind="suggestion", project=projects.get(e["repo"], ""),
                               repo=e["repo"], title=e["title"], detail=e["rationale"], url="",
                               needs_proposal=True)
             if e["kind"] == "config":
                 order.append(("config", finding))
             elif e["repo"] not in projects:
-                logger.info("suggestion %s names a repo that is not configured", key)
+                logger.info("suggestion %s names a repo that is not configured",
+                            guard.mask_tokens(key))
                 order.append(("plain", finding))
             else:
                 rec = state.findings.get(key)
                 if rec is not None and rec.status in ("declined", "expired"):
-                    logger.info("suggestion %s was %s before; dropped", key, rec.status)
+                    logger.info("suggestion %s was %s before; dropped", guard.mask_tokens(key),
+                                rec.status)
                     continue
                 hit = None
                 if e["repo"] in public:
@@ -802,7 +804,7 @@ class _Run:
                         "\n".join((e["title"], e["rationale"], e["slug"])), patterns)
                 if hit:
                     logger.warning("suggestion %s names private detail (pattern %s); not proposed",
-                                   key, hit)
+                                   guard.mask_tokens(key), hit)
                     order.append(("plain", finding))
                     continue
                 findings[key] = finding
@@ -817,6 +819,11 @@ class _Run:
                 unreadable.add(repo)
         plannable = [f for f in findings.values() if f.repo not in unreadable
                      and not (state.findings.get(f.key) and state.findings[f.key].issue)]
+        # A suggestion whose draft failed its review waits; it still shows in the message.
+        plannable, waiting = proposals.drop_waiting(plannable, state, self.now, cfg.timezone)
+        if waiting:
+            logger.info("waiting after a failed review: %s",
+                        guard.mask_tokens(", ".join(f.key for f in waiting)))
         actions, deferred, _held, stuck = proposals.plan_actions(
             plannable, state, marked, {}, state.created_today(self.now, cfg.timezone),
             cfg.limits.new_proposals_per_day, retry_limit=cfg.limits.retry_limit, now=self.now)
@@ -839,7 +846,8 @@ class _Run:
                 items.append(Item("suggestion", finding.project, finding))
             else:
                 rec = state.findings.get(finding.key)
-                item = make_item(finding, rec.issue if rec else None, codes.get(finding.key))
+                item = make_item(finding, rec.issue if rec else None, codes.get(finding.key),
+                                 note=out.root_notes.get(finding.key))
                 if item is not None:
                     items.append(item)
         items.extend(Item("fetch_failed", repo, stage="source") for repo in failed_fetches)
@@ -883,6 +891,8 @@ class _Run:
             self.state.threads[ref] = self.root_ts
         if details:
             self.slack.post(channel, details, thread_ts=self.root_ts)
+        for _ref, text in self.outcome.thread_notes:
+            self.slack.post(channel, text, thread_ts=self.root_ts)
 
 
 def run_weekly(cfg, deps: Deps, now: datetime.datetime, dry_run: bool) -> int:

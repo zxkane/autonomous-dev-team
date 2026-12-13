@@ -611,14 +611,16 @@ class GhWriteTests(GuardCase):
                 self.check([("gh issue comment 5 -R o/pub --body-file %s" % b, True)])
 
     def test_inspector_markers_pass(self):
-        # Sessions must write these two (P7).
+        # The dispatcher never reads these two, so the guard does not reserve
+        # them (P7). Only the program writes them; check_post refuses them in
+        # model text (test_check_post).
         for text in ("Problem.\n<!-- inspector-key: ci:o/pub:CI -->\n",
                      "Advisories.\n<!-- inspector-key: cveissue:o/pub -->\n",
                      "Brief.\n<!-- inspector-key: suggestion:o/pub:speed-up-ci -->\n",
                      "Reviews.\n<!-- inspector-review: round=1 plan-eng-review=pass "
-                     "codex=pass -->\n",
+                     "team=pass -->\n",
                      "Reviews.\n<!-- inspector-review: round=2 plan-eng-review=fail "
-                     "codex=pass -->\n"):
+                     "team=pass -->\n"):
             with self.subTest(text=text):
                 b = self.body(text)
                 self.check([("gh issue create -R o/pub --title t --body-file %s --label proposal"
@@ -2774,6 +2776,51 @@ class ReviewSessionTests(GuardCase):
             ("[ -f package.json ] && grep -q '\"test\"[[:space:]]*:' package.json && "
              "echo ok", True),
         ])
+
+
+class ReadOnlySessionTests(GuardCase):
+    def test_background_bash_denied(self):
+        allowed, reason = guard.decide(
+            "Bash", {"command": "ls", "run_in_background": True}, self.cfg, cwd=self.w)
+        self.assertFalse(allowed)
+        self.assertIn("foreground", reason)
+        for extra in ({"run_in_background": False}, {}):
+            with self.subTest(extra=extra):
+                allowed, reason = guard.decide(
+                    "Bash", dict(command="ls", **extra), self.cfg, cwd=self.w)
+                self.assertTrue(allowed, reason)
+
+    def test_review_command_allowed(self):
+        cfg = self.make_cfg(write_repos=[])
+        allowed, reason = guard.decide(
+            "Bash", {"command": "python3 -I /pkg/inspector/team_review.py /w/panel-0.json 1",
+                     "timeout": 1200000}, cfg, cwd=self.w)
+        self.assertTrue(allowed, reason)
+
+    def test_issue_writes_denied_without_write_repos(self):
+        cfg = self.make_cfg(write_repos=[])
+        for command in ("gh issue create -R o/pub --title t --body x --label proposal",
+                        "gh issue comment 5 -R o/pub --body x",
+                        "gh issue edit 5 -R o/pub --title t"):
+            with self.subTest(command=command):
+                self.assertFalse(self.bash(command, cfg=cfg)[0])
+
+    def test_check_post(self):
+        def post(text, repo="o/pub", public=True, secrets=()):
+            return guard.check_post("the body", text, repo=repo, public=public,
+                                    deny_patterns=["secretproj"], secrets=secrets)
+        self.assertTrue(post(guard.RESERVED_MARKERS[0] + " x"))
+        self.assertTrue(post("<!-- inspector-key: x -->"))
+        self.assertTrue(post("see INSPECTOR-REVIEW here"))
+        self.assertTrue(post("token ghs_" + "A" * 36))
+        self.assertTrue(post("has hunter2 inside", secrets=("hunter2",)))
+        self.assertTrue(post("about secretproj"))
+        self.assertIsNone(post("about secretproj", repo="o/priv", public=False))
+        self.assertIsNone(post("clean text"))
+        # An empty or blank secret is no secret: the text holds both, and passes.
+        self.assertIsNone(post("clean  text", secrets=("", "  ")))
+        reason = post("has hunter2 inside", secrets=("hunter2",))
+        self.assertNotIn("hunter2", reason)
 
 
 class FileToolTests(GuardCase):

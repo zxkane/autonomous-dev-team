@@ -1,9 +1,11 @@
 import datetime
 import json
+import os
 import re
 import unittest
+from unittest import mock
 
-from inspector import github
+from inspector import github, session
 from inspector.github import GhError, GitHub
 from inspector.model import IssueStatus
 from inspector.runner import Result
@@ -266,6 +268,94 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(github.normalize_login("example-bot[bot]"), "example-bot[bot]")
         self.assertEqual(github.normalize_login("example-owner"), "example-owner")
         self.assertEqual(github.normalize_login("app/"), "app/")
+
+
+class IssueWriteTests(unittest.TestCase):
+    def test_create_issue_argv_stdin_and_number(self):
+        url = "https://github.com/%s/issues/77\n" % REPO
+        r = FakeRunner({("gh", "issue", "create"): Result(0, "Creating...\n" + url, "")})
+        n = GitHub(r).create_issue(REPO, "A title", "the body", ["proposal", "x"])
+        self.assertEqual(n, 77)
+        call = r.calls[0]
+        self.assertEqual(call["argv"], [
+            "gh", "issue", "create", "-R", REPO, "--title", "A title", "--body-file", "-",
+            "--label", "proposal", "--label", "x"])
+        self.assertEqual(call["input"], "the body")
+
+    def test_create_issue_without_labels_passes_none(self):
+        url = "https://github.com/%s/issues/5" % REPO
+        r = FakeRunner({("gh",): Result(0, url, "")})
+        GitHub(r).create_issue(REPO, "t", "b", [])
+        self.assertFalse("--label" in r.calls[0]["argv"], "no --label expected")
+
+    def test_create_issue_url_case_insensitive_and_last_wins(self):
+        out = ("https://github.com/Other/Repo/issues/1\n"
+               "https://github.com/%s/issues/9\n" % REPO.upper())
+        r = FakeRunner({("gh",): Result(0, out, "")})
+        self.assertEqual(GitHub(r).create_issue(REPO, "t", "b", ["l"]), 9)
+
+    def test_create_issue_without_url_raises(self):
+        r = FakeRunner({("gh",): Result(0, "done, no link\n", "")})
+        with self.assertRaises(GhError) as cm:
+            GitHub(r).create_issue(REPO, "t", "b", ["l"])
+        self.assertEqual(cm.exception.stage, "create")
+
+    def test_create_issue_gh_failure(self):
+        r = FakeRunner({("gh",): Result(1, "", "boom\n")})
+        with self.assertRaises(GhError) as cm:
+            GitHub(r).create_issue(REPO, "t", "b", ["l"])
+        self.assertEqual(cm.exception.stage, "create")
+
+    def test_edit_issue(self):
+        r = FakeRunner({("gh",): Result(0, "", "")})
+        GitHub(r).edit_issue(REPO, 12, "New", "new body")
+        call = r.calls[0]
+        self.assertEqual(call["argv"], ["gh", "issue", "edit", "12", "-R", REPO,
+                                        "--title", "New", "--body-file", "-"])
+        self.assertEqual(call["input"], "new body")
+
+    def test_issue_text(self):
+        r = FakeRunner({("gh", "issue", "view"): ok({"title": "T", "body": "B"})})
+        self.assertEqual(GitHub(r).issue_text(REPO, 4), ("T", "B"))
+        self.assertEqual(r.calls[0]["argv"], ["gh", "issue", "view", "4", "-R", REPO,
+                                              "--json", "title,body"])
+
+    def test_issue_text_null_body_and_bad_output(self):
+        r = FakeRunner({("gh",): ok({"title": "T", "body": None})})
+        self.assertEqual(GitHub(r).issue_text(REPO, 4), ("T", ""))
+        r = FakeRunner({("gh",): ok([1])})
+        with self.assertRaises(GhError):
+            GitHub(r).issue_text(REPO, 4)
+
+
+class TokenEnvTests(unittest.TestCase):
+    def test_token_env_replaces_host_credentials(self):
+        stale = {"GITHUB_TOKEN": "x", "GH_HOST": "h", "GH_REPO": "r",
+                 "GH_ENTERPRISE_TOKEN": "e", "GITHUB_ENTERPRISE_TOKEN": "e2",
+                 "GH_TOKEN": "old", "KEEP_ME": "yes"}
+        with mock.patch.dict(os.environ, stale):
+            r = FakeRunner({("gh",): ok([])})
+            GitHub(r, "tok123").open_issues(REPO)
+        env = r.calls[0]["env"]
+        self.assertEqual(env.get("GH_TOKEN"), "tok123")
+        self.assertFalse("GITHUB_TOKEN" in env, "GITHUB_TOKEN must be removed")
+        for name in session.GH_HOST_NAMES:
+            self.assertFalse(name in env, "%s must be removed" % name)
+        self.assertEqual(env.get("KEEP_ME"), "yes")
+
+    def test_env_built_at_each_call(self):
+        r = FakeRunner({("gh",): ok([])})
+        gh = GitHub(r, "tok")
+        with mock.patch.dict(os.environ, {"LATE_VAR": "1"}):
+            gh.open_issues(REPO)
+        gh.open_issues(REPO)
+        self.assertEqual(r.calls[0]["env"].get("LATE_VAR"), "1")
+        self.assertFalse("LATE_VAR" in r.calls[1]["env"], "env is rebuilt per call")
+
+    def test_no_token_means_no_env(self):
+        r = FakeRunner({("gh",): ok([])})
+        GitHub(r).open_issues(REPO)
+        self.assertIsNone(r.calls[0]["env"])
 
 
 if __name__ == "__main__":

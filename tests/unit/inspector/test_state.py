@@ -103,6 +103,39 @@ class StateStoreTests(unittest.TestCase):
         self.assertEqual(s.created_today(NOW, "Asia/Shanghai"), 2)
         self.assertEqual(s.created_today(NOW, "UTC"), 0)
 
+    def test_review_failures_round_trip(self):
+        s = st.State()
+        s.review_failures["k"] = st.ReviewFailure(at=NOW, ids=("GHSA-a", "CVE-1"))
+        self.store.save(s)
+        back = self.store.load()
+        self.assertEqual(back.review_failures, s.review_failures)
+        self.assertEqual(s.to_json()["review_failures"],
+                         {"k": {"at": NOW.isoformat(), "ids": ["GHSA-a", "CVE-1"]}})
+        self.assertEqual(st.State.from_json({"findings": {}}).review_failures, {})
+
+    def test_detach_issue(self):
+        ref = "example-org/example-repo#9"
+        s = st.State()
+        s.findings["issue"] = _record(kind="cveissue", issue=ref)
+        s.findings["a"] = _record(kind="cve", issue=ref)
+        s.findings["b"] = _record(kind="cve", issue=ref)
+        s.findings["ci"] = _record(kind="ci", issue="example-org/example-repo#7")
+        s.threads[ref] = "1700000000.000100"
+        self.assertEqual(s.detach_issue(ref), 3)
+        self.assertNotIn("issue", s.findings)
+        self.assertIsNone(s.findings["a"].issue)
+        self.assertIsNone(s.findings["b"].issue)
+        self.assertEqual(s.findings["ci"].issue, "example-org/example-repo#7")
+        self.assertEqual(s.threads[ref], "1700000000.000100")
+        self.assertEqual(s.detach_issue("example-org/example-repo#7"), 1)
+        self.assertIn("ci", s.findings)
+        self.assertIsNone(s.findings["ci"].issue)
+        self.assertEqual(s.detach_issue("example-org/example-repo#99"), 0)
+
+    def test_local_day(self):
+        when = datetime.datetime(2026, 12, 12, 17, 0, tzinfo=UTC)
+        self.assertEqual(st.local_day(when, "Asia/Shanghai"), datetime.date(2026, 12, 13))
+
 
 if __name__ == "__main__":
     unittest.main()

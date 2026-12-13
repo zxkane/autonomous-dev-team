@@ -1,10 +1,12 @@
 """gh CLI client. Every call goes through a Runner; failures raise GhError."""
 import datetime
 import json
+import os
 import re
 from typing import Dict, List, Optional, Tuple
 
 from inspector.model import IssueStatus
+from inspector.session import GH_HOST_NAMES
 
 GH_TIMEOUT = 120
 MARKER_RE = re.compile(r"<!--\s*inspector-key:\s*(.+?)\s*-->")
@@ -50,12 +52,26 @@ _JSON_PRS = ("number,title,author,updatedAt,createdAt,headRefName,"
 
 
 class GitHub:
-    def __init__(self, runner):
+    def __init__(self, runner, token: Optional[str] = None):
+        """With a token, every gh call authenticates as that token (the App
+        that writes issues); without one it uses the host's own gh login."""
         self.runner = runner
+        self._token = token
+
+    def _env(self) -> Optional[Dict[str, str]]:
+        if not self._token:
+            return None
+        env = dict(os.environ)
+        env.pop("GITHUB_TOKEN", None)
+        for name in GH_HOST_NAMES:
+            env.pop(name, None)
+        env["GH_TOKEN"] = self._token
+        return env
 
     def _gh(self, stage, args, input=None, stdout_path=None):
         res = self.runner.run(["gh"] + list(args), input=input,
-                              timeout=GH_TIMEOUT, stdout_path=stdout_path)
+                              timeout=GH_TIMEOUT, stdout_path=stdout_path,
+                              env=self._env())
         if res.returncode != 0:
             lines = (res.stderr or "").strip().splitlines()
             raise GhError(stage, lines[0] if lines else "exit %d" % res.returncode)
@@ -155,6 +171,31 @@ class GitHub:
             "issue", "view", str(n), "-R", repo, "--json", "body"])
         body = data.get("body") if isinstance(data, dict) else None
         return body if isinstance(body, str) else ""
+
+    def issue_text(self, repo, n) -> Tuple[str, str]:
+        data = self._json("issue_text", [
+            "issue", "view", str(n), "-R", repo, "--json", "title,body"])
+        if not isinstance(data, dict):
+            raise GhError("issue_text", "unexpected gh output")
+        title, body = data.get("title"), data.get("body")
+        return (title if isinstance(title, str) else "",
+                body if isinstance(body, str) else "")
+
+    def create_issue(self, repo, title, body, labels) -> int:
+        """Create an issue (body on stdin) and return its number."""
+        args = ["issue", "create", "-R", repo, "--title", title, "--body-file", "-"]
+        for label in labels:
+            args += ["--label", label]
+        out = self._gh("create", args, input=body)
+        found = re.findall(r"https://github\.com/%s/issues/(\d+)" % re.escape(repo), out,
+                           re.IGNORECASE)
+        if not found:
+            raise GhError("create", "no issue URL in the gh output")
+        return int(found[-1])
+
+    def edit_issue(self, repo, n, title, body) -> None:
+        self._gh("edit", ["issue", "edit", str(n), "-R", repo, "--title", title,
+                          "--body-file", "-"], input=body)
 
     def comments(self, repo, n):
         pages = self._json("comments", [

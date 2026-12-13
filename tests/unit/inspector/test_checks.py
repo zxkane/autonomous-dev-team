@@ -46,6 +46,24 @@ class CiTests(unittest.TestCase):
         after = checks.ci_findings(PROJECT, pruned)
         self.assertEqual([f.key for f in before], [f.key for f in after])
 
+    def test_ci_ignores_pull_request_runs(self):
+        # A pull request from a fork whose branch is named main is listed under
+        # --branch main, and the fork picks both its workflow file (the name)
+        # and its result. Such runs neither report nor clear a failure.
+        def run(number, workflow, conclusion, event):
+            return {"databaseId": number, "workflowName": workflow, "status": "completed",
+                    "conclusion": conclusion, "createdAt": "2026-12-10T12:00:00Z",
+                    "url": "https://github.com/example-org/example-repo/actions/runs/%d" % number,
+                    "event": event}
+
+        runs = jfixture("runs.json") + [
+            run(4001, "Fork lint --> shown <!-- x", "failure", "pull_request"),
+            run(4002, "CI", "success", "pull_request_target"),
+            run(4003, "Release", "failure", "pull_request_review")]
+        found = checks.ci_findings(PROJECT, runs)
+        self.assertEqual([f.key for f in found], ["ci:example-org/example-repo:CI"])
+        self.assertTrue(found[0].url.endswith("/1006"))
+
 
 class IssueTests(unittest.TestCase):
     def setUp(self):

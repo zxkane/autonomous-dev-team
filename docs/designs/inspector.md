@@ -23,7 +23,8 @@ acts on the reply.
 
 In scope:
 
-- Daily checks: failing workflows on `main`, `stalled` issues,
+- Daily checks: failing workflows on `main` (runs triggered by pull requests
+  are ignored), `stalled` issues,
   pipeline-state issues with no activity for a while, whether the dispatcher
   is ticking, high/critical vulnerabilities.
 - Weekly analysis over a 7-day window, plus at most three suggestions.
@@ -38,7 +39,8 @@ Non-goals (a run that does any of these has failed, even if it completes):
   write access.
 - The inspector stopping without anyone knowing.
 - Merging pull requests, adding the `autonomous` label, deleting anything.
-  The only close the inspector performs is on a proposal that has expired.
+  The inspector closes only its own proposals: one that has expired, and one
+  without a passing review record (see the issue flow below).
 - Managing host OS patches, changing CI runners, or touching other projects'
   dispatchers.
 
@@ -71,7 +73,11 @@ Checks per project:
 1. CI: the latest run of each workflow on `main` that is still
    failing. Workflow runs are retained for only a few days, so the finding key
    uses the workflow name, never a run id; otherwise the first failing run of a
-   streak changes as old runs expire and the finding is re-sent.
+   streak changes as old runs expire and the finding is re-sent. Runs that a
+   pull request triggered (`pull_request`, `pull_request_target` and the other
+   `pull_request` events) are ignored: they check the pull request, whose
+   author, a fork's included, chooses what runs, and they are not the health
+   of `main`.
 2. Pipeline issues: any issue labelled `stalled`, and any issue in an
    in-flight state label (`in-progress`, `pending-review`, `reviewing`,
    `pending-dev`) with no activity for the idle threshold. The last pipeline
@@ -118,13 +124,40 @@ Findings and weekly suggestions that need a code change share one flow.
    pipeline repository for pipeline problems). Issues in public repositories
    reference only that repository's own data and are scanned for private names
    before creation.
-2. A restricted model session creates it with the issue-creation skill, labels
-   it `proposal`, and embeds `<!-- inspector-key: ... -->` in the body for
-   de-duplication.
-3. The same session runs an engineering plan review and a second-model review
-   unattended and records the verdict as an issue comment. If both pass, the
-   label becomes `proposal-reviewed`. If not, the issue is revised and reviewed
-   once more; if it still fails, chat marks it "needs your decision".
+2. A restricted, read-only model session drafts the issue locally (title and
+   body files in its work directory). It cannot write to GitHub. The inspector
+   program adds the `<!-- inspector-key: ... -->` line to the body for
+   de-duplication. It checks the key before the session starts, as it checks
+   every text it posts, and refuses a key that could end the comment or would
+   not read back.
+3. The same session reviews the draft before anything is filed: an engineering
+   plan review (plan-eng-review) plus an llm-team panel, in at most two rounds.
+   Only after the review passes does the inspector program create the issue
+   (or edit the body of an existing one), post each round's review comment and
+   then swap the label from `proposal` to `proposal-reviewed` according to the
+   marker in that comment. If the review does not pass, nothing is written to
+   GitHub: chat gets one line with the reason, the review points go in the
+   thread, and the finding waits (see the limits below). If the review comment
+   cannot be posted, the program closes the new issue as not planned, unbinds
+   its finding and counts a failed attempt, so the finding is proposed again.
+   A proposal found without a passing review marker is closed the same way,
+   whichever of a key's open issues it is, after the program has read it
+   again and only while it still has `proposal`, no passing marker and no
+   pipeline label; an update planned for it runs first. The close comes
+   before the comment that explains it. The daily job does not propose a
+   weekly suggestion again, though a later weekly report may suggest it
+   again, through review; its comment says so and how to go ahead with it
+   now. A close
+   counts no failed attempt only when the key has several open issues and
+   the closed one is not the ledger's. While an issue of the key stays open
+   after the run's closes, the comment of such a close instead says it is a
+   duplicate and names the issue that carries the finding; when the run
+   closes them all, it is worded like any other close, except that of a
+   weekly suggestion's closes only one says how to go ahead with it (the
+   one that counted, or else the lowest-numbered) and the others are
+   worded as its duplicates. A close made before the run fails still gets
+   its comment. A close that reports an error counts only when the issue
+   now reads as closed as not planned.
 4. The chat message links the issue and states the replies understood: OK adds
    `autonomous`, "no" closes it.
 5. A `proposal` or `proposal-reviewed` issue with no reply after 14 days is
@@ -159,7 +192,7 @@ already in the pipeline (labelled `autonomous`, a pipeline-state label or
 |---|---|
 | OK, or "do #N" | If the issue has `proposal-reviewed`: add `autonomous`, remove `proposal-reviewed`. Otherwise explain and do nothing. |
 | "no" | Close as not planned with a comment. |
-| Change request | Append to the issue body, relabel to `proposal`; the next run re-reviews and posts again. |
+| Change request | Append to the end of the issue body under `## Owner feedback`, relabel to `proposal`; the next run re-reviews and posts again. Drafts keep everything from the first such heading to the end of the body, so feedback written higher up would freeze the text below it. |
 | "retry #N" | Remove `stalled` so the dispatcher picks it up again. |
 
 The chat agent never creates issues, never labels an unreviewed issue
@@ -173,7 +206,17 @@ that bypasses review; the owner can add the label on GitHub directly.
   appearance.
 - Before creating an issue the inspector searches open issues for the same
   inspector key.
-- At most 3 new proposals per day.
+- At most 3 new proposals per day. Only sessions that create an issue count,
+  and a slot is taken before the session starts; updates and re-reviews take
+  none.
+- A draft that failed its review is not tried again while its evidence is
+  unchanged: it waits 7 local days. New evidence ends the wait on the next
+  day: a new advisory ID for the vulnerability issue, or, for a re-review, an
+  issue body edited after the session's issue was read (an edit made earlier
+  in the run was in what it reviewed). An unavailable panel (fewer than the
+  required members answered in the last round) or incomplete review files
+  (an earlier round with fewer answers included) are retried the next day and
+  reported as stuck after two attempts.
 - Declined or expired findings drop out of daily messages and are only counted
   weekly. A still-present high/critical vulnerability is raised again after 30
   days.
@@ -189,9 +232,96 @@ that bypasses review; the owner can add the label on GitHub directly.
   handler.
 - A model session receives only collected summaries, and in public repositories
   only text from trusted authors (the owner, the pipeline's own app, and the
-  dependency bot). Other authors' text is never given to a model.
-- The session's GitHub token is minted per repository with only `issues: write`
-  and `metadata: read`.
+  dependency bot). Other authors' text is never given to a model. Every
+  session's prompt treats what it is given as data, not instructions; the one
+  exception is the owner's feedback, which a re-review follows. The program
+  writes no draft that adds, changes or drops owner
+  feedback, whatever form its heading takes: any heading form (#, underlined,
+  HTML, a bold line or a short label line), a line of at most six words, or
+  a line that starts with a bold, italic or HTML span (an HTML span runs
+  to the first closing tag after its text; spans are read with the word
+  after them), a `#` run or a label (the words before a punctuation mark,
+  a symbol or a letter that looks like a punctuation mark, such as U+02D0
+  (a colon), U+A4F8 (a full stop), U+01C0 (a bar) or U+0294 (a question
+  mark), in its first six words, other than an
+  apostrophe or a hyphen (`-`, U+2010 or U+2011) between two letters, so
+  code spans, links, strikethroughs and every other dash count too) whose
+  letters, run together, hold owner and feedback. Such a lead-in may also
+  start on a later line of a paragraph, read with the lines after it
+  until they hold seven words. A line without words (empty tags,
+  invisible characters, a blank Braille pattern) costs that reading
+  nothing, and starts one only when it could open a lead-in (with a `#`
+  run, a `*` or `_` run, or a tag or a comment) and is the last line of
+  that kind above the next words. Paragraphs are read as GitHub reads
+  them: a paragraph ends before a blank line (nothing but spaces and tabs
+  after its container prefixes), a thematic break (three or more `*`, `-`
+  or `_` of one kind, with only spaces and tabs between them, such as
+  `***` or `- - -`, also after a list marker), a setext underline under
+  it at its blockquote depth (a run of `=` or of `-` on a line without a
+  list marker), each as written and indented at most three spaces, an
+  ATX heading, a code fence's own line, a list item, or a line quoted
+  deeper than its first line. Any other line is its text: a line such
+  as `*`, `**`, `__` or `-=`, a line of invisible characters or no-break
+  spaces, and a line quoted less deeply (a lazy continuation line). The
+  lines after a line whose text is empty (invisible characters, no-break
+  spaces) are also read as a paragraph of their own, up to the next such
+  line, as a reader who takes it for a blank line reads them. A list
+  item's content starts further right, so a thematic break or an
+  underline indented four or more spaces, as GitHub reads one inside an
+  item (`- text` over `    ---` is a heading in the item), also splits a
+  paragraph: the lines on each side of it are read as paragraphs of their
+  own too, and an underline also underlines the lines above it. At the top
+  level GitHub reads such a line as text, so a paragraph that names owner
+  feedback over `    ---` is refused there too (a known over-refusal).
+  Each line and each paragraph is read twice, as written and as GitHub
+  shows it (character references and backslash escapes decoded, a
+  decimal reference with more than seven digits after its leading zeros
+  as U+FFFD, as any value above U+10FFFF, a comment's words counted, its markers read as spaces and a quote or list
+  marker after them stripped, `<!-->` and `<!--->` taken as whole
+  comments), and is such a heading when either reading is one; an http or
+  https URL's words do not count, and a URL ends at a space, a
+  parenthesis, an angle or square bracket or any character outside
+  printable ASCII. Both readings follow Unicode normalisation, with format
+  characters and the four Hangul fillers dropped, and a letter of another
+  script counts as a possible look-alike of any letter. A letter of an
+  East Asian script (CJK, kana with its marks such as U+30FC `ー`, Hangul,
+  Bopomofo or Yi) counts as a possible look-alike only when it stands
+  next to a letter of another script; elsewhere it is ignored.
+  Because only the letters count, `## Known errors and feedback` counts
+  too ("known errors" holds "owner"), and so does a short line in
+  Cyrillic, Greek or another script outside East Asia with a long enough
+  run of letters, such as `Ускорить сборку` (a known over-refusal); a
+  short line in Chinese, Japanese or Korean, such as a weekly suggestion
+  title, does not. Where the owner's section ends is not computed: telling
+  it the way GitHub does would take a CommonMark-exact block parser
+  (fences, HTML blocks, containers). A new issue's body has no
+  owner-feedback heading, and an update or a re-review keeps everything
+  from the issue's first one to the end of the body, compared without the
+  key marker (its line goes only when nothing but spaces and tabs is
+  left, so the owner's text on that line stays) and apart from trailing
+  spaces and runs of blank lines (lines of only spaces and tabs; a line
+  of other whitespace, such as U+00A0 or U+3000, is kept as text), and
+  adds none to an issue without one; every change goes above that heading. So that the session
+  knows where that text starts, an update's or a re-review's input.json
+  holds it as `owner_feedback_tail` (null when the issue has none), read
+  as the program compares it, in UTF-8 with each character as itself, not
+  as a `\u` escape: the draft's body must end with it verbatim,
+  in a re-review it is the owner's feedback, and text above it is not the
+  owner's, whatever its heading says. The program still compares the
+  draft's tail with the issue's. Feedback written in the middle of the
+  body therefore freezes everything below it, and a re-review cannot
+  change that text; the owner writes feedback at the end, where the
+  change-request reply puts it.
+- The session's GitHub token is minted per repository with only `issues: read`
+  and `metadata: read`. The inspector program mints a separate token with
+  `issues: write` for each write it makes, after the session has ended.
+  The llm-team panel runs without a GitHub token and without gh's host
+  settings (`GH_HOST`, `GH_REPO` and the enterprise tokens), whatever its
+  caller's environment holds.
+- The guard has no writable repository and denies `gh issue create`, `comment`
+  and `edit` and background commands. The program checks every model-written
+  text (title, body, update note, review points) with `check_post` before it
+  writes it to GitHub.
 - A PreToolUse guard hook checks every Bash and write call of the session. It
   rejects merging, deleting, pushing, label changes outside the proposal
   labels, and any write that contains the pipeline's reserved marker text
@@ -222,13 +352,20 @@ path, login in the REST form `<slug>[bot]`, token script), `trusted_authors`
 (REST-form logins), `deny_patterns`, `extra_write_dirs`, `limits` (optional;
 defaults: 3 proposals per day, 6 idle hours, 15 tick-freshness minutes, 14
 proposal-expiry days, 30 CVE re-raise days, 10 root-message lines, 3 weekly
-suggestions, 7 weekly-window days, 1800 s session timeout, 7200 s lock wait,
-2 retries), `pipeline_repo`, `projects` (id, repo, public flag, local
+suggestions, 7 weekly-window days, 3600 s session timeout, 7200 s lock wait,
+2 retries), `review` (the panel: `llm_team`, the path of the llm-team
+launcher; `team_config`, the path of its team file; `team`, default
+`inspector`; `min_responders`, default 3; `timeout_seconds`, default 900),
+`pipeline_repo`, `projects` (id, repo, public flag, local
 directory, tick log, cron marker, optional metrics path, head-path prefixes
 excluded from development metrics), `host` (disk paths, state glob) and
 `watchdog` (target instance, region, last-success path, label, stale hours,
 re-alert hours). Each job validates only the keys it needs: the watchdog does
-not require a project list.
+not require a project list. `review.llm_team` and `review.team_config` are
+required by the daily and weekly jobs. `team_config` must be set explicitly:
+cron does not read the shell's startup files, so llm-team never sees
+`LLM_TEAM_CONFIG` and would fall back to the example configuration shipped
+with the skill.
 
 ## Schedule
 

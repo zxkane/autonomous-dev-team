@@ -151,7 +151,9 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 # reserved in the form every reader matches, so a family's name alone (without
 # its colon) and a suggestion slug that contains one stay writable; knowledge
 # is an ordinary word, so only its marker form is reserved. The inspector-key
-# and inspector-review markers are never reserved: sessions must write them.
+# and inspector-review markers are not reserved here: only the inspector program
+# writes them (sessions have no GitHub write), and check_post refuses model
+# text that carries either.
 # The review wrapper's other verdict words (_VERDICT_RE in autonomous-review.sh,
 # such as LGTM and Changes requested) are not reserved either: their finder
 # (_fetch_agent_verdict_body in lib-review-poll.sh) reads only comments bound to
@@ -772,6 +774,9 @@ def decide(tool_name: str, tool_input: dict, cfg: GuardConfig, *,
             if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
                 raise _Deny("the tool call is malformed (no tool name or input object)")
             if tool_name == "Bash":
+                if tool_input.get("run_in_background"):
+                    raise _Deny("run the command in the foreground: a background Bash "
+                                "call outlives the guard's check of what it does")
                 _judge_bash(tool_input.get("command"), cfg, cwd, secrets)
             elif tool_name in _FILE_TOOLS:
                 _judge_file_tool(tool_name, tool_input, cfg, cwd)
@@ -2852,18 +2857,48 @@ def _read_body_file(path, ctx, write):
 
 
 def _check_text(what, text, repo, public, ctx):
+    _scan_text(what, text, repo, public, ctx.cfg.deny_patterns, ctx.secrets)
+
+
+def _scan_text(what, text, repo, public, deny_patterns, secrets):
     for marker in RESERVED_MARKERS:
         if marker in text:
             raise _Deny("%s contains %r, which the dispatcher would read as its own record; "
                         "leave it out" % (what, marker))
-    if _GITHUB_TOKEN.search(text) or any(secret in text for secret in ctx.secrets):
+    if _GITHUB_TOKEN.search(text) or any(secret in text for secret in secrets):
         raise _Deny("%s contains a GitHub token; leave it out" % what)
     for kind, found, _ in _CREDENTIAL_SHAPES:
         if found.search(text):
             raise _Deny("%s contains what looks like a credential (%s); leave it out"
                         % (what, kind))
     if public:
-        pattern = scan_public(text, ctx.cfg.deny_patterns)
+        pattern = scan_public(text, deny_patterns)
         if pattern:
             raise _Deny("%s matches the private-detail pattern %s and %s is public; remove "
                         "that detail" % (what, pattern, repo))
+
+
+# Written only by the inspector program; text a model wrote must not carry them.
+PROGRAM_MARKERS = ("inspector-key", "inspector-review")
+
+
+def check_post(what: str, text: str, *, repo: str, public: bool, deny_patterns: List[str],
+               secrets: Sequence[str] = ()) -> Optional[str]:
+    """Why the program must not post model-written text to GitHub, or None.
+
+    Denies what a session's own gh write is denied (the dispatcher's reserved
+    markers, GitHub tokens and credential shapes, private details in a public
+    repository), the inspector-key and inspector-review markers, and any of
+    secrets. The reason never contains a secret or a token.
+    """
+    secrets = tuple(s for s in secrets if isinstance(s, str) and s.strip())
+    try:
+        lowered = text.lower()
+        for marker in PROGRAM_MARKERS:
+            if marker in lowered:
+                raise _Deny("%s contains %r, which only the inspector program writes; "
+                            "leave it out" % (what, marker))
+        _scan_text(what, text, repo, public, deny_patterns, secrets)
+    except _Deny as deny:
+        return mask_tokens(deny.reason, secrets)
+    return None

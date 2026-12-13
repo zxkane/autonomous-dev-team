@@ -17,6 +17,10 @@ OUTPUT_FILE = "session-output.txt"
 TAIL_LINES = 40
 TOKEN_TIMEOUT = 60
 TOKEN_PERMISSIONS = '{"issues":"write","metadata":"read"}'
+# The model session only reads GitHub; the inspector program writes with TOKEN_PERMISSIONS.
+SESSION_PERMISSIONS = '{"issues":"read","metadata":"read"}'
+# One Bash call may run a review panel (up to 900 s), so the default 120 s is too short.
+BASH_TIMEOUT_MS = "1200000"
 CC_USER = "adt-inspector"
 SESSION_SHELL = "/bin/bash"
 # The guard judges these tools; the matcher names the ones no tool list has
@@ -43,11 +47,11 @@ class SessionOutcome:
     output_tail: str
 
 
-def mint_token(runner, app, repo: str) -> str:
+def mint_token(runner, app, repo: str, permissions: str = TOKEN_PERMISSIONS) -> str:
     owner, _, name = repo.partition("/")
     res = runner.run(
         ["bash", "-c", 'source "$1" && get_gh_app_token "$2" "$3" "$4" "$5" "$6"', "_",
-         app.token_script, app.app_id, app.pem_path, owner, name, TOKEN_PERMISSIONS],
+         app.token_script, app.app_id, app.pem_path, owner, name, permissions],
         timeout=TOKEN_TIMEOUT)
     token = res.stdout.strip() if res.returncode == 0 else ""
     if not token:
@@ -88,6 +92,8 @@ def _session_env(cfg, gh_token: Optional[str]) -> dict:
         env["GH_TOKEN"] = gh_token
     else:
         env.pop("GH_TOKEN", None)
+    env["BASH_DEFAULT_TIMEOUT_MS"] = BASH_TIMEOUT_MS
+    env["BASH_MAX_TIMEOUT_MS"] = BASH_TIMEOUT_MS
     env["CLAUDE_CODE_SHELL"] = SESSION_SHELL
     env["SHELL"] = SESSION_SHELL
     return env

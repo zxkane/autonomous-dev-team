@@ -47,6 +47,33 @@ class SlackTests(unittest.TestCase):
         slack.Slack(TOKEN, fake).post("C1", "hi")
         self.assertNotIn("thread_ts", json.loads(fake.calls[0][2].decode()))
 
+    def test_post_masks_tokens_and_registered_secrets(self):
+        # Model-written text (draft titles, review points) reaches Slack.
+        slack.register_secret("plain-registered-value")
+        fake = FakePost({"ok": True, "ts": "1.2"})
+        github_token = "ghp_" + "a1B2c3D4e5" * 4
+        slack.Slack(TOKEN, fake).post(
+            "C1", "a plain-registered-value b %s c %s d" % (github_token, TOKEN))
+        data = fake.calls[0][2].decode()
+        for secret in ("plain-registered-value", github_token, TOKEN):
+            self.assertNotIn(secret, data)
+        self.assertEqual(json.loads(data)["text"], "a *** b *** c *** d")
+
+    def test_post_leaves_plain_text_unchanged(self):
+        # None of the masked shapes matches what the messages carry: advisory
+        # IDs, commit SHAs, GitHub and Actions links, Chinese text.
+        text = ("12-12 巡检\n"
+                "• alpha main 上「CI」失败（<https://github.com/example-org/alpha/actions/runs/"
+                "20012345678/job/56789012345|运行记录>）\n"
+                "• beta 依赖有 2 个高危/严重漏洞（GHSA-1111-2222-3333、CVE-2099-0011）"
+                "→ 提案 <https://github.com/example-org/beta/issues/77|#77>（评审通过）\n"
+                "「Fix A &amp; B &lt;now&gt;」卡在 team review：commit "
+                "0123456789abcdef0123456789abcdef01234567 (c0ffee1) breaks ghost_tests and "
+                "gh_pages_build_with_a_very_long_name in ASIA-PACIFIC, xoxo")
+        fake = FakePost({"ok": True, "ts": "1.2"})
+        slack.Slack(TOKEN, fake).post("C1", text)
+        self.assertEqual(json.loads(fake.calls[0][2].decode())["text"], text)
+
     def test_slack_error_never_contains_token(self):
         fake = FakePost({"ok": False, "error": "channel_not_found"})
         log = logging.getLogger("inspector.test_slack")

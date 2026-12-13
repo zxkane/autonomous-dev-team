@@ -6,22 +6,38 @@ import logging
 import os
 import re
 import string
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
+from . import guard
 from .github import normalize_login, parse_time
 from .model import Finding
-from .state import Record, State
+from .review import REVIEW_RE
+from .state import Record, ReviewFailure, State, local_day
 
 logger = logging.getLogger("inspector.proposals")
 
 CVE_PREFIX = "cveissue:"
+SUGGESTION_PREFIX = "suggestion:"  # the key of a weekly suggestion
 PIPELINE_LABELS = ("autonomous", "in-progress", "pending-review", "reviewing",
                    "pending-dev", "stalled")
 OPEN_PROPOSAL_LABELS = ("proposal", "proposal-reviewed")
-REVIEW_RE = re.compile(
-    r"<!--\s*inspector-review:\s*round=(1|2)\s+plan-eng-review=(pass|fail)"
-    r"\s+codex=(pass|fail)\s*-->")
-UNREVIEWED_AFTER = datetime.timedelta(hours=1)
+REVIEW_RETRY_DAYS = 7
+UNREVIEWED_COMMENT = (
+    "Closed by the inspector: this issue has no passing review record. Proposals are "
+    "filed only after their review passes; the finding will be proposed again through review.")
+# The daily job does not propose a weekly suggestion again (it does not
+# collect them); only a later weekly report may suggest it again, through
+# review. So its close says that and names the owner's override.
+UNREVIEWED_SUGGESTION_COMMENT = (
+    "Closed by the inspector: this issue has no passing review record. Proposals are "
+    "filed only after their review passes. The daily job does not propose a weekly "
+    "suggestion again; a later weekly report may suggest it again, through review. To go "
+    "ahead with it now, reopen it and replace its proposal label with autonomous.")
+# A duplicate's close: its finding stays with the other issue, so neither
+# text above fits, and for a suggestion the advice to relabel it would put a
+# second issue for the suggestion into the pipeline.
+DUPLICATE_COMMENT = ("Closed by the inspector as a duplicate: this issue has no passing review "
+                     "record, and %s carries the same finding.")
 PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "proposal.md")
 PUBLIC_RULE = ('- $repo is public: write only facts about this repository. Call any other '
                'project "a downstream project". Never mention private repository names, '
@@ -30,15 +46,37 @@ PUBLIC_RULE = ('- $repo is public: write only facts about this repository. Call 
 
 @dataclasses.dataclass
 class Action:
-    kind: str  # "create" | "update" | "rereview" | "promote" (a label swap, no session)
+    # "create" | "update" | "rereview" | "promote" (a label swap, no session)
+    # | "close" (a proposal without a passing review, no session)
+    kind: str
     repo: str
     key: str
     findings: List[Finding] = dataclasses.field(default_factory=list)
     issue_no: Optional[int] = None
+    others: Tuple[int, ...] = ()  # a close: the other open issues with the same key
+
+    @property
+    def duplicate(self) -> bool:
+        """A close of one of several open issues with the same key."""
+        return bool(self.others)
 
 
 def cve_issue_key(repo: str) -> str:
     return CVE_PREFIX + repo
+
+
+def unreviewed_comment(key: str) -> str:
+    """The comment that says why a proposal without a passing review was closed."""
+    if key.startswith(SUGGESTION_PREFIX):
+        return UNREVIEWED_SUGGESTION_COMMENT
+    return UNREVIEWED_COMMENT
+
+
+def duplicate_comment(number: Optional[int]) -> str:
+    """The comment that says why a duplicate without a passing review was
+    closed. `number` is the issue that the ledger ties the key to, in the
+    same repository, or None when the ledger names none."""
+    return DUPLICATE_COMMENT % ("#%d" % number if number is not None else "another issue")
 
 
 def _ref(repo: str, n: int) -> str:
@@ -90,12 +128,12 @@ def _fold(state: State, findings: List[Finding], ref: str) -> None:
 
 
 def record_created(state: State, action: Action, issue_ref: str,
-                   now: datetime.datetime, tz_name: str, *,
-                   body: Optional[str] = None) -> None:
+                   now: datetime.datetime, *, body: Optional[str] = None) -> None:
     """Record a verified new issue. A CVE batch issue claims only the findings
     with at least one advisory ID in its `body`, and none when the body could
     not be read (None): the others stay unattached, and the next daily run's
-    update adds them to the same issue."""
+    update adds them to the same issue. The day's cap was counted when the
+    session began (proposal_flow), not here."""
     kind = "cveissue" if action.key.startswith(CVE_PREFIX) else (
         action.findings[0].kind if action.findings else "ci")
     _ensure_record(state, action.key, kind, action.findings, action.repo, now)
@@ -107,12 +145,13 @@ def record_created(state: State, action: Action, issue_ref: str,
                            "update", issue_ref, len(action.findings) - len(claimed),
                            len(action.findings))
         _fold(state, claimed, issue_ref)
-    state.add_created(now, tz_name)
     state.attempts.pop(action.key, None)
+    state.review_failures.pop(action.key, None)
 
 
 def record_updated(state: State, action: Action, issue_ref: str) -> None:
     _fold(state, action.findings, issue_ref)
+    state.review_failures.pop(action.key, None)
 
 
 def record_failure(state: State, key: str, retry_limit: int) -> bool:
@@ -122,6 +161,53 @@ def record_failure(state: State, key: str, retry_limit: int) -> bool:
 
 def record_reviewed(state: State, key: str) -> None:
     state.attempts.pop(key, None)
+    state.review_failures.pop(key, None)
+
+
+def record_review_failure(state: State, key: str, ids: Iterable[str],
+                          now: datetime.datetime) -> None:
+    """Remember a draft that did not pass review, with the evidence it covered."""
+    state.review_failures[key] = ReviewFailure(now, tuple(sorted(set(ids))))
+
+
+def review_waiting(state: State, key: str, ids: Iterable[str], now: datetime.datetime,
+                   tz: str, *, edited: Optional[datetime.datetime] = None) -> bool:
+    """True while a failed review for `key` blocks another try: on the day of
+    the failure always; later not when a CVE key has an ID the failed draft did
+    not cover, nor when the issue body was edited after the failure (new
+    evidence waits for the next local day); otherwise until REVIEW_RETRY_DAYS
+    local days have passed."""
+    failure = state.review_failures.get(key)
+    if failure is None:
+        return False
+    days = (local_day(now, tz) - local_day(failure.at, tz)).days
+    if days < 1:
+        return True
+    if key.startswith(CVE_PREFIX) and set(ids) - set(failure.ids):
+        return False
+    if edited is not None and edited > failure.at:
+        return False
+    return days < REVIEW_RETRY_DAYS
+
+
+def drop_waiting(findings: List[Finding], state: State, now: datetime.datetime,
+                 tz: str) -> Tuple[List[Finding], List[Finding]]:
+    """(kept, waiting): the findings whose proposal is not blocked by a failed
+    review, and those that are. A repo's CVE findings share one key and are
+    judged together by the union of their IDs."""
+    cve_ids: Dict[str, set] = {}
+    for f in findings:
+        if f.kind == "cve":
+            cve_ids.setdefault(f.repo, set()).update(f.ids)
+    kept: List[Finding] = []
+    waiting: List[Finding] = []
+    for f in findings:
+        if f.kind == "cve":
+            key, ids = cve_issue_key(f.repo), cve_ids[f.repo]
+        else:
+            key, ids = f.key, f.ids
+        (waiting if review_waiting(state, key, ids, now, tz) else kept).append(f)
+    return kept, waiting
 
 
 def _rank(action: Action) -> int:
@@ -141,6 +227,13 @@ def _hands_off(st) -> bool:
     """True when the inspector must leave an issue alone: it is closed, or it
     has entered the pipeline (any of PIPELINE_LABELS)."""
     return st.state != "OPEN" or bool(set(st.labels) & set(PIPELINE_LABELS))
+
+
+def _awaits_review(st) -> bool:
+    """True while an issue is a proposal waiting for its review: open, out of
+    the pipeline and labelled `proposal`. Only such an issue is re-reviewed,
+    promoted or closed for want of a review."""
+    return not _hands_off(st) and "proposal" in st.labels
 
 
 def plan_actions(propose: List[Finding], state: State,
@@ -213,7 +306,7 @@ def _comment_time(comment) -> Optional[datetime.datetime]:
 
 
 def _bot_markers(gh, repo: str, n: int, app_login: str):
-    """(created_at, round, eng_pass, codex_pass) for every review marker the
+    """(created_at, round, eng_pass, team_pass) for every review marker the
     bot posted on issue n, oldest first. A comment without a `created_at`, or
     with one that cannot be read, is skipped, and nothing about it is logged:
     its markers cannot be ordered, and ordering them as the oldest would give
@@ -240,62 +333,84 @@ def last_review_at(gh, repo: str, n: int, app_login: str) -> Optional[datetime.d
     return markers[-1][0] if markers else None
 
 
+def _passed(markers) -> bool:
+    """True when the latest of _bot_markers' markers passed both parts."""
+    return bool(markers) and markers[-1][2] and markers[-1][3]
+
+
+def still_unreviewed(gh, repo: str, n: int, app_login: str) -> bool:
+    """Read issue n again, right before it is closed for want of a review:
+    True only while find_rereviews would still close it, that is while it is
+    open, out of the pipeline, labelled `proposal` and without a passing
+    latest review marker of the app."""
+    st = gh.issue_status(repo, n)
+    if not _awaits_review(st):
+        return False
+    return not _passed(_bot_markers(gh, repo, n, app_login))
+
+
 def find_rereviews(gh, repo: str, app_login: str, state: State, now: datetime.datetime,
-                   *, retry_limit: int = 2) -> List[Action]:
+                   *, retry_limit: int = 2, tz: str = "UTC") -> List[Action]:
     """For each open proposal of the app that carries `proposal` and is not
-    in the pipeline: a rereview action when it needs a review (R21 a, b, c),
-    or a promote action when its latest review marker passed (round 1 or 2)
-    and no body edit followed it. Then only the swap to `proposal-reviewed`
-    is missing (it failed on an earlier run), and making it needs no session."""
+    in the pipeline: a close action when it has no passing review record (no
+    marker, or the latest one did not pass), whatever its age and attempts.
+    Every open issue of a key is looked at for that; a close of one of
+    several issues with the same key names the others in `others`. Otherwise, for
+    the key's first issue only and while the key is under retry_limit: a
+    rereview action when its body was edited after the passing marker
+    (unless a failed re-review is still being waited out, see
+    review_waiting), or a promote action when no edit followed it. Then only
+    the swap to `proposal-reviewed` is missing (it failed on an earlier run),
+    and making it needs no session."""
     actions = []
     for key, numbers in gh.marked_issue_numbers(repo, app_login).items():
-        if state.attempts.get(key, 0) >= retry_limit:
-            continue
-        n = numbers[0]
-        st = gh.issue_status(repo, n)
-        if _hands_off(st) or "proposal" not in st.labels:
-            continue
-        markers = _bot_markers(gh, repo, n, app_login)
-        kind = None
-        if markers:
-            created, round_, eng, codex = markers[-1]
-            edited = st.last_edited_at is not None and st.last_edited_at > created
-            if edited or (round_ == 1 and not (eng and codex)):
-                kind = "rereview"
-            elif eng and codex:
-                kind = "promote"
-        elif st.created_at is not None and now - st.created_at > UNREVIEWED_AFTER:
-            kind = "rereview"
-        if kind:
-            actions.append(Action(kind, repo, key, [], n))
+        for n in numbers:
+            st = gh.issue_status(repo, n)
+            if not _awaits_review(st):
+                continue
+            markers = _bot_markers(gh, repo, n, app_login)
+            if not _passed(markers):
+                actions.append(Action("close", repo, key, [], n,
+                                      others=tuple(m for m in numbers if m != n)))
+                continue
+            if n != numbers[0] or state.attempts.get(key, 0) >= retry_limit:
+                continue
+            created = markers[-1][0]
+            if st.last_edited_at is not None and st.last_edited_at > created:
+                if not review_waiting(state, key, (), now, tz, edited=st.last_edited_at):
+                    actions.append(Action("rereview", repo, key, [], n))
+            else:
+                actions.append(Action("promote", repo, key, [], n))
     return actions
 
 
 def apply_review(gh, repo: str, n: int, app_login: str) -> str:
-    """"reviewed" (after swapping `proposal` for `proposal-reviewed`),
-    "needs-decision" or "pending", from the latest review marker of the app.
-    "hands-off" when the issue is closed or has entered the pipeline: no label
-    edit, and the caller reports nothing and counts no attempt."""
+    """"reviewed" (after swapping `proposal` for `proposal-reviewed`) or
+    "pending", from the latest review marker of the app: it must have passed
+    both parts and no body edit may follow it. "hands-off" when the issue is
+    closed or has entered the pipeline: no label edit, and the caller reports
+    nothing and counts no attempt."""
     markers = _bot_markers(gh, repo, n, app_login)
     st = gh.issue_status(repo, n)
     if _hands_off(st):
         return "hands-off"
     if not markers:
         return "pending"
-    created, round_, eng, codex = markers[-1]
+    created, _, eng, team = markers[-1]
     edited = st.last_edited_at
     if edited is not None and edited > created:
         return "pending"  # the marker reviewed an older body
-    if eng and codex:
+    if eng and team:
         gh.edit_labels(repo, n, add=["proposal-reviewed"], remove=["proposal"])
         return "reviewed"
-    return "needs-decision" if round_ == 2 else "pending"
+    return "pending"
 
 
 def begin_update(gh, repo: str, n: int) -> bool:
-    """Right before an update session: False when the issue is closed or in a
-    state plan_actions would hold; otherwise make sure it carries `proposal`,
-    not `proposal-reviewed`, so no label claims a review the new body lacks."""
+    """Right before the program writes an update whose draft passed its
+    review: False when the issue is closed or in a state plan_actions would
+    hold; otherwise make sure it carries `proposal`, not `proposal-reviewed`,
+    so no label claims a review the new body lacks."""
     st = gh.issue_status(repo, n)
     if st.state != "OPEN" or _holds(st.labels):
         return False
@@ -309,24 +424,34 @@ def verify_created(gh, repo: str, key: str, app_login: str) -> Optional[int]:
     if not numbers:
         return None
     if len(numbers) > 1:
-        logger.warning("several open issues carry %s: %s; using %d", key,
+        logger.warning("several open issues carry %s: %s; using %d", guard.mask_tokens(key),
                        ", ".join(str(x) for x in sorted(numbers)), min(numbers))
     return min(numbers)
 
 
-def render_prompt(action: Action, *, workdir: str, code_dir: str, public: bool) -> str:
+def render_prompt(action: Action, *, workdir: str, code_dir: str, public: bool,
+                  review_commands: Tuple[str, str]) -> str:
+    """The proposal session's prompt. review_commands are the shell commands
+    that run round 1 and round 2 of the team review."""
     with open(PROMPT_FILE, encoding="utf-8") as fh:
         template = string.Template(fh.read())
     public_rule = string.Template(PUBLIC_RULE).substitute(repo=action.repo) if public else ""
+    round_1, round_2 = review_commands
     return template.substitute(
         repo=action.repo, workdir=workdir, code_dir=code_dir, key=action.key,
         issue=str(action.issue_no) if action.issue_no is not None else "none",
-        action=action.kind, public_rule=public_rule)
+        action=action.kind, public_rule=public_rule,
+        review_round_1=round_1, review_round_2=round_2)
 
 
 def session_input(action: Action, *, public: bool, dependabot_prs: List[dict],
-                  code_dir: str) -> dict:
-    return {
+                  code_dir: str, owner_feedback_tail: Optional[str]) -> dict:
+    """The session's input.json. An update's or a rereview's also holds
+    owner_feedback_tail: the text its draft's body must end with, the
+    issue's from its first owner-feedback heading on as the program
+    compares it, or None when the issue has none. A create starts from no
+    issue and has no such field."""
+    data = {
         "action": action.kind, "repo": action.repo, "public": public, "key": action.key,
         "issue": action.issue_no,
         "findings": [{"kind": f.kind, "key": f.key, "title": f.title, "detail": f.detail,
@@ -336,3 +461,6 @@ def session_input(action: Action, *, public: bool, dependabot_prs: List[dict],
                            for p in dependabot_prs],
         "code_dir": code_dir,
     }
+    if action.kind in ("update", "rereview"):
+        data["owner_feedback_tail"] = owner_feedback_tail
+    return data
