@@ -56,8 +56,19 @@ class GitHubTests(unittest.TestCase):
     def test_failed_log_returns_the_whole_log(self):
         text = "\n".join("line%d" % i for i in range(500)) + "\n"
         r = FakeRunner({("gh", "run", "view"): ok(text)})
-        self.assertEqual(GitHub(r).failed_log(REPO, 99), text)
+        self.assertEqual(GitHub(r).failed_log(REPO, 99, "/work/run/gh-cache-x"), text)
         self.assertEqual(r.calls[0]["argv"], ["gh", "run", "view", "99", "-R", REPO, "--log-failed"])
+
+    def test_failed_log_keeps_gh_cache_in_the_given_directory(self):
+        # gh keeps the run's log archive in its cache directory; the caller
+        # removes this one after the call.
+        r = FakeRunner({("gh", "run", "view"): ok("x\n")})
+        with mock.patch.dict(os.environ, {"KEEP_ME": "yes"}):
+            GitHub(r).failed_log(REPO, 99, "/work/run/gh-cache-x")
+        env = r.calls[0]["env"]
+        self.assertEqual((env.get("XDG_CACHE_HOME"), env.get("TMPDIR")),
+                         ("/work/run/gh-cache-x", "/work/run/gh-cache-x"))
+        self.assertEqual(env.get("KEEP_ME"), "yes", "the host's own environment is kept")
 
     def test_issue_status_parses_graphql(self):
         body = {"data": {"repository": {"issue": {

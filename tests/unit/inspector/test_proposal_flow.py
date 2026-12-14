@@ -105,6 +105,9 @@ class SessionSetupTests(JobCase):
             with open(finding["log_file"], encoding="utf-8") as fh:
                 seen["file"] = fh.read()
             seen["finding"] = finding
+            read = next(c for c in world.calls if c["argv"][:3] == ["gh", "run", "view"])
+            seen["cache"] = read["env"].get("XDG_CACHE_HOME")
+            seen["cache_left"] = os.path.exists(seen["cache"])
             drafts_issue()(world, sess)
 
         self.world.on_session = look
@@ -126,12 +129,25 @@ class SessionSetupTests(JobCase):
                          [["gh", "run", "view", "1", "-R", ALPHA, "--log-failed"]])
         self.assertNotIn((reads[0]["env"] or {}).get("GH_TOKEN"), self.world.tokens,
                          "the host's gh reads the log, not the session's App token")
+        # gh's copy of the run's log archive goes to a directory of the run,
+        # outside the session's, and is gone before the session starts.
+        self.assertEqual(os.path.dirname(seen["cache"]), os.path.dirname(sess["cwd"]))
+        self.assertEqual(reads[0]["env"].get("TMPDIR"), seen["cache"])
+        self.assertFalse(seen["cache_left"], "the cache directory is removed after the read")
 
     def test_a_ci_log_that_cannot_be_read_is_left_out(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]  # no failed_logs entry: the read fails
-        self.world.on_session = drafts_issue()
+        left = []
+
+        def look(world, sess):
+            read = next(c for c in world.calls if c["argv"][:3] == ["gh", "run", "view"])
+            left.append(os.path.exists(read["env"]["XDG_CACHE_HOME"]))
+            drafts_issue()(world, sess)
+
+        self.world.on_session = look
         with self.assertLogs("inspector.proposal_flow", level="WARNING") as logs:
             self.run_daily()
+        self.assertEqual(left, [False], "the cache directory is removed after a failed read too")
         finding = self.world.sessions[0]["input"]["findings"][0]
         self.assertNotIn("log_excerpt", finding)
         self.assertNotIn("log_file", finding)

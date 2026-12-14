@@ -1052,8 +1052,10 @@ class ProposalRunner:
         """The failed run log of each CI finding of the action, read with the
         host's gh and written, cleaned, to ci-log-<i>.txt in the session's
         work directory (which is purged with it before any public session).
-        A log that cannot be read or written is left out with a warning: the
-        session then drafts from the finding alone."""
+        gh's own copy of the run's log archive goes to a directory of the
+        run, outside the session's, removed right after the read. A log that
+        cannot be read or written is left out with a warning: the session
+        then drafts from the finding alone."""
         logs: Dict[str, proposals.CiLog] = {}
         secrets = slack.registered_secrets()
         for i, f in enumerate(f for f in action.findings if f.kind == "ci"):
@@ -1061,8 +1063,10 @@ class ProposalRunner:
             if run is None:
                 continue
             path = os.path.join(workdir, "ci-log-%d.txt" % i)
+            cache = None
             try:
-                text = cilog.clean(self.gh.failed_log(action.repo, run), secrets)
+                cache = tempfile.mkdtemp(prefix="gh-cache-", dir=self.work)
+                text = cilog.clean(self.gh.failed_log(action.repo, run, cache), secrets)
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(text)
@@ -1070,6 +1074,9 @@ class ProposalRunner:
                 logger.warning("cannot read the failed log of %s run %d; the session drafts "
                                "without it: %s", action.repo, run, error_text(exc))
                 continue
+            finally:
+                if cache is not None:
+                    shutil.rmtree(cache, ignore_errors=True)
             logs[f.key] = proposals.CiLog(path, cilog.excerpt(text))
         return logs
 
