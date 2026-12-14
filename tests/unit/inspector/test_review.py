@@ -381,6 +381,22 @@ class VerifyTests(WorkCase):
         self.assertTrue(v.rounds[1].passed)
         self.assertEqual(v.draft.title, "T")
 
+    def test_verify_pass_in_the_last_round(self):
+        # Two revisions: rounds 1 and 2 fail, the last round passes.
+        self.draft()
+        failing = {"round": 1, "eng": self.eng(), "team": [
+            {"member": "a", "index": 1, "confirmed": True, "why": "yes"}]}
+        entries = []
+        for n in range(1, review.MAX_ROUNDS):
+            self.panel(n, "old-%d" % n, three("fail", a=ans("fail", "wrong job")))
+            entries.append(dict(failing, round=n))
+        self.panel(review.MAX_ROUNDS, self.sha(), three())
+        entries.append({"round": review.MAX_ROUNDS, "eng": self.eng(), "team": []})
+        self.result(entries)
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual((v.outcome, v.reason), ("pass", None))
+        self.assertEqual([r.passed for r in v.rounds], [False] * (review.MAX_ROUNDS - 1) + [True])
+
     def test_verify_unadjudicated_point_counts_as_confirmed(self):
         self.draft()
         self.panel(1, self.sha(), three(a=ans("fail", "p1", "p2")))
@@ -453,7 +469,8 @@ class VerifyTests(WorkCase):
             "no file": None,
             "not json": "{",
             "empty rounds": {"rounds": []},
-            "three rounds": {"rounds": [ok, dict(ok, round=2), dict(ok, round=3)]},
+            "too many rounds": {"rounds": [dict(ok, round=n)
+                                           for n in range(1, review.MAX_ROUNDS + 2)]},
             "numbering": {"rounds": [dict(ok, round=2)]},
             "bad eng": {"rounds": [dict(ok, eng={"verdict": "maybe", "points": []})]},
         }.items():
@@ -583,6 +600,15 @@ class TextTests(unittest.TestCase):
         self.assertIsNone(review.REVIEW_RE.fullmatch(
             "<!-- inspector-review: round=1 plan-eng-review=pass codex=pass -->"))
 
+    def test_review_re_reads_the_marker_of_every_round_and_no_later_one(self):
+        for n in range(1, review.MAX_ROUNDS + 1):
+            with self.subTest(round=n):
+                m = review.REVIEW_RE.fullmatch(review.marker(self.make_round(n)))
+                self.assertEqual(m.groups(), (str(n), "pass", "pass"))
+        for n in (0, review.MAX_ROUNDS + 1, 10 + review.MAX_ROUNDS):
+            with self.subTest(round=n):
+                self.assertIsNone(review.REVIEW_RE.search(review.marker(self.make_round(n))))
+
     def test_comment_body_lists_points_without_marker(self):
         pts = (review.Point("a", 1, "step 2 is wrong", True, ""),
                review.Point("a", 2, "title vague", False, "title names the job"))
@@ -649,6 +675,18 @@ class TextTests(unittest.TestCase):
         cut = review.evidence_text(data)
         self.assertLessEqual(len(cut), 20000)
         self.assertTrue(cut.endswith("(evidence cut)"))
+
+    def test_evidence_text_gives_the_panel_a_ci_log_excerpt(self):
+        finding = {"kind": "ci", "key": "ci:o/r:CI", "title": "CI is red", "detail": "d",
+                   "url": "u", "severity": None, "ids": [], "log_file": "/secret/place/ci-log-0.txt",
+                   "log_excerpt": "== build\n##[error]boom"}
+        text = review.evidence_text({"findings": [finding], "dependabot_prs": []})
+        self.assertIn("\nlog excerpt (the failed run's error lines; the drafting session had "
+                      "the whole log):\n== build\n##[error]boom", text)
+        self.assertNotIn("/secret/place", text)
+        finding["log_excerpt"] = 7
+        with self.assertRaises(ValueError):
+            review.evidence_text({"findings": [finding]})
 
     def test_panel_prompt_fills_template(self):
         text = review.panel_prompt(repo="o/r", action="update", evidence="EV", title="TT",

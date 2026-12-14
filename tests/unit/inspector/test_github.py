@@ -53,11 +53,10 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(r.calls[0]["argv"], ["gh", "api", "--paginate", "--slurp",
                                               "repos/%s/issues/4/comments" % REPO])
 
-    def test_failed_log_keeps_last_lines(self):
+    def test_failed_log_returns_the_whole_log(self):
         text = "\n".join("line%d" % i for i in range(500)) + "\n"
         r = FakeRunner({("gh", "run", "view"): ok(text)})
-        out = GitHub(r).failed_log(REPO, 99, max_lines=3)
-        self.assertEqual(out, "line497\nline498\nline499")
+        self.assertEqual(GitHub(r).failed_log(REPO, 99), text)
         self.assertEqual(r.calls[0]["argv"], ["gh", "run", "view", "99", "-R", REPO, "--log-failed"])
 
     def test_issue_status_parses_graphql(self):

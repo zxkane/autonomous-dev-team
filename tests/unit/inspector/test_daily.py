@@ -444,6 +444,16 @@ class ProposalTests(DailyCase):
                       % ALPHA, self.posts[0]["text"])
         self.assertEqual(self.state().findings["cveissue:" + ALPHA].issue, "%s#77" % ALPHA)
 
+    def test_a_cve_session_reads_no_run_log(self):
+        self.world.osv_reports["alpha"] = two_advisories()
+        self.world.on_session = drafts_issue()
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(len(self.world.sessions), 1)
+        self.assertEqual([c for c in self.world.calls if c["argv"][:3] == ["gh", "run", "view"]],
+                         [])
+        for finding in self.world.sessions[0]["input"]["findings"]:
+            self.assertNotIn("log_excerpt", finding)
+
     def test_batch_proposal_claims_only_the_advisories_its_body_names(self):
         # P9: the session left CVE-2099-0011 out of the body; it stays unattached
         # and the next run's update adds it to the same issue.

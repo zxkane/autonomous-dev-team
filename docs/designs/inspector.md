@@ -131,8 +131,13 @@ Findings and weekly suggestions that need a code change share one flow.
    every text it posts, and refuses a key that could end the comment or would
    not read back.
 3. The same session reviews the draft before anything is filed: an engineering
-   plan review (plan-eng-review) plus an llm-team panel, in at most two rounds.
-   Only after the review passes does the inspector program create the issue
+   plan review (plan-eng-review) plus an llm-team panel, in at most three
+   rounds; after a round that does not pass, it narrows the draft once and
+   runs the next. The prompt asks for a body under 5000 characters that
+   proposes the smallest change the evidence shows. A CI finding comes with
+   the failed run's log, read by the program with the host's `gh`: the
+   session gets the whole cleaned log as a file, and the panel the error
+   lines with the finding. Only after the review passes does the inspector program create the issue
    (or edit the body of an existing one), post each round's review comment and
    then swap the label from `proposal` to `proposal-reviewed` according to the
    marker in that comment. If the review does not pass, nothing is written to

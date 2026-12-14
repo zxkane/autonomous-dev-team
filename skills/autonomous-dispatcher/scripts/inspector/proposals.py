@@ -6,12 +6,12 @@ import logging
 import os
 import re
 import string
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from . import guard
 from .github import normalize_login, parse_time
 from .model import Finding
-from .review import REVIEW_RE
+from .review import MAX_ROUNDS, REVIEW_RE
 from .state import Record, ReviewFailure, State, local_day
 
 logger = logging.getLogger("inspector.proposals")
@@ -39,9 +39,19 @@ UNREVIEWED_SUGGESTION_COMMENT = (
 DUPLICATE_COMMENT = ("Closed by the inspector as a duplicate: this issue has no passing review "
                      "record, and %s carries the same finding.")
 PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "proposal.md")
+# The length the prompt asks a new issue's body to stay under. Only the
+# prompt says it: a longer body is not refused (MAX_BODY is the hard limit).
+DRAFT_TARGET_CHARS = 5000
 PUBLIC_RULE = ('- $repo is public: write only facts about this repository. Call any other '
                'project "a downstream project". Never mention private repository names, '
                'hostnames, account, instance or channel IDs, email addresses or internal links.')
+
+
+class CiLog(NamedTuple):
+    """A CI finding's failed run log: the file in the session's work directory
+    that holds the whole cleaned log, and the excerpt the panel also sees."""
+    path: str
+    excerpt: str
 
 
 @dataclasses.dataclass
@@ -430,33 +440,47 @@ def verify_created(gh, repo: str, key: str, app_login: str) -> Optional[int]:
 
 
 def render_prompt(action: Action, *, workdir: str, code_dir: str, public: bool,
-                  review_commands: Tuple[str, str]) -> str:
+                  review_commands: Sequence[str]) -> str:
     """The proposal session's prompt. review_commands are the shell commands
-    that run round 1 and round 2 of the team review."""
+    that run the rounds of the team review, one per round, round 1 first."""
+    if len(review_commands) != MAX_ROUNDS:
+        raise ValueError("%d review commands for %d rounds" % (len(review_commands), MAX_ROUNDS))
     with open(PROMPT_FILE, encoding="utf-8") as fh:
         template = string.Template(fh.read())
     public_rule = string.Template(PUBLIC_RULE).substitute(repo=action.repo) if public else ""
-    round_1, round_2 = review_commands
+    reports = ["%s/review/eng-review-%d.md in round %d" % (workdir, n, n)
+               for n in range(1, MAX_ROUNDS + 1)]
     return template.substitute(
         repo=action.repo, workdir=workdir, code_dir=code_dir, key=action.key,
         issue=str(action.issue_no) if action.issue_no is not None else "none",
-        action=action.kind, public_rule=public_rule,
-        review_round_1=round_1, review_round_2=round_2)
+        action=action.kind, public_rule=public_rule, draft_chars=DRAFT_TARGET_CHARS,
+        max_rounds=MAX_ROUNDS, eng_reports=", ".join(reports[:-1]) + " and " + reports[-1],
+        review_rounds="\n".join("   round %d: %s" % (n, command)
+                                for n, command in enumerate(review_commands, 1)))
 
 
 def session_input(action: Action, *, public: bool, dependabot_prs: List[dict],
-                  code_dir: str, owner_feedback_tail: Optional[str]) -> dict:
+                  code_dir: str, owner_feedback_tail: Optional[str],
+                  ci_logs: Optional[Mapping[str, CiLog]] = None) -> dict:
     """The session's input.json. An update's or a rereview's also holds
     owner_feedback_tail: the text its draft's body must end with, the
     issue's from its first owner-feedback heading on as the program
     compares it, or None when the issue has none. A create starts from no
-    issue and has no such field."""
+    issue and has no such field. ci_logs maps a CI finding's key to its
+    failed run log: that finding also holds log_file and log_excerpt."""
+    ci_logs = ci_logs or {}
+    findings = []
+    for f in action.findings:
+        item = {"kind": f.kind, "key": f.key, "title": f.title, "detail": f.detail,
+                "url": f.url, "severity": f.severity, "ids": sorted(f.ids)}
+        log = ci_logs.get(f.key)
+        if log is not None:
+            item["log_file"], item["log_excerpt"] = log.path, log.excerpt
+        findings.append(item)
     data = {
         "action": action.kind, "repo": action.repo, "public": public, "key": action.key,
         "issue": action.issue_no,
-        "findings": [{"kind": f.kind, "key": f.key, "title": f.title, "detail": f.detail,
-                      "url": f.url, "severity": f.severity, "ids": sorted(f.ids)}
-                     for f in action.findings],
+        "findings": findings,
         "dependabot_prs": [{"number": p["number"], "title": p["title"], "url": p["url"]}
                            for p in dependabot_prs],
         "code_dir": code_dir,

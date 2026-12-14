@@ -208,10 +208,10 @@ class GitHub:
                 out.append(page)
         return out
 
-    def failed_log(self, repo, run_id, max_lines=200) -> str:
-        out = self._gh("failed_log", [
-            "run", "view", str(run_id), "-R", repo, "--log-failed"])
-        return "\n".join(out.splitlines()[-max_lines:])
+    def failed_log(self, repo, run_id) -> str:
+        """The log of a run's failed jobs, as `gh run view --log-failed` prints
+        it (cilog cleans it)."""
+        return self._gh("failed_log", ["run", "view", str(run_id), "-R", repo, "--log-failed"])
 
     def issue_status(self, repo, n) -> IssueStatus:
         owner, _, name = repo.partition("/")
