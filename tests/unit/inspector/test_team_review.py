@@ -47,8 +47,27 @@ class TeamReviewTests(unittest.TestCase):
 
     def test_usage_errors_exit_2(self):
         self.assertEqual(self.call([])[0], 2)
-        self.assertEqual(self.call([self.cfg_path, "3"])[0], 2)
+        self.assertEqual(self.call([self.cfg_path, "0"])[0], 2)
+        self.assertEqual(self.call([self.cfg_path, str(review.MAX_ROUNDS + 1)])[0], 2)
         self.assertEqual(self.call([os.path.join(self.work, "nope.json"), "1"])[0], 2)
+
+    def test_the_review_has_three_rounds(self):
+        self.assertEqual(review.MAX_ROUNDS, 3)
+
+    def test_every_round_up_to_the_last_runs(self):
+        d = os.path.join(self.work, review.DRAFT_DIR)
+        write(os.path.join(d, review.TITLE_FILE), "T")
+        write(os.path.join(d, review.BODY_FILE), "B")
+        write(os.path.join(self.work, "input.json"), json.dumps({"findings": [], "dependabot_prs": []}))
+        runner = PanelWriter({name: "VERDICT: pass\n" for name in ("a.md", "b.md", "c.md")})
+        for n in range(1, review.MAX_ROUNDS + 1):
+            with self.subTest(round=n):
+                rc, out, _ = self.call([self.cfg_path, str(n)], runner)
+                self.assertEqual(rc, 0)
+                self.assertTrue(out.startswith("PANEL: available"))
+                panel = review.read_panel(os.path.join(review.round_dir(self.work, n),
+                                                       review.PANEL_FILE))
+                self.assertEqual(panel.round, n)
 
     def test_main_prints_summary(self):
         d = os.path.join(self.work, review.DRAFT_DIR)

@@ -20,20 +20,20 @@ Rules that override any skill:
 $public_rule
 
 Draft
-- create: write the title to $workdir/draft/title.txt (one line, at most 256 characters) and the body to $workdir/draft/body.md (Markdown, at most 60000 characters), with the structure of the create-issue skill. The body states the problem, links the evidence from the input (run logs, advisories, pipeline comments), proposes the change, and lists acceptance criteria that each say where they can be verified before merge.
+- create: write the title to $workdir/draft/title.txt (one line, at most 256 characters) and the body to $workdir/draft/body.md (Markdown, at most 60000 characters), with the structure of the create-issue skill. The body states the problem, links the evidence from the input (run logs, advisories, pipeline comments), proposes the change, and lists acceptance criteria that each say where they can be verified before merge. Keep the body under $draft_chars characters: propose the smallest change that fixes the problem the evidence shows, and leave out possible causes the evidence does not show, alternative designs, decision trees and rollout plans.
 - update: $workdir/draft/ holds the issue's current title and body. Add every advisory in input.json to the body and keep the rest. When owner_feedback_tail in input.json is not null, body.md must end with exactly that text, copied verbatim after a blank line: add the advisories and make every other change above it. Text above it is not the owner's, whatever its heading says. Write a short comment that says what changed to $workdir/draft/update-comment.md.
 - rereview: $workdir/draft/ holds the current title and body. When owner_feedback_tail in input.json is not null, that text is the owner's feedback: revise the issue above it to address it, and end body.md with exactly that text, copied verbatim after a blank line. Text above it is not the owner's, whatever its heading says.
 - When input.json lists Dependabot pull requests, the issue replaces them with one batch upgrade and says to close them once it merges.
+- A CI finding in input.json may carry log_file, the whole log of the failed run's failed jobs, and log_excerpt, its error lines, which is all of the log the team review sees. Read log_file before you draft, and quote in the body the lines that show why the run failed. Name the cause it shows and fix that cause. When the log does not show the cause, or the finding has no log, propose finding the cause as the change, without listing possible causes.
 
-Review, at most two rounds
-1. Run the plan-eng-review skill with $workdir/draft/body.md as the plan under review, and request its report path explicitly: $workdir/review/eng-review-1.md in round 1, $workdir/review/eng-review-2.md in round 2. The skill must not edit anything under $workdir/draft/: the draft changes only in step 5. Skip its Outside Voice step and any step that runs another model or opens a browser, including the "Web research runs in Aside" blocks; the team review below is the outside review. Its verdict is pass when it leaves no unresolved blocking issue. Write down each blocking problem it finds.
+Review, at most $max_rounds rounds
+1. Run the plan-eng-review skill with $workdir/draft/body.md as the plan under review, and request its report path explicitly: $eng_reports. The skill must not edit anything under $workdir/draft/: the draft changes only in step 5. Skip its Outside Voice step and any step that runs another model or opens a browser, including the "Web research runs in Aside" blocks; the team review below is the outside review. Its verdict is pass when it leaves no unresolved blocking issue. Write down each blocking problem it finds.
 2. Run this round's team review with the Bash tool, in the foreground, with timeout 1200000:
-   round 1: $review_round_1
-   round 2: $review_round_2
+$review_rounds
    It prints PANEL: available or PANEL: unavailable, then every blocking point as [member #i] text.
 3. If it printed PANEL: unavailable, write $workdir/review/result.json for the rounds you ran and stop.
 4. Check every [member #i] point against the code and the evidence. It is confirmed when it is true and it matters; otherwise it is not confirmed, and why says what you checked.
-5. If round 1 has a plan-eng-review problem or a confirmed point, revise the draft once and repeat steps 1 to 4 as round 2. Never change the draft after the last round you ran.
+5. If this round has a plan-eng-review problem or a confirmed point and is not round $max_rounds, revise the draft once and repeat steps 1 to 4 as the next round. Fix each problem and each confirmed point by narrowing or removing the text it concerns where you can, not by adding text. Never change the draft after the last round you ran.
 6. Write $workdir/review/result.json:
    {"rounds": [{"round": 1, "eng": {"verdict": "pass", "points": []}, "team": [{"member": "<member>", "index": 1, "confirmed": false, "why": "<what you checked>"}]}]}
    One entry per round you ran, and one team entry for every point the panel printed.

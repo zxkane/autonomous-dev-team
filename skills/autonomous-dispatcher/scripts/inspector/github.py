@@ -68,10 +68,13 @@ class GitHub:
         env["GH_TOKEN"] = self._token
         return env
 
-    def _gh(self, stage, args, input=None, stdout_path=None):
+    def _gh(self, stage, args, input=None, stdout_path=None, extra_env=None):
+        env = self._env()
+        if extra_env:
+            env = dict(os.environ if env is None else env)
+            env.update(extra_env)
         res = self.runner.run(["gh"] + list(args), input=input,
-                              timeout=GH_TIMEOUT, stdout_path=stdout_path,
-                              env=self._env())
+                              timeout=GH_TIMEOUT, stdout_path=stdout_path, env=env)
         if res.returncode != 0:
             lines = (res.stderr or "").strip().splitlines()
             raise GhError(stage, lines[0] if lines else "exit %d" % res.returncode)
@@ -208,10 +211,13 @@ class GitHub:
                 out.append(page)
         return out
 
-    def failed_log(self, repo, run_id, max_lines=200) -> str:
-        out = self._gh("failed_log", [
-            "run", "view", str(run_id), "-R", repo, "--log-failed"])
-        return "\n".join(out.splitlines()[-max_lines:])
+    def failed_log(self, repo, run_id, cache_dir) -> str:
+        """The log of a run's failed jobs, as `gh run view --log-failed` prints
+        it (cilog cleans it). gh keeps the run's log archive in its cache
+        directory, so the call runs with XDG_CACHE_HOME and TMPDIR at
+        cache_dir, which the caller removes."""
+        return self._gh("failed_log", ["run", "view", str(run_id), "-R", repo, "--log-failed"],
+                        extra_env={"XDG_CACHE_HOME": cache_dir, "TMPDIR": cache_dir})
 
     def issue_status(self, repo, n) -> IssueStatus:
         owner, _, name = repo.partition("/")

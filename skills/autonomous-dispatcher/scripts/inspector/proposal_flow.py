@@ -27,7 +27,7 @@ import tempfile
 import unicodedata
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from . import guard, messages, osv, proposals, review, session, slack
+from . import cilog, guard, messages, osv, proposals, review, session, slack
 from .github import MARKER_RE, GhError, GitHub
 from .jobs import error_text, write_json
 from .messages import Item
@@ -50,11 +50,10 @@ TEAM_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "team_rev
 EDIT_TIME_STEP = datetime.timedelta(seconds=1)
 
 
-def review_commands(panel_cfg_path: str) -> Tuple[str, str]:
-    """The shell commands that run round 1 and round 2 of the team review."""
-    one, two = ("python3 -I %s %s %d" % (shlex.quote(TEAM_SCRIPT), shlex.quote(panel_cfg_path), n)
-                for n in (1, 2))
-    return one, two
+def review_commands(panel_cfg_path: str) -> Tuple[str, ...]:
+    """The shell commands that run the team review, one per round, round 1 first."""
+    return tuple("python3 -I %s %s %d" % (shlex.quote(TEAM_SCRIPT), shlex.quote(panel_cfg_path), n)
+                 for n in range(1, review.MAX_ROUNDS + 1))
 
 
 def inside(path: str, directory: str) -> bool:
@@ -1001,6 +1000,7 @@ class ProposalRunner:
             except GhError as exc:
                 logger.warning("cannot list Dependabot PRs of %s: %s", action.repo,
                                error_text(exc))
+        ci_logs = self._ci_logs(action, workdir)
         try:
             token = session.mint_token(self.deps.runner, cfg.session_app, action.repo,
                                        session.SESSION_PERMISSIONS)
@@ -1010,7 +1010,8 @@ class ProposalRunner:
             tail = issue_owner_feedback_tail(snapshot[1]) if snapshot is not None else None
             with open(os.path.join(workdir, "input.json"), "w", encoding="utf-8") as fh:
                 json.dump(proposals.session_input(action, public=public, dependabot_prs=dependabot,
-                                                  code_dir=code_dir, owner_feedback_tail=tail),
+                                                  code_dir=code_dir, owner_feedback_tail=tail,
+                                                  ci_logs=ci_logs),
                           fh, indent=1, ensure_ascii=False)
             if snapshot is not None:
                 _write_snapshot(workdir, snapshot)
@@ -1046,6 +1047,38 @@ class ProposalRunner:
             logger.warning("session for %s %s ended rc!=0 (timed out: %s)", action.kind,
                            guard.mask_tokens(action.key), result.timed_out)
         self._after_session(action, workdir, token, snapshot, public, read_at)
+
+    def _ci_logs(self, action: proposals.Action, workdir: str) -> Dict[str, proposals.CiLog]:
+        """The failed run log of each CI finding of the action, read with the
+        host's gh and written, cleaned, to ci-log-<i>.txt in the session's
+        work directory (which is purged with it before any public session).
+        gh's own copy of the run's log archive goes to a directory of the
+        run, outside the session's, removed right after the read. A log that
+        cannot be read or written is left out with a warning: the session
+        then drafts from the finding alone."""
+        logs: Dict[str, proposals.CiLog] = {}
+        secrets = slack.registered_secrets()
+        for i, f in enumerate(f for f in action.findings if f.kind == "ci"):
+            run = cilog.run_id(action.repo, f.url or "")
+            if run is None:
+                continue
+            path = os.path.join(workdir, "ci-log-%d.txt" % i)
+            cache = None
+            try:
+                cache = tempfile.mkdtemp(prefix="gh-cache-", dir=self.work)
+                text = cilog.clean(self.gh.failed_log(action.repo, run, cache), secrets)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            except (GhError, OSError) as exc:
+                logger.warning("cannot read the failed log of %s run %d; the session drafts "
+                               "without it: %s", action.repo, run, error_text(exc))
+                continue
+            finally:
+                if cache is not None:
+                    shutil.rmtree(cache, ignore_errors=True)
+            logs[f.key] = proposals.CiLog(path, cilog.excerpt(text))
+        return logs
 
     # -- after the session -------------------------------------------------
 

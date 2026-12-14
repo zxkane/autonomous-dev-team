@@ -23,11 +23,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from inspector import review  # noqa: E402
 from inspector.runner import SubprocessRunner  # noqa: E402
 
-USAGE = "usage: team_review.py <panel-config.json> <round: 1 or 2>"
+ROUNDS = tuple(str(n) for n in range(1, review.MAX_ROUNDS + 1))
+USAGE = "usage: team_review.py <panel-config.json> <round: %s>" % ", ".join(ROUNDS)
 
 
 def main(argv, runner=None):
-    if len(argv) != 2 or argv[1] not in ("1", "2"):
+    if len(argv) != 2 or argv[1] not in ROUNDS:
         print(USAGE, file=sys.stderr)
         return 2
     try:

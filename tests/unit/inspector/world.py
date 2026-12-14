@@ -100,6 +100,7 @@ class World(Runner):
         self.tokens = []  # every token minted, in order
         self.crontab = ""
         self.runs, self.issues, self.prs, self.dependabot = {}, {}, {}, {}
+        self.failed_logs = {}  # repo -> `gh run view --log-failed` text; none: the read fails
         self.comments, self.marked, self.status = {}, {}, {}
         self.bodies = {}  # (repo, n) -> issue body
         self.session_rc = 0
@@ -238,6 +239,10 @@ class World(Runner):
             if "--created" in argv:
                 return guarded("runs since", self.week_runs.get(repo, []))
             return guarded("run list", self.runs.get(repo, []))
+        if sub == ("run", "view") and "--log-failed" in argv:
+            if repo not in self.failed_logs:
+                return Result(1, "", "failed to get run log: HTTP 410: Gone\n")
+            return guarded("run view", self.failed_logs[repo])
         if sub == ("issue", "list"):
             if "number,author,body" in argv:  # --state open: a closed issue is not listed
                 return guarded("marked", [i for i in self.marked.get(repo, [])

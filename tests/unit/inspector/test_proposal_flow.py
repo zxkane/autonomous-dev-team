@@ -86,9 +86,73 @@ class SessionSetupTests(JobCase):
         sess = self.world.sessions[0]
         prompt = sess["argv"][sess["argv"].index("-p") + 1]
         panel = os.path.join(os.path.dirname(sess["cwd"]), "panel-0.json")
-        for n in (1, 2):
+        for n in range(1, review.MAX_ROUNDS + 1):
             self.assertIn("round %d: python3 -I %s %s %d" % (
                 n, shlex.quote(proposal_flow.TEAM_SCRIPT), shlex.quote(panel), n), prompt)
+
+    def test_a_ci_session_gets_the_failed_run_log(self):
+        token = "ghs_" + "Q1w2E3r4" * 4 + "Q1w2"
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.failed_logs[ALPHA] = (
+            "\ufeffBuild\tUNKNOWN STEP\t2026-12-11T10:00:01.0000000Z \x1b[31mFAIL\x1b[0m test_x\n"
+            "Build\tUNKNOWN STEP\t2026-12-11T10:00:02.0000000Z token " + token + "\n"
+            "Build\tUNKNOWN STEP\t2026-12-11T10:00:03.0000000Z ##[error]Process completed "
+            "with exit code 1.\n")
+        seen = {}
+
+        def look(world, sess):
+            finding = sess["input"]["findings"][0]
+            with open(finding["log_file"], encoding="utf-8") as fh:
+                seen["file"] = fh.read()
+            seen["finding"] = finding
+            read = next(c for c in world.calls if c["argv"][:3] == ["gh", "run", "view"])
+            seen["cache"] = read["env"].get("XDG_CACHE_HOME")
+            seen["cache_left"] = os.path.exists(seen["cache"])
+            drafts_issue()(world, sess)
+
+        self.world.on_session = look
+        self.run_daily()
+        sess = self.world.sessions[0]
+        finding = seen["finding"]
+        self.assertEqual(finding["log_file"], os.path.join(sess["cwd"], "ci-log-0.txt"))
+        self.assertEqual(finding["log_excerpt"],
+                         "== Build\nFAIL test_x\ntoken ***\n##[error]Process completed with "
+                         "exit code 1.")
+        self.assertTrue(seen["file"].startswith(
+            "Build\tUNKNOWN STEP\t2026-12-11T10:00:01.0000000Z FAIL test_x\n"),
+            "the file keeps gh's prefix and drops the BOM and the colours")
+        for text in (seen["file"], finding["log_excerpt"]):
+            self.assertNotIn(token, text)
+            self.assertNotIn("\x1b", text)
+        reads = [c for c in self.world.calls if c["argv"][:3] == ["gh", "run", "view"]]
+        self.assertEqual([c["argv"] for c in reads],
+                         [["gh", "run", "view", "1", "-R", ALPHA, "--log-failed"]])
+        self.assertNotIn((reads[0]["env"] or {}).get("GH_TOKEN"), self.world.tokens,
+                         "the host's gh reads the log, not the session's App token")
+        # gh's copy of the run's log archive goes to a directory of the run,
+        # outside the session's, and is gone before the session starts.
+        self.assertEqual(os.path.dirname(seen["cache"]), os.path.dirname(sess["cwd"]))
+        self.assertEqual(reads[0]["env"].get("TMPDIR"), seen["cache"])
+        self.assertFalse(seen["cache_left"], "the cache directory is removed after the read")
+
+    def test_a_ci_log_that_cannot_be_read_is_left_out(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]  # no failed_logs entry: the read fails
+        left = []
+
+        def look(world, sess):
+            read = next(c for c in world.calls if c["argv"][:3] == ["gh", "run", "view"])
+            left.append(os.path.exists(read["env"]["XDG_CACHE_HOME"]))
+            drafts_issue()(world, sess)
+
+        self.world.on_session = look
+        with self.assertLogs("inspector.proposal_flow", level="WARNING") as logs:
+            self.run_daily()
+        self.assertEqual(left, [False], "the cache directory is removed after a failed read too")
+        finding = self.world.sessions[0]["input"]["findings"][0]
+        self.assertNotIn("log_excerpt", finding)
+        self.assertNotIn("log_file", finding)
+        self.assertTrue(any("cannot read the failed log" in line for line in logs.output))
+        self.assertEqual(len(self.world.created), 1, "the session still ran and its draft was filed")
 
 
 class KeyTests(unittest.TestCase):
@@ -1052,10 +1116,11 @@ class OwnerFeedbackTests(unittest.TestCase):
 
 class ReviewCommandTests(unittest.TestCase):
     def test_review_commands_quote_their_paths(self):
-        one, two = proposal_flow.review_commands("/work/a dir/panel-0.json")
-        self.assertEqual(shlex.split(one), ["python3", "-I", proposal_flow.TEAM_SCRIPT,
-                                            "/work/a dir/panel-0.json", "1"])
-        self.assertEqual(shlex.split(two)[-1], "2")
+        commands = proposal_flow.review_commands("/work/a dir/panel-0.json")
+        self.assertEqual(len(commands), review.MAX_ROUNDS)
+        for n, command in enumerate(commands, 1):
+            self.assertEqual(shlex.split(command), ["python3", "-I", proposal_flow.TEAM_SCRIPT,
+                                                    "/work/a dir/panel-0.json", str(n)])
         self.assertTrue(os.path.isfile(proposal_flow.TEAM_SCRIPT))
 
 

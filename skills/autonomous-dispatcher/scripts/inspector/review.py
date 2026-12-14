@@ -33,7 +33,7 @@ UPDATE_COMMENT_FILE = "update-comment.md"
 REVIEW_DIR = "review"
 RESULT_FILE = "result.json"
 PANEL_FILE = "panel.json"
-MAX_ROUNDS = 2
+MAX_ROUNDS = 3
 MAX_TITLE = 256
 MAX_BODY = 60000
 POINT_MAX = 500
@@ -53,7 +53,8 @@ REVIEW_FILE_MAX = 1024 * 1024
 # filed as the issue.
 ENG_REPORT_HEADING = "## GSTACK REVIEW REPORT"
 
-REVIEW_RE = re.compile(r"<!--\s*inspector-review:\s*round=(1|2)\s+plan-eng-review=(pass|fail)\s+team=(pass|fail)\s*-->")
+REVIEW_RE = re.compile(r"<!--\s*inspector-review:\s*round=(%s)\s+plan-eng-review=(pass|fail)\s+team=(pass|fail)\s*-->"
+                       % "|".join(str(n) for n in range(1, MAX_ROUNDS + 1)))
 
 PROMPT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "team-review.md")
 ACTION_TEXT = {
@@ -335,9 +336,18 @@ def _evidence_text(input_data: dict) -> str:
             raise TypeError(key)
     parts = []
     for f in input_data.get("findings") or []:
-        parts.append("Finding: %s\nkey: %s\ntitle: %s\nseverity: %s\nids: %s\nurl: %s\ndetail: %s" % (
+        part = "Finding: %s\nkey: %s\ntitle: %s\nseverity: %s\nids: %s\nurl: %s\ndetail: %s" % (
             f.get("kind", ""), f.get("key", ""), f.get("title", ""), f.get("severity", ""),
-            ", ".join(str(i) for i in f.get("ids") or []), f.get("url", ""), f.get("detail", "")))
+            ", ".join(str(i) for i in f.get("ids") or []), f.get("url", ""), f.get("detail", ""))
+        # A CI finding's failed run: the panel sees the excerpt, never the
+        # session's log file or its path.
+        excerpt = f.get("log_excerpt")
+        if excerpt is not None:
+            if not isinstance(excerpt, str):
+                raise TypeError("log_excerpt")
+            part += ("\nlog excerpt (the failed run's error lines; the drafting session had "
+                     "the whole log):\n" + excerpt)
+        parts.append(part)
     prs = input_data.get("dependabot_prs") or []
     if prs:
         parts.append("Dependabot pull requests:\n" + "\n".join(
