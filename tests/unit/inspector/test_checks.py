@@ -210,3 +210,16 @@ class EnvelopeCodeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CutTests(unittest.TestCase):
+    def test_a_cut_text_ends_with_an_ellipsis_within_160_characters(self):
+        ellipsis = chr(0x2026)
+        out = checks._cut("x" * 200)
+        self.assertEqual(out, "x" * 159 + ellipsis)
+        self.assertEqual(len(out), 160)
+
+    def test_a_text_of_160_characters_or_fewer_is_unchanged(self):
+        for n in (0, 159, 160):
+            with self.subTest(n=n):
+                self.assertEqual(checks._cut("x" * n), "x" * n)

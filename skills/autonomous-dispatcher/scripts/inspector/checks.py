@@ -18,7 +18,10 @@ _TICK_ERROR = re.compile(r"\b(ERROR|FATAL)\b")
 
 
 def _cut(text: str) -> str:
-    return text[:DETAIL_MAX]
+    """`text` in at most DETAIL_MAX characters; a cut ends with an ellipsis."""
+    if len(text) <= DETAIL_MAX:
+        return text
+    return text[:DETAIL_MAX - 1] + chr(0x2026)
 
 
 def _label_names(issue) -> List[str]:
