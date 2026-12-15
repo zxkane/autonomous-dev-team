@@ -586,15 +586,20 @@ def key_line(key: str) -> str:
     return "<!-- inspector-key: %s -->" % key
 
 
+def _drop_marker(match) -> str:
+    """A key marker goes; one with no key is no marker and stays."""
+    return "" if match.group(1).strip(" \t") else match.group(0)
+
+
 def strip_key(body: str) -> str:
-    """`body` without its key markers (github.MARKER_RE). Each marker goes
+    """`body` without its key markers (github.marker_keys reads them). Each marker goes
     from its line, and the line goes too, with its line ending, only when
     nothing but spaces and tabs is left: any other text on it, before or
     after the marker, stays in place, such as the owner's heading."""
     out = []
     for line in body.splitlines(keepends=True):
         text = line.splitlines()[0]
-        kept = github.MARKER_RE.sub("", text)
+        kept = github.MARKER_RE.sub(_drop_marker, text)
         if kept == text:
             out.append(line)
         elif kept.strip(" \t"):

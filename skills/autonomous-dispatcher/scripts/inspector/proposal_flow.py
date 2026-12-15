@@ -28,7 +28,7 @@ import unicodedata
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import cilog, guard, messages, osv, proposals, review, session, slack
-from .github import MARKER_RE, GhError, GitHub
+from .github import GhError, GitHub, marker_keys
 from .jobs import error_text, write_json
 from .messages import Item
 from .model import Finding
@@ -141,7 +141,7 @@ def key_refusal(key: str, *, repo: str, public: bool, deny_patterns: List[str],
     back as exactly this key (code "key"): no control character, no "<" or
     ">" (with them the key could end the HTML comment, as "-->" or "--!>"
     does, and show the rest as text), and one line, for strip_key, from
-    which MARKER_RE reads the whole key. A "--" is allowed: GitHub allows it
+    which marker_keys reads the whole key. A "--" is allowed: GitHub allows it
     in a repository name, which every key holds."""
     reason = guard.check_post("the key", key, repo=repo, public=public,
                               deny_patterns=deny_patterns, secrets=secrets)
@@ -153,7 +153,7 @@ def key_refusal(key: str, *, repo: str, public: bool, deny_patterns: List[str],
         if part in key:
             return "key", "the key contains %r" % part
     line = review.key_line(key)
-    if line.splitlines() != [line] or MARKER_RE.findall(line) != [key]:
+    if line.splitlines() != [line] or marker_keys(line) != [key]:
         return "key", "the key does not read back from its key line"
     return None
 

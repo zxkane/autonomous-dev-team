@@ -9,8 +9,18 @@ from inspector.model import IssueStatus
 from inspector.session import GH_HOST_NAMES
 
 GH_TIMEOUT = 120
-MARKER_RE = re.compile(r"<!--\s*inspector-key:\s*(.+?)\s*-->")
+# A key marker sits on one line, padded only with spaces and tabs. The key is
+# what is left after stripping that padding (marker_keys). Nothing in the
+# pattern can split the same text two ways, so a scan takes linear time.
+MARKER_RE = re.compile(r"<!--[ \t]*inspector-key:([^<>\r\n]*?)-->")
 _APP_PREFIX = "app/"
+
+
+def marker_keys(text: str) -> List[str]:
+    """The keys of the markers in `text`, without their padding; a marker with
+    no key is no marker."""
+    keys = [raw.strip(" \t") for raw in MARKER_RE.findall(text)]
+    return [k for k in keys if k]
 
 
 class GhError(Exception):
@@ -269,7 +279,7 @@ class GitHub:
         for issue in issues:
             if normalize_login((issue.get("author") or {}).get("login", "")) != want:
                 continue
-            for key in MARKER_RE.findall(issue.get("body") or ""):
+            for key in marker_keys(issue.get("body") or ""):
                 found.setdefault(key, []).append(issue["number"])
         return {key: sorted(set(nums)) for key, nums in found.items()}
 

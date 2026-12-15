@@ -641,10 +641,10 @@ class TextTests(unittest.TestCase):
     def test_strip_key_and_key_line(self):
         k = review.key_line("ci:o/r:CI")
         self.assertEqual(k, "<!-- inspector-key: ci:o/r:CI -->")
-        self.assertEqual(github.MARKER_RE.search(k).group(1), "ci:o/r:CI")
+        self.assertEqual(github.marker_keys(k), ["ci:o/r:CI"])
         text = "intro\n%s\nmiddle\nend\n%s" % (k, review.key_line("other"))
         out = review.strip_key(text)
-        self.assertIsNone(github.MARKER_RE.search(out))
+        self.assertEqual(github.marker_keys(out), [])
         self.assertIn("middle", out)
 
     def test_strip_key_keeps_the_text_on_a_markers_line(self):

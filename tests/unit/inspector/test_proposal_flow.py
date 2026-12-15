@@ -8,7 +8,7 @@ import types
 import unittest
 
 from inspector import daily, messages, proposal_flow, review
-from inspector.github import MARKER_RE
+from inspector.github import marker_keys
 from inspector.runner import Deps
 from world import ALPHA, BETA, NOW, JobCase, ci_run, drafts_issue
 
@@ -195,7 +195,7 @@ class KeyTests(unittest.TestCase):
         for key in ("ci:%s:CI" % repo, "ci:%s:x --y" % repo):
             with self.subTest(key=key):
                 self.assertIsNone(self.refusal(key, public=True, repo=repo))
-                self.assertEqual(MARKER_RE.findall(review.key_line(key)), [key])
+                self.assertEqual(marker_keys(review.key_line(key)), [key])
         self.assertEqual(self.refusal("ci:%s:x --> y" % repo, repo=repo),
                          ("key", "the key contains '>'"))
 

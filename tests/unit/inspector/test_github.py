@@ -2,10 +2,12 @@ import datetime
 import json
 import os
 import re
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
-from inspector import github, session
+from inspector import github, review, session
 from inspector.github import GhError, GitHub
 from inspector.model import IssueStatus
 from inspector.runner import Result
@@ -370,3 +372,62 @@ class TokenEnvTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+_OLD_MARKER_RE = re.compile(r"<!--\s*inspector-key:\s*(.+?)\s*-->")
+_SCAN = (
+    "import sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from inspector import github, review\n"
+    "text = sys.stdin.read()\n"
+    "print(github.marker_keys(text))\n"
+    "print(len(review.strip_key(text)))\n"
+)
+_SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(github.__file__)))
+
+
+class MarkerScanTests(unittest.TestCase):
+    def scan(self, text, timeout=10):
+        done = subprocess.run([sys.executable, "-I", "-c", _SCAN, _SCRIPTS],
+                              input=text, capture_output=True, text=True, timeout=timeout)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.splitlines()[0]
+
+    def test_a_long_run_of_padding_does_not_stall_the_scan(self):
+        head = "<!-- inspector-key:"
+        for name, text, keys in (
+                ("spaces", head + " " * 60000, "[]"),
+                ("repeats", ("<!-- inspector-key: a " * 3000)[:60000], "[]"),
+                ("openers before one marker",
+                 "<!-- inspector-key: " * 3000 + "<!-- inspector-key: k -->", "['k']")):
+            with self.subTest(name):
+                self.assertEqual(self.scan(text), keys)
+
+    def test_the_scan_agrees_with_the_old_pattern_on_one_line_markers(self):
+        for name, text in (
+                ("spaces", "<!-- inspector-key: ci:o/r:CI -->"),
+                ("no padding", "<!--inspector-key:ci:o/r:CI-->"),
+                ("tabs", "<!--\tinspector-key:\tci:o/r:CI\t-->"),
+                ("double hyphen", "<!-- inspector-key: ci:o/my--repo:x --y -->"),
+                ("text around", "## Heading <!-- inspector-key: k --> tail\nnext"),
+                ("two markers", "a <!-- inspector-key: a -->\nb <!-- inspector-key: b -->"),
+                ("crlf", "x\r\n<!-- inspector-key: cve:o/r -->\r\ny\r\n")):
+            with self.subTest(name):
+                old = [k.strip() for k in _OLD_MARKER_RE.findall(text)]
+                self.assertEqual(github.marker_keys(text), old)
+                self.assertTrue(old)
+
+    def test_a_marker_without_a_key_is_ignored(self):
+        self.assertEqual(github.marker_keys("<!-- inspector-key:   -->"), [])
+        self.assertEqual(github.marker_keys("<!-- inspector-key:\t-->"), [])
+        self.assertEqual(review.strip_key("a <!-- inspector-key:   --> b"),
+                         "a <!-- inspector-key:   --> b")
+
+    def test_a_marker_opener_inside_another_comment_does_not_hide_the_marker(self):
+        self.assertEqual(github.marker_keys("<!--> <!-- inspector-key: k -->"), ["k"])
+
+    def test_an_unterminated_marker_does_not_hide_a_marker_on_a_later_line(self):
+        self.assertEqual(github.marker_keys("<!-- inspector-key: a\n<!-- inspector-key: k -->"),
+                         ["k"])
+        self.assertEqual(github.marker_keys("<!-- inspector-key: a\nb -->\n"
+                                            "<!-- inspector-key: k -->"), ["k"])
