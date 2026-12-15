@@ -835,7 +835,7 @@ class _Run:
             failed_fetches = runner.fetch_sources(a.repo for a in actions)
             runner.run(actions, extra_private=[
                 os.path.join(self.work, "report"), os.path.join(self.work, "guard-report.json")])
-        # Nothing retries a weekly suggestion, so its failed create says so.
+        # A failed create is not retried by itself; a later weekly report may suggest it again.
         codes.update({k: "create-failed" if v in ("create-retry", "create-stuck") else v
                       for k, v in out.states.items()})
         items = []

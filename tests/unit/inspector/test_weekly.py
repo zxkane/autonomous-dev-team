@@ -1174,7 +1174,7 @@ class SuggestionTests(WeeklyCase):
         self.assertEqual(self.run_weekly(), 0)
         text = self.posts[0]["text"]
         self.assertIn("• 建议：一 → 没建：「%s」卡在 team review，要点见线程" % DRAFT_TITLE, text)
-        self.assertNotIn("不会自动重试", text)  # not turned into create-failed
+        self.assertNotIn("之后的周报可能再次建议", text)  # not turned into create-failed
         self.assertEqual(self.world.github_writes(), [])
         self.assertIn("suggestion:%s:one" % ALPHA, self.state().review_failures)
         self.assertEqual(self.state().attempts, {})
@@ -1223,24 +1223,24 @@ class SuggestionTests(WeeklyCase):
                       "report may suggest it again, through review.", text)
         self.assertIn("To go ahead with it now, reopen it and replace its proposal label with "
                       "autonomous.", text)
-        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
+        self.assertIn("提案未建成，之后的周报可能再次建议", self.posts[0]["text"])
 
     def test_failed_creation_is_counted_and_the_weekly_reset_clears_it(self):
         self.use([suggestion("one", title="一")], create=lambda w, s: None)
         key = "suggestion:%s:one" % ALPHA
         self.run_weekly()
-        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
+        self.assertIn("提案未建成，之后的周报可能再次建议", self.posts[0]["text"])
         self.assertNotIn("明天重试", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {key: 1})
         self.posts.clear()
         self.run_weekly()  # R39b: the reset clears the count before the new try
-        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
+        self.assertIn("提案未建成，之后的周报可能再次建议", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {key: 1})
         StateStore(self.state_dir).save(State(attempts={key: 2}))
         self.posts.clear()
         self.run_weekly()  # stuck: listed, cleared, and given its tries again
         self.assertEqual(self.captured[-1]["stuck"], [key])
-        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
+        self.assertIn("提案未建成，之后的周报可能再次建议", self.posts[0]["text"])
         self.assertNotIn("两次没建成", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {key: 1})
 

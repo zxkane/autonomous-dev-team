@@ -109,7 +109,7 @@ def _proposal(item: Item) -> Tuple[str, bool]:
     if state == "create-stuck":
         return " → 提案两次没建成，需要你看日志", False
     if state == "create-failed":
-        return " → 提案未建成，不会自动重试", False
+        return " → 提案未建成，之后的周报可能再次建议", False
     if state == "update-retry":
         return " → 提案未更新，明天重试", False
     if state == "update-stuck":
