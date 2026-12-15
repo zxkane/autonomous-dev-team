@@ -348,6 +348,51 @@ class RunPanelTests(WorkCase):
         self.assertEqual(panel.responded, 0)
         self.assertFalse(panel.available)
 
+    def test_run_panel_records_the_exit_status(self):
+        for rc, files, status_ in ((2, {"a.md": "VERDICT: pass\n"}, 2), (2, {}, 2), (1, {}, 1),
+                                   (0, {"a.md": "VERDICT: pass\n"}, 0)):
+            with self.subTest(rc=rc, files=sorted(files)):
+                self.draft()
+                self.input_json()
+                panel = review.run_panel(WritingRunner(rc=rc, files=files), self.cfg(), 1,
+                                         nonce="n")
+                self.assertEqual(panel.exit_status, status_)
+                again = review.read_panel(os.path.join(review.round_dir(self.work, 1),
+                                                       review.PANEL_FILE))
+                self.assertEqual(again, panel)
+        self.assertEqual(panel.responded, 1)
+        self.assertEqual(review.run_panel(WritingRunner(rc=2, files={"a.md": "VERDICT: pass\n"}),
+                                          self.cfg(), 1, nonce="n").responded, 0)
+
+    def test_a_panel_file_without_an_exit_status_still_reads(self):
+        path = os.path.join(review.round_dir(self.work, 1), review.PANEL_FILE)
+        review.write_panel(path, review.Panel(1, "s", 3, {"a": ans("pass")}, ("b",)))
+        with open(path, encoding="utf-8") as fh:
+            self.assertNotIn("exit_status", json.load(fh))
+        self.assertIsNone(review.read_panel(path).exit_status)
+        for bad in ("2", True, None):
+            with self.subTest(bad=bad):
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                data["exit_status"] = bad
+                write(path, json.dumps(data))
+                with self.assertRaises(ValueError):
+                    review.read_panel(path)
+
+    def test_summary_text_names_a_failed_llm_team_when_nobody_answered(self):
+        none = review.Panel(1, "s", 3, {}, (), 1)
+        self.assertEqual(review.summary_text(none).split("\n")[0],
+                         "PANEL: no usable answers (llm-team exited 1)")
+        for panel in (review.Panel(1, "s", 3, {}, (), 0), review.Panel(1, "s", 3, {}, ()),
+                      review.Panel(1, "s", 3, {"a": ans("pass")}, (), 1)):
+            with self.subTest(panel=panel):
+                self.assertTrue(review.summary_text(panel).startswith("PANEL: unavailable ("))
+
+    def test_verify_keeps_the_draft_error_text(self):
+        self.draft(title="")
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual((v.outcome, v.reason, v.detail), ("invalid", "draft", "the title is empty"))
+
     def test_summary_text(self):
         p = review.Panel(1, "s", 3, {"a": ans("fail", "bad step"), "b": ans("pass"), "c": ans("pass")}, ("d",))
         lines = review.summary_text(p).split("\n")
@@ -457,8 +502,9 @@ class VerifyTests(WorkCase):
         self.draft("T", body)
         self.panel(1, review.draft_sha256("T", body), three())
         self.result([{"round": 1, "eng": self.eng(), "team": []}])
-        self.assertEqual(review.verify(self.work, min_responders=3),
-                         review.Verdict("invalid", "draft", None, ()))
+        v = review.verify(self.work, min_responders=3)
+        self.assertEqual((v.outcome, v.reason, v.draft, v.rounds), ("invalid", "draft", None, ()))
+        self.assertIn("plan-eng-review's report", v.detail)
 
     def test_verify_bad_result_files(self):
         self.draft()

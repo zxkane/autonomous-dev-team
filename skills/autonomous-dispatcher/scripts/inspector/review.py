@@ -209,6 +209,8 @@ class Panel:
     min_responders: int
     answers: Dict[str, MemberAnswer]
     missing: Tuple[str, ...]
+    # llm-team's exit status; None for a panel file written without it
+    exit_status: Optional[int] = None
 
     @property
     def responded(self) -> int:
@@ -250,6 +252,8 @@ def write_panel(path: str, panel: Panel) -> None:
             "answers": {m: {"verdict": a.verdict, "blocking": list(a.blocking)}
                         for m, a in sorted(panel.answers.items())},
             "missing": list(panel.missing)}
+    if panel.exit_status is not None:
+        data["exit_status"] = panel.exit_status
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=1)
@@ -265,12 +269,13 @@ def _is_str_list(v) -> bool:
 
 def read_panel(path: str) -> Panel:
     data = _load_json(path)
-    if not isinstance(data, dict) or set(data) != {"round", "draft_sha256", "min_responders",
-                                                   "answers", "missing"}:
+    required = {"round", "draft_sha256", "min_responders", "answers", "missing"}
+    if not isinstance(data, dict) or not required <= set(data) <= required | {"exit_status"}:
         raise ValueError("panel file has the wrong keys")
     if not (_is_int(data["round"]) and isinstance(data["draft_sha256"], str)
             and _is_int(data["min_responders"]) and isinstance(data["answers"], dict)
-            and _is_str_list(data["missing"])):
+            and _is_str_list(data["missing"])
+            and (_is_int(data["exit_status"]) if "exit_status" in data else True)):
         raise ValueError("panel file has the wrong types")
     answers = {}
     for member, a in data["answers"].items():
@@ -279,7 +284,7 @@ def read_panel(path: str) -> Panel:
             raise ValueError("panel file has a bad answer")
         answers[member] = MemberAnswer(a["verdict"], tuple(a["blocking"]))
     return Panel(data["round"], data["draft_sha256"], data["min_responders"], answers,
-                 tuple(data["missing"]))
+                 tuple(data["missing"]), data.get("exit_status"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -374,9 +379,12 @@ def _members(panel: Panel) -> List[str]:
 
 def summary_text(panel: Panel) -> str:
     total = panel.responded + len(panel.missing)
-    lines = ["PANEL: %s (%d of %d answered, %d needed)" % (
-        "available" if panel.available else "unavailable", panel.responded, total,
-        panel.min_responders)]
+    if not panel.responded and panel.exit_status not in (None, 0):
+        lines = ["PANEL: no usable answers (llm-team exited %d)" % panel.exit_status]
+    else:
+        lines = ["PANEL: %s (%d of %d answered, %d needed)" % (
+            "available" if panel.available else "unavailable", panel.responded, total,
+            panel.min_responders)]
     for member in _members(panel):
         a = panel.answers.get(member)
         if a is None:
@@ -418,6 +426,7 @@ def run_panel(runner, cfg: PanelConfig, round_no: int, *, nonce: str) -> Panel:
         panel = Panel(round_no, sha, cfg.min_responders, {}, ())
     else:
         panel = collect_panel(out_dir, round_no=round_no, sha=sha, min_responders=cfg.min_responders)
+    panel = dataclasses.replace(panel, exit_status=result.returncode)
     write_panel(os.path.join(rd, PANEL_FILE), panel)
     return panel
 
@@ -460,6 +469,7 @@ class Verdict:
     reason: Optional[str]
     draft: Optional[Draft]
     rounds: Tuple[Round, ...]
+    detail: str = ""  # why the draft was refused (reason "draft"): the DraftError text
 
 
 def _load_result(path: str) -> Optional[list]:
@@ -523,8 +533,8 @@ def _build_round(entry: dict, panel: Panel) -> Round:
 def verify(workdir: str, *, min_responders: int) -> Verdict:
     try:
         draft = read_draft(workdir)
-    except DraftError:
-        return Verdict("invalid", "draft", None, ())
+    except DraftError as exc:
+        return Verdict("invalid", "draft", None, (), str(exc))
     entries = _load_result(os.path.join(workdir, REVIEW_DIR, RESULT_FILE))
     if entries is None or _later_panel_on_disk(workdir, len(entries)):
         return Verdict("invalid", "result", draft, ())

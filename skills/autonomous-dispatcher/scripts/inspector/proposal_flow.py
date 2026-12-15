@@ -39,6 +39,7 @@ from .state import State, local_day
 logger = logging.getLogger("inspector.proposal_flow")
 
 PROPOSAL_LABELS = ["proposal"]  # the labels of a new proposal
+DETAIL_LOG_MAX = 200  # characters of a draft refusal's text that a warning shows
 # R5 states that have no proposal to link
 NO_LINK_CODES = ("create-retry", "create-stuck", "create-failed", "update-retry",
                  "update-stuck", "deferred", "review-failed")
@@ -1165,13 +1166,23 @@ class ProposalRunner:
                  else self._fallback_title(action, snapshot))
         if verdict.outcome == "unavailable":
             panel = verdict.rounds[-1].panel
-            logger.warning("%s %s: the review panel had %d of %d answers needed; nothing written",
+            exited = panel.exit_status not in (None, 0)
+            logger.warning("%s %s: the review panel had %d of %d answers needed%s; nothing written",
                            action.kind, guard.mask_tokens(action.key), panel.responded,
-                           panel.min_responders)
+                           panel.min_responders,
+                           " (llm-team exited %d)" % panel.exit_status if exited else "")
+            if exited:
+                return self._failed(action, "unavailable-exit", title,
+                                    responded=panel.responded, needed=panel.min_responders,
+                                    status=panel.exit_status)
             return self._failed(action, "unavailable", title, responded=panel.responded,
                                 needed=panel.min_responders)
-        logger.warning("%s %s: the review files are not usable (%s); nothing written",
-                       action.kind, guard.mask_tokens(action.key), verdict.reason)
+        detail = ""
+        if verdict.detail:
+            # mask first, then cut: a cut could split a token the mask would catch
+            detail = ": " + guard.mask_tokens(verdict.detail)[:DETAIL_LOG_MAX]
+        logger.warning("%s %s: the review files are not usable (%s%s); nothing written",
+                       action.kind, guard.mask_tokens(action.key), verdict.reason, detail)
         return self._failed(action, "invalid", title)
 
     def _review_failed(self, action: proposals.Action, verdict: review.Verdict,

@@ -411,7 +411,7 @@ def _write_file(path, text):
 
 def drafts_issue(*, title=None, body=None, rounds=("pass",), answered=4, needed=3,
                  point="Step 2 names the wrong job", update_comment="Folds the new advisories.",
-                 result=True, edit_after=False):
+                 result=True, edit_after=False, exit_status=None):
     """A proposal session that drafts and reviews, as the prompt asks: the
     draft under draft/, one panel file per round (hashed over that round's
     draft) and review/result.json. A "fail" round has one panel point that the
@@ -421,7 +421,8 @@ def drafts_issue(*, title=None, body=None, rounds=("pass",), answered=4, needed=
     title None keeps draft/title.txt (the issue's title for an update or a
     rereview), else DRAFT_TITLE. body None keeps draft/body.md (else a stock
     body) and adds a line naming every advisory ID in input.json. result False
-    leaves result.json out; edit_after changes the body after the last round."""
+    leaves result.json out; edit_after changes the body after the last round;
+    exit_status is the llm-team exit status that the last round's panel file records."""
     def hook(world, sess):
         work, data = sess["cwd"], sess["input"]
         draft = os.path.join(work, review.DRAFT_DIR)
@@ -450,7 +451,8 @@ def drafts_issue(*, title=None, body=None, rounds=("pass",), answered=4, needed=
             review.write_panel(
                 os.path.join(review.round_dir(work, n), review.PANEL_FILE),
                 review.Panel(n, review.draft_sha256(final_title, text), needed, answers,
-                             tuple(members[count:])))
+                             tuple(members[count:]),
+                             exit_status if last else None))
             entries.append({"round": n, "eng": {"verdict": "pass", "points": []}, "team": team})
         _write_file(title_path, final_title)
         _write_file(body_path, final_body)
