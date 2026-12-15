@@ -3,6 +3,7 @@ import dataclasses
 import json
 import os
 import re
+import zoneinfo
 from typing import Any, Dict, List
 
 from .model import Limits, Project
@@ -243,8 +244,13 @@ def load_config(path: str) -> Config:
     # An empty one is left to require(), which names it as missing.
     if state_dir and not os.path.isabs(state_dir):
         raise ConfigError("state_dir must be an absolute path after ~ expansion")
+    timezone = text("timezone", "UTC")
+    try:
+        zoneinfo.ZoneInfo(timezone)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError):
+        raise ConfigError("timezone %r is not a known time zone name" % timezone)
     return Config(
-        timezone=text("timezone", "UTC"),
+        timezone=timezone,
         state_dir=state_dir,
         osv_binary=_path(data.get("osv_binary", ""), "osv_binary"),
         slack=_fields(Slack, _obj(data, "slack"), "slack"),

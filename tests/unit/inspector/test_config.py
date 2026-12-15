@@ -55,6 +55,19 @@ class ConfigTests(unittest.TestCase):
         for job in ("daily", "weekly", "watchdog"):
             cfg.require(job)
 
+    def test_an_unknown_or_malformed_time_zone_is_a_config_error(self):
+        for name in ("Mars/Base", "America", "../x"):
+            with self.subTest(name):
+                data = _example()
+                data["timezone"] = name
+                with self.assertRaisesRegex(config.ConfigError, "timezone"):
+                    config.load_config(self._write(data))
+
+    def test_a_known_time_zone_loads(self):
+        data = _example()
+        data["timezone"] = "Asia/Shanghai"
+        self.assertEqual(config.load_config(self._write(data)).timezone, "Asia/Shanghai")
+
     def test_review_defaults_when_section_missing(self):
         data = _example()
         del data["review"]
