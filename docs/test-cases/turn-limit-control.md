@@ -102,7 +102,7 @@ Test ID format: `TC-TURNLIMIT-NNN`
 | TC-TURNLIMIT-068 | Synthetic reachability scan | No production adapter source/dispatch case, example config, or operator-selectable adapter list includes it |
 | TC-TURNLIMIT-069 | INV-142 and flow/containment/state docs are scanned | Capability, contracts, arbitration, sole-signaller, reason mapping, and turn-cap stalled cause are present |
 | TC-TURNLIMIT-070 | Shell syntax, ShellCheck, spec drift, and full hermetic suite | All changed shell and documentation gates pass |
-| TC-TURNLIMIT-071 | Focused suites trace the 81-outcome capability/controller branch inventory | Every source marker has exactly one inventory row, every covered row executes, uncovered outcomes remain explicit, and covered outcomes exceed 80% |
+| TC-TURNLIMIT-071 | Focused suites trace the 81-outcome capability/controller branch inventory | Every source marker has exactly one inventory row, every covered row executes, uncovered outcomes remain explicit, and covered outcomes exceed 80%. The five traced children run one at a time (`TURN_LIMIT_E2E_TIME_SCALE=3` for the E2E child); each child is reported by name with its status and FAIL lines, and any failing child fails the case |
 | TC-TURNLIMIT-072 | Synthetic fan-out plus the extracted review-wrapper decision block run hermetically | Siblings converge through their watchdogs before residual reaping; the wrapper decision suppresses aggregation and merge; one stalled transition lands |
 | TC-TURNLIMIT-073 | A hard controller cannot persist its stop request or `terminating` transition | It retries while the group is live and sends no signal without the required durable transition |
 | TC-TURNLIMIT-074 | A review trip races a queued member launch | The launch is serialized with the trip record; an active trip records sibling cancellation and starts no adapter process |
@@ -155,3 +155,5 @@ Test ID format: `TC-TURNLIMIT-NNN`
 | TC-TURNLIMIT-121 | Step 5 reads a corrupt recovery pointer | Recovery returns `20` and performs no terminal intent write |
 | TC-TURNLIMIT-122 | The real dispatcher Step 5 turn-cap block runs with an empty pointer | It emits no `turn-cap pending-intent read/write unavailable` log and reaches ordinary stale detection |
 | TC-TURNLIMIT-123 | Pipeline documentation is scanned for the pending-intent return contract | INV-145 exists and the dispatcher flow, handoffs, and state machine all reference it |
+| TC-TURNLIMIT-124 | `tests/unit/test-traced-children.sh` feeds `lib-traced-children.sh` three stub children, the first or second failing | The helper returns non-zero, names the failing child and its status, prints its FAIL line (plain or ANSI-coloured) and still runs the other children; with all stubs passing it returns 0 |
+| TC-TURNLIMIT-125 | The E2E runs with `TURN_LIMIT_E2E_TIME_SCALE` 1 and 3 | Every timing window and its compared literal scale together, so the same assertions pass under both; an invalid value falls back to 1 |

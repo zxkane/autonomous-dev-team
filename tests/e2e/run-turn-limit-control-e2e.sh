@@ -50,6 +50,14 @@ source "$ACCOUNTING_LIB"
 source "$TOKEN_LIB"
 set +e
 
+# TURN_LIMIT_E2E_TIME_SCALE (positive integer, default 1) widens every timing
+# window below by the same factor; awk keeps fractional values exact.
+TURN_LIMIT_E2E_TIME_SCALE="${TURN_LIMIT_E2E_TIME_SCALE:-1}"
+[[ "$TURN_LIMIT_E2E_TIME_SCALE" =~ ^[1-9][0-9]*$ ]] || TURN_LIMIT_E2E_TIME_SCALE=1
+scaled() {
+  awk -v n="$1" -v s="$TURN_LIMIT_E2E_TIME_SCALE" 'BEGIN { printf "%.10g", n * s }'
+}
+
 TURN_CONTROL_HARD_ACTIVE=0
 _run_with_timeout true >/dev/null 2>&1
 inactive_rc=$?
@@ -60,9 +68,9 @@ TURN_CONTROL_FILE=""
 turn_control_init 507 dev E2E-PGID-READY \
   inv-v1-010101010101010101010101 dev synthetic fixture 99 hard
 export TURN_CONTROL_FILE
-AGENT_TIMEOUT=1
-_AGENT_WATCHDOG_GRACE_SECS=1
-_TURN_CONTROL_SETSID_READY_DELAY_SECONDS=0.2
+AGENT_TIMEOUT="$(scaled 1)"
+_AGENT_WATCHDOG_GRACE_SECS="$(scaled 1)"
+_TURN_CONTROL_SETSID_READY_DELAY_SECONDS="$(scaled 0.2)"
 _run_with_timeout /bin/bash -c 'trap "exit 0" TERM; /bin/sleep 5' \
   >"$WORK/pgid-ready.out" 2>"$WORK/pgid-ready.err"
 pgid_ready_rc=$?
@@ -98,7 +106,7 @@ sleep_bin="$WORK/watchdog-sleep-bin"
 mkdir -p "$sleep_bin"
 cat >"$sleep_bin/sleep" <<'EOF'
 #!/bin/sh
-if [ "$1" = "30" ]; then
+if [ "$1" = "$WATCHDOG_POLL_VALUE" ]; then
   printf '%s\n' "$$" >"$WATCHDOG_SLEEP_PID_FILE"
 fi
 exec /bin/sleep "$@"
@@ -110,8 +118,9 @@ turn_control_init 507 dev E2E-WATCHDOG-CANCEL \
 export TURN_CONTROL_FILE
 watchdog_sleep_pid_file="$WORK/watchdog-sleep.pid"
 AGENT_TIMEOUT=5
-TURN_CONTROL_POLL_SECONDS=30
-PATH="$sleep_bin:$PATH" WATCHDOG_SLEEP_PID_FILE="$watchdog_sleep_pid_file" \
+watchdog_poll_value="$(scaled 30)"
+TURN_CONTROL_POLL_SECONDS="$watchdog_poll_value"
+PATH="$sleep_bin:$PATH" WATCHDOG_POLL_VALUE="$watchdog_poll_value" WATCHDOG_SLEEP_PID_FILE="$watchdog_sleep_pid_file" \
   _run_with_timeout /bin/sleep 0.5 \
   >"$WORK/watchdog-cancel.out" 2>"$WORK/watchdog-cancel.err"
 watchdog_cancel_rc=$?
@@ -293,7 +302,7 @@ export TURN_CONTROL_FILE
 observation_admissions="$WORK/observation-failure-admissions"
 : >"$observation_admissions"
 chmod 500 "$(dirname "$TURN_CONTROL_FILE")"
-timeout 3 env SYNTHETIC_ADMISSION_LOG="$observation_admissions" \
+timeout "$(scaled 3)" env SYNTHETIC_ADMISSION_LOG="$observation_admissions" \
   TURN_CONTROL_FILE="$TURN_CONTROL_FILE" TURN_LIMIT_LIB="$TURN_LIMIT_LIB" \
   bash "$FIXTURE" >"$WORK/observation-failure.out" 2>"$WORK/observation-failure.err"
 observation_rc=$?
@@ -358,7 +367,7 @@ turn_control_request_stop turn-cap
 term_seen="$WORK/term-race-signal"
 AGENT_TIMEOUT=10
 _AGENT_WATCHDOG_GRACE_SECS=1
-_TURN_CONTROL_WATCHDOG_TERM_DELAY_SECONDS=1 \
+_TURN_CONTROL_WATCHDOG_TERM_DELAY_SECONDS="$(scaled 1)" \
   _run_with_timeout bash -c '
     trap "printf term >\"$2\"; exit 0" TERM
     until [[ "$(jq -r .state "$1")" == "terminating" ]]; do sleep 0.01; done
@@ -379,8 +388,8 @@ TURN_CONTROL_FILE=""
 turn_control_init 507 dev E2E-TIMEOUT inv-v1-cccccccccccccccccccccccc dev \
   synthetic fixture 99 hard
 export TURN_CONTROL_FILE
-AGENT_TIMEOUT=1
-_AGENT_WATCHDOG_GRACE_SECS=3
+AGENT_TIMEOUT="$(scaled 1)"
+_AGENT_WATCHDOG_GRACE_SECS="$(scaled 3)"
 _run_with_timeout bash -c 'trap "exit 0" TERM; sleep 30' >"$WORK/timeout.out" 2>"$WORK/timeout.err"
 timeout_rc=$?
 assert_eq "TC-TURNLIMIT-044 timeout maps to rc 124" 124 "$timeout_rc"
@@ -394,8 +403,8 @@ TURN_CONTROL_FILE=""
 turn_control_init 507 dev E2E-TIMEOUT-KILL inv-v1-cdcdcdcdcdcdcdcdcdcdcdcd dev \
   synthetic fixture 99 hard
 export TURN_CONTROL_FILE
-AGENT_TIMEOUT=1
-_AGENT_WATCHDOG_GRACE_SECS=1
+AGENT_TIMEOUT="$(scaled 1)"
+_AGENT_WATCHDOG_GRACE_SECS="$(scaled 1)"
 _run_with_timeout bash -c 'trap "" TERM; while :; do sleep 1; done' \
   >"$WORK/timeout-kill.out" 2>"$WORK/timeout-kill.err"
 timeout_kill_rc=$?
@@ -412,8 +421,8 @@ turn_control_init 507 dev E2E-LEADER-EXIT \
   inv-v1-cececececececececececece dev synthetic fixture 99 hard
 export TURN_CONTROL_FILE
 leader_child="$WORK/leader-child"
-AGENT_TIMEOUT=1
-_AGENT_WATCHDOG_GRACE_SECS=1
+AGENT_TIMEOUT="$(scaled 1)"
+_AGENT_WATCHDOG_GRACE_SECS="$(scaled 1)"
 started="$SECONDS"
 _run_with_timeout bash -c '
   (trap "" TERM; printf "%s\n" "$BASHPID" >"$1"; while :; do sleep 1; done) &
@@ -423,7 +432,7 @@ leader_exit_rc=$?
 elapsed=$((SECONDS - started))
 assert_eq "TC-TURNLIMIT-044 surviving descendant preserves timeout rc" 137 \
   "$leader_exit_rc"
-if [[ "$elapsed" -ge 2 ]]; then
+if [[ "$elapsed" -ge "$(scaled 2)" ]]; then
   pass "TC-TURNLIMIT-047 wrapper waits through descendant KILL escalation"
 else
   fail "TC-TURNLIMIT-047 wrapper waits through descendant KILL escalation"
@@ -441,8 +450,8 @@ TURN_CONTROL_FILE=""
 turn_control_init 507 dev E2E-STALE-TIMEOUT-MARKER \
   inv-v1-cdcacdcacdcacdcacdcacdca dev synthetic fixture 99 hard
 export TURN_CONTROL_FILE
-AGENT_TIMEOUT=1
-_AGENT_WATCHDOG_GRACE_SECS=1
+AGENT_TIMEOUT="$(scaled 1)"
+_AGENT_WATCHDOG_GRACE_SECS="$(scaled 1)"
 mv() {
   if [[ -f "${1:-}" && "$(cat "$1" 2>/dev/null)" == "137" ]]; then
     return 1
@@ -466,10 +475,10 @@ persistence_signal="$WORK/persistence-failure.signal"
     inv-v1-cfcfcfcfcfcfcfcfcfcfcfcf dev synthetic fixture 99 hard
   export TURN_CONTROL_FILE
   turn_control_request_stop() { return 1; }
-  AGENT_TIMEOUT=1
-  _AGENT_WATCHDOG_GRACE_SECS=1
+  AGENT_TIMEOUT="$(scaled 1)"
+  _AGENT_WATCHDOG_GRACE_SECS="$(scaled 1)"
   _run_with_timeout bash -c \
-    'trap "touch \"$1\"; exit 0" TERM; sleep 2; exit 7' _ "$persistence_signal" \
+    'trap "touch \"$1\"; exit 0" TERM; sleep "$2"; exit 7' _ "$persistence_signal" "$(scaled 2)" \
     >/dev/null 2>&1
   printf '%s\n' "$?" >"$persistence_rc_file"
 )
@@ -494,9 +503,9 @@ terminating_signal="$WORK/terminating-failure.signal"
   turn_control_request_stop turn-cap
   turn_control_mark_terminating() { return 1; }
   AGENT_TIMEOUT=10
-  _AGENT_WATCHDOG_GRACE_SECS=1
+  _AGENT_WATCHDOG_GRACE_SECS="$(scaled 1)"
   _run_with_timeout bash -c \
-    'trap "touch \"$1\"; exit 0" TERM; sleep 1; exit 0' _ "$terminating_signal" \
+    'trap "touch \"$1\"; exit 0" TERM; sleep "$2"; exit 0' _ "$terminating_signal" "$(scaled 1)" \
     >/dev/null 2>&1
   printf '%s\n' "$?" >"$terminating_rc_file"
 )
@@ -1591,7 +1600,7 @@ EOF
 
 write_wrapper_config claude claude warn turn-wrapper-probe
 : >"$wrapper_probe_calls"
-timeout 30 env \
+timeout "$(scaled 30)" env \
   PATH="$wrapper_bin:$PATH" \
   GH_TOKEN=turn-wrapper-fixture-token \
   TURN_WRAPPER_PROBE_CALLS="$wrapper_probe_calls" \
@@ -1691,7 +1700,7 @@ cat >>"$wrapper_scripts/autonomous.conf" <<EOF
 TURN_LIMIT_LIB="$wrapper_scripts/lib-turn-limit.sh"
 EOF
 
-timeout 45 env \
+timeout "$(scaled 45)" env \
   PATH="$wrapper_bin:$PATH" \
   GH_TOKEN=turn-wrapper-fixture-token \
   TURN_LIMIT_LIB="$wrapper_scripts/lib-turn-limit.sh" \
