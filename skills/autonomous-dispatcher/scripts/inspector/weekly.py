@@ -310,8 +310,8 @@ def _metrics_file(deps: Deps, project, since: datetime.datetime) -> Optional[dic
 
 def _ci(gh: GitHub, project, since: datetime.datetime) -> dict:
     runs = [r for r in gh.runs_since(project.repo, since)
-            if (_time(r.get("createdAt")) or since) >= since]
-    counted = [r for r in runs if r.get("status") == "completed" and checks.counts_for_main(r)
+            if (_time(r.get("createdAt")) or since) >= since and checks.counts_for_main(r)]
+    counted = [r for r in runs if r.get("status") == "completed"
                and (r.get("conclusion") == "success" or r.get("conclusion") in checks.BAD_CONCLUSIONS)]
     created = sorted(r["createdAt"] for r in runs if _time(r.get("createdAt")))
     return {"runs": len(counted),

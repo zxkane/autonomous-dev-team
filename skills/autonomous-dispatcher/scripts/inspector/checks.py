@@ -4,6 +4,7 @@ import json
 import re
 from typing import List, Optional
 
+from inspector.guard import mask_tokens
 from inspector.github import parse_time
 from inspector.model import Finding
 
@@ -18,7 +19,10 @@ _TICK_ERROR = re.compile(r"\b(ERROR|FATAL)\b")
 
 
 def _cut(text: str) -> str:
-    """`text` in at most DETAIL_MAX characters; a cut ends with an ellipsis."""
+    """`text` with tokens masked, in at most DETAIL_MAX characters; a cut ends
+    with an ellipsis. Masking comes first: a cut could leave too little of a
+    token for the mask to match."""
+    text = mask_tokens(text)
     if len(text) <= DETAIL_MAX:
         return text
     return text[:DETAIL_MAX - 1] + chr(0x2026)

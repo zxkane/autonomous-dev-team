@@ -379,12 +379,13 @@ def _members(panel: Panel) -> List[str]:
 
 def summary_text(panel: Panel) -> str:
     total = panel.responded + len(panel.missing)
+    # the prompt tells the session to stop at "PANEL: unavailable"
+    exited = ""
     if not panel.responded and panel.exit_status not in (None, 0):
-        lines = ["PANEL: no usable answers (llm-team exited %d)" % panel.exit_status]
-    else:
-        lines = ["PANEL: %s (%d of %d answered, %d needed)" % (
-            "available" if panel.available else "unavailable", panel.responded, total,
-            panel.min_responders)]
+        exited = "; llm-team exited %d" % panel.exit_status
+    lines = ["PANEL: %s (%d of %d answered, %d needed%s)" % (
+        "available" if panel.available else "unavailable", panel.responded, total,
+        panel.min_responders, exited)]
     for member in _members(panel):
         a = panel.answers.get(member)
         if a is None:

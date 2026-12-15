@@ -11,8 +11,10 @@ from inspector.session import GH_HOST_NAMES
 GH_TIMEOUT = 120
 # A key marker sits on one line, padded only with spaces and tabs. The key is
 # what is left after stripping that padding (marker_keys). Nothing in the
-# pattern can split the same text two ways, so a scan takes linear time.
-MARKER_RE = re.compile(r"<!--[ \t]*inspector-key:([^<>\r\n]*?)-->")
+# pattern can split the same text two ways, and a candidate's scan stops at
+# the next "<", so a scan takes linear time. A ">" in a key is read (an
+# earlier inspector wrote such keys); key_refusal still refuses it in new ones.
+MARKER_RE = re.compile(r"<!--[ \t]*inspector-key:([^<\r\n]*?)-->")
 _APP_PREFIX = "app/"
 
 

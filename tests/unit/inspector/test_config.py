@@ -120,6 +120,10 @@ class ConfigTests(unittest.TestCase):
     def test_review_paths_must_be_existing_absolute_files_for_daily_and_weekly(self):
         directory = os.path.join(self.tmp.name, "a-directory")
         os.mkdir(directory)
+        # "llm_team.sh" exists relative to the working directory, so only the
+        # absolute-path check can refuse it
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.tmp.name)
         for field in ("llm_team", "team_config"):
             for name, value in (("whitespace", "  "), ("relative", "llm_team.sh"),
                                 ("missing", os.path.join(self.tmp.name, "absent")),

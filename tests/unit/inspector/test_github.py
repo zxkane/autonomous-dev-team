@@ -370,10 +370,6 @@ class TokenEnvTests(unittest.TestCase):
         self.assertIsNone(r.calls[0]["env"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 _OLD_MARKER_RE = re.compile(r"<!--\s*inspector-key:\s*(.+?)\s*-->")
 _SCAN = (
     "import sys\n"
@@ -417,6 +413,12 @@ class MarkerScanTests(unittest.TestCase):
                 self.assertEqual(github.marker_keys(text), old)
                 self.assertTrue(old)
 
+    def test_a_key_may_hold_a_greater_than_sign(self):
+        # an earlier inspector wrote such keys, e.g. from a workflow name
+        text = "intro\n<!-- inspector-key: ci:o/r:Build > Test -->\nend\n"
+        self.assertEqual(github.marker_keys(text), ["ci:o/r:Build > Test"])
+        self.assertEqual(review.strip_key(text), "intro\nend\n")
+
     def test_a_marker_without_a_key_is_ignored(self):
         self.assertEqual(github.marker_keys("<!-- inspector-key:   -->"), [])
         self.assertEqual(github.marker_keys("<!-- inspector-key:\t-->"), [])
@@ -431,3 +433,7 @@ class MarkerScanTests(unittest.TestCase):
                          ["k"])
         self.assertEqual(github.marker_keys("<!-- inspector-key: a\nb -->\n"
                                             "<!-- inspector-key: k -->"), ["k"])
+
+
+if __name__ == "__main__":
+    unittest.main()
