@@ -330,6 +330,17 @@ class OtherMetricsTests(WeeklyCase):
         empty = self.project(self.collect(), "beta")["ci"]
         self.assertEqual(empty, {"runs": 0, "failed": 0, "first_run_at": None})
 
+    def test_ci_rate_leaves_out_runs_a_pull_request_started(self):
+        def run(event, created):
+            return {"databaseId": 1, "workflowName": "CI", "status": "completed",
+                    "conclusion": "failure", "createdAt": created, "url": "u", "event": event}
+
+        self.world.week_runs[ALPHA] = [run("pull_request", "2026-12-10T00:00:00Z"),
+                                       run("pull_request_target", "2026-12-10T01:00:00Z"),
+                                       run("push", "2026-12-09T00:00:00Z")]
+        ci = self.project(self.collect())["ci"]
+        self.assertEqual((ci["runs"], ci["failed"]), (1, 1))
+
     def test_dependabot_open_count_and_oldest_age(self):
         self.world.dependabot[ALPHA] = [
             {"number": 3, "title": "t", "url": "u", "createdAt": at(2, 5)},

@@ -28,6 +28,13 @@ def _label_names(issue) -> List[str]:
     return [x["name"] for x in issue.get("labels", [])]
 
 
+def counts_for_main(run) -> bool:
+    """Whether a workflow run says something about the default branch's
+    health. A run that a pull request triggered (pull_request,
+    pull_request_target, ...) checks the pull request, not main."""
+    return not str(run.get("event") or "").startswith("pull_request")
+
+
 def ci_findings(project, runs) -> List[Finding]:
     """One finding per workflow whose latest completed run failed. Runs that a
     pull request triggered (pull_request, pull_request_target, ...) are left
@@ -39,7 +46,7 @@ def ci_findings(project, runs) -> List[Finding]:
     for run in runs:
         if run.get("status") != "completed":
             continue
-        if str(run.get("event") or "").startswith("pull_request"):
+        if not counts_for_main(run):
             continue
         name = run["workflowName"]
         if name not in latest or run["createdAt"] > latest[name]["createdAt"]:
