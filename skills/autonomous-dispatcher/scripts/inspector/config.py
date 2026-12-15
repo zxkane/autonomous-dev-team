@@ -97,7 +97,7 @@ class Config:
         missing: List[str] = []
 
         def need(name: str, value: Any) -> None:
-            if not value:
+            if not value or (isinstance(value, str) and not value.strip()):
                 missing.append(name)
 
         need("slack.channel", self.slack.channel)
@@ -126,6 +126,16 @@ class Config:
                 need("osv_binary", self.osv_binary)
         if missing:
             raise ConfigError("%s needs: %s" % (job, ", ".join(missing)))
+        if job != "watchdog":
+            # The review panel runs `bash <llm_team> --config <team_config>`
+            # from a session's work directory: a relative path would not
+            # find its file, and a missing one fails every review.
+            for name, value in (("review.llm_team", self.review.llm_team),
+                                ("review.team_config", self.review.team_config)):
+                if not os.path.isabs(value):
+                    raise ConfigError("%s must be an absolute path after ~ expansion" % name)
+                if not os.path.isfile(value):
+                    raise ConfigError("%s must name an existing regular file: %s" % (name, value))
 
 
 def _path(value: Any, name: str) -> str:

@@ -13,6 +13,7 @@ from inspector.config import Host
 from inspector.model import Limits
 from inspector.runner import Deps
 from inspector.state import Record, State, StateStore
+from fakes import with_review_files
 from world import (ALPHA, BETA, DRAFT_TITLE, GH_TOKEN, NOW, PASS2, PIPELINE, PRIVATE_PATTERNS,
                    SLACK_TOKEN, JobCase, bot_comment, drafts_issue, status)
 
@@ -879,7 +880,7 @@ class ReportFlowTests(WeeklyCase):
         path = os.path.join(self.tmp, "cfg.json")
         with open(os.path.join(os.path.dirname(os.path.abspath(cli.__file__)),
                                "inspector.example.json"), encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = with_review_files(json.load(fh), self.tmp)
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
         with mock.patch.object(weekly, "configure_logging") as logs, \

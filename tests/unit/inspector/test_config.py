@@ -11,7 +11,7 @@ from inspector import cli, config
 from inspector.runner import Result, SubprocessRunner
 
 sys.path.insert(0, os.path.dirname(__file__))
-from fakes import FakeRunner  # noqa: E402
+from fakes import FakeRunner, with_review_files  # noqa: E402
 
 EXAMPLE = os.path.join(
     os.path.dirname(os.path.abspath(cli.__file__)), "inspector.example.json")
@@ -33,8 +33,12 @@ class ConfigTests(unittest.TestCase):
             fh.write(data if isinstance(data, str) else json.dumps(data))
         return p
 
+    def _ready(self, data=None):
+        """The example config with real review files, as the daily and weekly jobs need."""
+        return with_review_files(data if data is not None else _example(), self.tmp.name)
+
     def test_example_config_loads(self):
-        cfg = config.load_config(EXAMPLE)
+        cfg = config.load_config(self._write(self._ready()))
         lim = cfg.limits
         self.assertEqual(lim.new_proposals_per_day, 3)
         self.assertEqual(lim.idle_hours, 6)
@@ -103,6 +107,38 @@ class ConfigTests(unittest.TestCase):
                     cfg.require(job)
                 self.assertIn("review.llm_team", str(ctx.exception))
         cfg.require("watchdog")
+
+    def test_a_whitespace_only_value_counts_as_missing(self):
+        data = self._ready()
+        data["slack"]["channel"] = " \t"
+        cfg = config.load_config(self._write(data))
+        for job in config.JOBS:
+            with self.subTest(job=job):
+                with self.assertRaisesRegex(config.ConfigError, "slack.channel"):
+                    cfg.require(job)
+
+    def test_review_paths_must_be_existing_absolute_files_for_daily_and_weekly(self):
+        directory = os.path.join(self.tmp.name, "a-directory")
+        os.mkdir(directory)
+        for field in ("llm_team", "team_config"):
+            for name, value in (("whitespace", "  "), ("relative", "llm_team.sh"),
+                                ("missing", os.path.join(self.tmp.name, "absent")),
+                                ("directory", directory)):
+                data = self._ready()
+                data["review"][field] = value
+                cfg = config.load_config(self._write(data))
+                for job in ("daily", "weekly"):
+                    with self.subTest(field=field, case=name, job=job):
+                        with self.assertRaisesRegex(config.ConfigError, "review." + field):
+                            cfg.require(job)
+                        out, err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            rc = cli.main(["config-check", "--config", self._write(data),
+                                           "--job", job])
+                        self.assertEqual((rc, out.getvalue()), (2, ""))
+                        self.assertIn("review." + field, err.getvalue())
+                with self.subTest(field=field, case=name, job="watchdog"):
+                    cfg.require("watchdog")
 
     def test_review_llm_team_path_expanded(self):
         data = _example()
@@ -325,7 +361,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_a_tilde_state_dir_expands_to_an_absolute_path(self):
         home = os.path.join(self.tmp.name, "home")
-        data = _example()
+        data = self._ready()
         data["state_dir"] = "~/x"
         with mock.patch.dict(os.environ, {"HOME": home}):
             cfg = config.load_config(self._write(data))
@@ -338,7 +374,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(default.state_dir, os.path.join(home, ".local", "state", "pa-inspector"))
 
     def test_config_check_prints_state_dir(self):
-        data = _example()
+        data = self._ready()
         data["state_dir"] = "~/pa-state"
         good = self._write(data)
         out, err = io.StringIO(), io.StringIO()
@@ -356,7 +392,7 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(err.getvalue())
 
     def test_watchdog_requires_a_target_label(self):
-        data = _example()
+        data = self._ready()
         data["watchdog"]["target_label"] = ""
         cfg = config.load_config(self._write(data))
         with self.assertRaisesRegex(config.ConfigError, "watchdog.target_label"):

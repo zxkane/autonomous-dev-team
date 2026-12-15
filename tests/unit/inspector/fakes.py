@@ -1,5 +1,20 @@
 """Test doubles for the inspector package."""
+import os
+
 from inspector.runner import Result, Runner
+
+
+def with_review_files(data, directory):
+    """Config `data` (built from inspector.example.json) with `review.llm_team`
+    and `review.team_config` naming real files under `directory`, which the
+    daily and weekly jobs need. Returns `data`."""
+    review = data.setdefault("review", {})
+    for key, name in (("llm_team", "llm_team.sh"), ("team_config", "team.yaml")):
+        path = os.path.join(directory, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("# test double\n")
+        review[key] = path
+    return data
 
 
 class FakeRunner(Runner):

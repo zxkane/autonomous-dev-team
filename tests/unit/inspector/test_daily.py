@@ -12,6 +12,7 @@ from inspector import cli, daily, jobs, messages, proposal_flow, proposals, sess
 from inspector.model import Finding, Limits
 from inspector.runner import Deps, Result
 from inspector.state import Record, State, StateStore
+from fakes import with_review_files
 from world import (ALPHA, BETA, BOT, DRAFT_TITLE, GH_TOKEN, HERE, HOST, NOW, PASS2, PIPELINE,
                    PRIVATE_PATTERNS, SLACK_TOKEN, JobCase, bot_comment, ci_run, drafts_issue,
                    owner_comment, stalled_issue, status)
@@ -2322,7 +2323,7 @@ class HelperTests(DailyCase):
         path = os.path.join(self.tmp, "cfg.json")
         with open(os.path.join(os.path.dirname(os.path.abspath(cli.__file__)),
                                "inspector.example.json"), encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = with_review_files(json.load(fh), self.tmp)
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
         with mock.patch.object(daily, "configure_logging") as logs, \
