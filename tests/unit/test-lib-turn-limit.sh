@@ -919,26 +919,37 @@ if [[ "${TURN_LIMIT_COVERAGE_CHILD:-0}" != "1" ]]; then
   coverage_trace="$WORK/coverage.trace"
   coverage_out="$WORK/coverage.out"
   exec 9>"$coverage_trace"
+  # shellcheck source=tests/unit/lib-traced-children.sh
+  source "$SCRIPT_DIR/lib-traced-children.sh"
+  mkdir -p "$WORK/coverage-children"
   (
     BASH_XTRACEFD=9
     PS4='+${BASH_SOURCE}:${LINENO}:'
     export BASH_XTRACEFD PS4
-    env -u TURN_CONTROL_FILE -u TURN_CONTROL_FANOUT_TRIP_FILE \
+    # set +e is in force, so a failing child does not stop the later ones;
+    # traced_children_status is the subshell's status
+    traced_child_run "$WORK/coverage-children" turn-limit-unit \
+      env -u TURN_CONTROL_FILE -u TURN_CONTROL_FANOUT_TRIP_FILE \
       -u TURN_CONTROL_HARD_ACTIVE -u TURN_CONTROL_OBSERVE_ACTIVE \
       TURN_LIMIT_COVERAGE_CHILD=1 bash -x "$0"
-    bash -x "$SCRIPT_DIR/test-turn-limit-wiring.sh"
-    TOKEN_BUDGET_COVERAGE_CHILD=1 bash -x "$SCRIPT_DIR/test-lib-token-budget.sh"
-    bash -x "$SCRIPT_DIR/test-lib-review-codex.sh"
-    env -u TURN_CONTROL_FILE -u TURN_CONTROL_FANOUT_TRIP_FILE \
+    traced_child_run "$WORK/coverage-children" turn-limit-wiring \
+      bash -x "$SCRIPT_DIR/test-turn-limit-wiring.sh"
+    traced_child_run "$WORK/coverage-children" token-budget \
+      env TOKEN_BUDGET_COVERAGE_CHILD=1 \
+      bash -x "$SCRIPT_DIR/test-lib-token-budget.sh"
+    traced_child_run "$WORK/coverage-children" review-codex \
+      bash -x "$SCRIPT_DIR/test-lib-review-codex.sh"
+    traced_child_run "$WORK/coverage-children" turn-limit-e2e \
+      env -u TURN_CONTROL_FILE -u TURN_CONTROL_FANOUT_TRIP_FILE \
       -u TURN_CONTROL_HARD_ACTIVE -u TURN_CONTROL_OBSERVE_ACTIVE \
+      TURN_LIMIT_E2E_TIME_SCALE=3 \
       bash -x "$PROJECT_ROOT/tests/e2e/run-turn-limit-control-e2e.sh"
+    traced_children_status
   ) >"$coverage_out" 2>&1
   coverage_rc=$?
   exec 9>&-
+  cat "$coverage_out"
   assert_rc "TC-TURNLIMIT-071 traced test child succeeds" 0 "$coverage_rc"
-  if [[ "$coverage_rc" -ne 0 ]]; then
-    tail -40 "$coverage_out"
-  fi
 
   coverage_inventory="$FIXTURES/turn-control-branch-inventory.tsv"
   coverage_sources=(

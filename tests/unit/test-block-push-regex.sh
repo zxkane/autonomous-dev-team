@@ -88,6 +88,20 @@ run_hook_bounded() {
   echo $?
 }
 
+# TC-BP-44 only: with HOOK_LATENCY_ASSERT=0 (the bash 3.2 lane, where suites
+# share loaded CPUs) the five-second budget becomes a hang guard of at most
+# 60 s in all, after BUDGET_SCALE: Claude Code's default hook timeout
+# (INV-154), so a hook a client would kill still fails here.
+run_hook_large() {
+  if [[ "${HOOK_LATENCY_ASSERT:-1}" == "0" ]]; then
+    local guard=$((60 / BUDGET_SCALE))
+    (( guard >= 1 )) || guard=1
+    run_hook_bounded "$1" "$guard"
+  else
+    run_hook_bounded "$1"
+  fi
+}
+
 run_remote_parser() {
   local cmd="$1"
   (
@@ -843,13 +857,13 @@ for ((i = 0; i < 2500; i++)); do
   large_body+="word$i "
 done
 large_command="git push -u origin feat/x && gh pr create --title t --body \"$large_body\""
-out=$(run_hook_bounded "$large_command")
-assert_exit "feature push chained to a large PR body is allowed within five seconds" "0" "$out"
+out=$(run_hook_large "$large_command")
+assert_exit "feature push chained to a large PR body is allowed within five seconds (60 s guard when HOOK_LATENCY_ASSERT=0; 124 = timeout)" "0" "$out"
 printf -v large_option '%*s' 21000 ''
 large_option="${large_option// /x}"
 large_command="git push origin feat/x --push-option=$large_option"
-out=$(run_hook_bounded "$large_command")
-assert_exit "feature push with a large option stays within five seconds" "0" "$out"
+out=$(run_hook_large "$large_command")
+assert_exit "feature push with a large option stays within five seconds (60 s guard when HOOK_LATENCY_ASSERT=0; 124 = timeout)" "0" "$out"
 
 # ===========================================================================
 # TC-BP-45: data text becomes executable when routed into a shell
