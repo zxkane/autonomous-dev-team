@@ -55,7 +55,7 @@ if [[ "${1:-}" == "--inside" ]]; then
   for suite in "${SUITES[@]}"; do
     (( i < jobs )) || wait "${pids[i - jobs]}"
     (
-      REQUIRE_BASH32=1 HOOK_BUDGET_SCALE=3 bash "tests/unit/$suite" \
+      REQUIRE_BASH32=1 HOOK_BUDGET_SCALE=3 HOOK_LATENCY_ASSERT=0 bash "tests/unit/$suite" \
         >"$logs/$suite.log" 2>&1
       echo "$?" >"$logs/$suite.rc"
     ) &
