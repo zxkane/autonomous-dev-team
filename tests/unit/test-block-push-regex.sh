@@ -89,7 +89,8 @@ run_hook_bounded() {
 }
 
 # TC-BP-44 only: with HOOK_LATENCY_ASSERT=0 (the bash 3.2 lane, where suites
-# share loaded CPUs) the five-second budget becomes a 60 s hang guard.
+# share loaded CPUs) the five-second budget becomes a 60 s hang guard. Like
+# every budget here it is multiplied by HOOK_BUDGET_SCALE (3 in that lane).
 run_hook_large() {
   if [[ "${HOOK_LATENCY_ASSERT:-1}" == "0" ]]; then
     run_hook_bounded "$1" 60
