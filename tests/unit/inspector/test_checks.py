@@ -208,5 +208,26 @@ class EnvelopeCodeTests(unittest.TestCase):
         self.assertEqual(checks.pipeline_reason(comments, TRUSTED), "new_code: Dev failed")
 
 
+class CutTests(unittest.TestCase):
+    def test_a_cut_text_ends_with_an_ellipsis_within_160_characters(self):
+        ellipsis = chr(0x2026)
+        out = checks._cut("x" * 200)
+        self.assertEqual(out, "x" * 159 + ellipsis)
+        self.assertEqual(len(out), 160)
+
+    def test_a_token_that_straddles_the_cut_is_masked_whole(self):
+        token = "ghs_" + "Z9y8X7w6" * 5
+        out = checks._cut("x" * 140 + " " + token + " tail")
+        self.assertLessEqual(len(out), 160)
+        self.assertNotIn("ghs_", out)
+        for i in range(len(token) - 19):
+            self.assertNotIn(token[i:i + 20], out)
+
+    def test_a_text_of_160_characters_or_fewer_is_unchanged(self):
+        for n in (0, 159, 160):
+            with self.subTest(n=n):
+                self.assertEqual(checks._cut("x" * n), "x" * n)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,8 @@ NOT_WRITTEN = {
     "review-cve": "卡在 %(stage)s；证据不变时 %(retry)s 再试，出现新的 advisory 会提前",
     "review-edit": "卡在 %(stage)s；正文再改过之后会重新评审，否则 %(retry)s 再试",
     "unavailable": "评审面板只有 %(responded)d 个成员回复（至少要 %(needed)d 个）",
+    "unavailable-exit": "评审面板只有 %(responded)d 个成员回复（至少要 %(needed)d 个），"
+                        "llm-team 退出码 %(status)d",
     "invalid": "会话没有留下完整的评审结果",
     "check": "内容检查没过（可能含私有项目名或凭据），没有写入",
     "key": "发现的键含不能写进 issue 的字符，没有写入",
@@ -109,7 +111,7 @@ def _proposal(item: Item) -> Tuple[str, bool]:
     if state == "create-stuck":
         return " → 提案两次没建成，需要你看日志", False
     if state == "create-failed":
-        return " → 提案未建成，不会自动重试", False
+        return " → 提案未建成，之后的周报可能再次建议", False
     if state == "update-retry":
         return " → 提案未更新，明天重试", False
     if state == "update-stuck":

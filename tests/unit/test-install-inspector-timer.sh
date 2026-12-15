@@ -79,13 +79,20 @@ fi
 
 PYTHON3="$(command -v python3)"
 
-# mkcfg OUT STATE_DIR — the example config with an absolute state_dir.
+# mkcfg OUT STATE_DIR — the example config with an absolute state_dir and
+# review paths that name real files (daily and weekly check them), made next
+# to OUT.
 mkcfg() {
   python3 -I -c '
-import json, sys
+import json, os, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     data = json.load(fh)
 data["state_dir"] = sys.argv[3]
+for key, name in (("llm_team", "llm_team.sh"), ("team_config", "team.yaml")):
+    path = os.path.join(os.path.dirname(sys.argv[2]), name)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("# test double\n")
+    data["review"][key] = path
 with open(sys.argv[2], "w", encoding="utf-8") as fh:
     json.dump(data, fh)
 ' "$EXAMPLE" "$1" "$2"

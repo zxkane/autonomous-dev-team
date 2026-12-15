@@ -13,6 +13,7 @@ from inspector.config import Host
 from inspector.model import Limits
 from inspector.runner import Deps
 from inspector.state import Record, State, StateStore
+from fakes import with_review_files
 from world import (ALPHA, BETA, DRAFT_TITLE, GH_TOKEN, NOW, PASS2, PIPELINE, PRIVATE_PATTERNS,
                    SLACK_TOKEN, JobCase, bot_comment, drafts_issue, status)
 
@@ -329,6 +330,18 @@ class OtherMetricsTests(WeeklyCase):
         self.assertEqual(ci, {"runs": 4, "failed": 3, "first_run_at": "2026-12-07T00:00:00Z"})
         empty = self.project(self.collect(), "beta")["ci"]
         self.assertEqual(empty, {"runs": 0, "failed": 0, "first_run_at": None})
+
+    def test_ci_rate_leaves_out_runs_a_pull_request_started(self):
+        def run(event, created):
+            return {"databaseId": 1, "workflowName": "CI", "status": "completed",
+                    "conclusion": "failure", "createdAt": created, "url": "u", "event": event}
+
+        self.world.week_runs[ALPHA] = [run("pull_request", "2026-12-08T00:00:00Z"),
+                                       run("pull_request_target", "2026-12-10T01:00:00Z"),
+                                       run("push", "2026-12-09T00:00:00Z")]
+        ci = self.project(self.collect())["ci"]
+        self.assertEqual((ci["runs"], ci["failed"]), (1, 1))
+        self.assertEqual(ci["first_run_at"], "2026-12-09T00:00:00Z")
 
     def test_dependabot_open_count_and_oldest_age(self):
         self.world.dependabot[ALPHA] = [
@@ -868,7 +881,7 @@ class ReportFlowTests(WeeklyCase):
         path = os.path.join(self.tmp, "cfg.json")
         with open(os.path.join(os.path.dirname(os.path.abspath(cli.__file__)),
                                "inspector.example.json"), encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = with_review_files(json.load(fh), self.tmp)
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
         with mock.patch.object(weekly, "configure_logging") as logs, \
@@ -1163,7 +1176,7 @@ class SuggestionTests(WeeklyCase):
         self.assertEqual(self.run_weekly(), 0)
         text = self.posts[0]["text"]
         self.assertIn("• 建议：一 → 没建：「%s」卡在 team review，要点见线程" % DRAFT_TITLE, text)
-        self.assertNotIn("不会自动重试", text)  # not turned into create-failed
+        self.assertNotIn("之后的周报可能再次建议", text)  # not turned into create-failed
         self.assertEqual(self.world.github_writes(), [])
         self.assertIn("suggestion:%s:one" % ALPHA, self.state().review_failures)
         self.assertEqual(self.state().attempts, {})
@@ -1212,24 +1225,24 @@ class SuggestionTests(WeeklyCase):
                       "report may suggest it again, through review.", text)
         self.assertIn("To go ahead with it now, reopen it and replace its proposal label with "
                       "autonomous.", text)
-        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
+        self.assertIn("提案未建成，之后的周报可能再次建议", self.posts[0]["text"])
 
     def test_failed_creation_is_counted_and_the_weekly_reset_clears_it(self):
         self.use([suggestion("one", title="一")], create=lambda w, s: None)
         key = "suggestion:%s:one" % ALPHA
         self.run_weekly()
-        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
+        self.assertIn("提案未建成，之后的周报可能再次建议", self.posts[0]["text"])
         self.assertNotIn("明天重试", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {key: 1})
         self.posts.clear()
         self.run_weekly()  # R39b: the reset clears the count before the new try
-        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
+        self.assertIn("提案未建成，之后的周报可能再次建议", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {key: 1})
         StateStore(self.state_dir).save(State(attempts={key: 2}))
         self.posts.clear()
         self.run_weekly()  # stuck: listed, cleared, and given its tries again
         self.assertEqual(self.captured[-1]["stuck"], [key])
-        self.assertIn("提案未建成，不会自动重试", self.posts[0]["text"])
+        self.assertIn("提案未建成，之后的周报可能再次建议", self.posts[0]["text"])
         self.assertNotIn("两次没建成", self.posts[0]["text"])
         self.assertEqual(self.state().attempts, {key: 1})
 

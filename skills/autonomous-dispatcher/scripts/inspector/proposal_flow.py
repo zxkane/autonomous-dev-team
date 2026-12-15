@@ -28,7 +28,7 @@ import unicodedata
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import cilog, guard, messages, osv, proposals, review, session, slack
-from .github import MARKER_RE, GhError, GitHub
+from .github import GhError, GitHub, marker_keys
 from .jobs import error_text, write_json
 from .messages import Item
 from .model import Finding
@@ -39,6 +39,7 @@ from .state import State, local_day
 logger = logging.getLogger("inspector.proposal_flow")
 
 PROPOSAL_LABELS = ["proposal"]  # the labels of a new proposal
+DETAIL_LOG_MAX = 200  # characters of a draft refusal's text that a warning shows
 # R5 states that have no proposal to link
 NO_LINK_CODES = ("create-retry", "create-stuck", "create-failed", "update-retry",
                  "update-stuck", "deferred", "review-failed")
@@ -141,7 +142,7 @@ def key_refusal(key: str, *, repo: str, public: bool, deny_patterns: List[str],
     back as exactly this key (code "key"): no control character, no "<" or
     ">" (with them the key could end the HTML comment, as "-->" or "--!>"
     does, and show the rest as text), and one line, for strip_key, from
-    which MARKER_RE reads the whole key. A "--" is allowed: GitHub allows it
+    which marker_keys reads the whole key. A "--" is allowed: GitHub allows it
     in a repository name, which every key holds."""
     reason = guard.check_post("the key", key, repo=repo, public=public,
                               deny_patterns=deny_patterns, secrets=secrets)
@@ -153,7 +154,7 @@ def key_refusal(key: str, *, repo: str, public: bool, deny_patterns: List[str],
         if part in key:
             return "key", "the key contains %r" % part
     line = review.key_line(key)
-    if line.splitlines() != [line] or MARKER_RE.findall(line) != [key]:
+    if line.splitlines() != [line] or marker_keys(line) != [key]:
         return "key", "the key does not read back from its key line"
     return None
 
@@ -1165,13 +1166,23 @@ class ProposalRunner:
                  else self._fallback_title(action, snapshot))
         if verdict.outcome == "unavailable":
             panel = verdict.rounds[-1].panel
-            logger.warning("%s %s: the review panel had %d of %d answers needed; nothing written",
+            exited = panel.exit_status not in (None, 0)
+            logger.warning("%s %s: the review panel had %d of %d answers needed%s; nothing written",
                            action.kind, guard.mask_tokens(action.key), panel.responded,
-                           panel.min_responders)
+                           panel.min_responders,
+                           " (llm-team exited %d)" % panel.exit_status if exited else "")
+            if exited:
+                return self._failed(action, "unavailable-exit", title,
+                                    responded=panel.responded, needed=panel.min_responders,
+                                    status=panel.exit_status)
             return self._failed(action, "unavailable", title, responded=panel.responded,
                                 needed=panel.min_responders)
-        logger.warning("%s %s: the review files are not usable (%s); nothing written",
-                       action.kind, guard.mask_tokens(action.key), verdict.reason)
+        detail = ""
+        if verdict.detail:
+            # mask first, then cut: a cut could split a token the mask would catch
+            detail = ": " + guard.mask_tokens(verdict.detail)[:DETAIL_LOG_MAX]
+        logger.warning("%s %s: the review files are not usable (%s%s); nothing written",
+                       action.kind, guard.mask_tokens(action.key), verdict.reason, detail)
         return self._failed(action, "invalid", title)
 
     def _review_failed(self, action: proposals.Action, verdict: review.Verdict,

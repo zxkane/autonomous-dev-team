@@ -440,7 +440,7 @@ class WeeklyLayoutTests(unittest.TestCase):
         item = m.Item("suggestion", "demo", fnd("k", "suggestion", title="T"),
                       issue_url=URL, issue_no=12, state="create-failed")
         self.assertEqual(m.weekly("w", [], [item]).split("\n"),
-                         ["周报 w", "• 建议：T → 提案未建成，不会自动重试"])
+                         ["周报 w", "• 建议：T → 提案未建成，之后的周报可能再次建议"])
 
     def test_source_download_stage_label(self):
         self.assertEqual(m.stage_label("source"), "源码下载")

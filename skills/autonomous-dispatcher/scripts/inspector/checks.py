@@ -4,6 +4,7 @@ import json
 import re
 from typing import List, Optional
 
+from inspector.guard import mask_tokens
 from inspector.github import parse_time
 from inspector.model import Finding
 
@@ -18,11 +19,24 @@ _TICK_ERROR = re.compile(r"\b(ERROR|FATAL)\b")
 
 
 def _cut(text: str) -> str:
-    return text[:DETAIL_MAX]
+    """`text` with tokens masked, in at most DETAIL_MAX characters; a cut ends
+    with an ellipsis. Masking comes first: a cut could leave too little of a
+    token for the mask to match."""
+    text = mask_tokens(text)
+    if len(text) <= DETAIL_MAX:
+        return text
+    return text[:DETAIL_MAX - 1] + chr(0x2026)
 
 
 def _label_names(issue) -> List[str]:
     return [x["name"] for x in issue.get("labels", [])]
+
+
+def counts_for_main(run) -> bool:
+    """Whether a workflow run says something about the default branch's
+    health. A run that a pull request triggered (pull_request,
+    pull_request_target, ...) checks the pull request, not main."""
+    return not str(run.get("event") or "").startswith("pull_request")
 
 
 def ci_findings(project, runs) -> List[Finding]:
@@ -36,7 +50,7 @@ def ci_findings(project, runs) -> List[Finding]:
     for run in runs:
         if run.get("status") != "completed":
             continue
-        if str(run.get("event") or "").startswith("pull_request"):
+        if not counts_for_main(run):
             continue
         name = run["workflowName"]
         if name not in latest or run["createdAt"] > latest[name]["createdAt"]:

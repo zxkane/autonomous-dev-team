@@ -310,7 +310,7 @@ def _metrics_file(deps: Deps, project, since: datetime.datetime) -> Optional[dic
 
 def _ci(gh: GitHub, project, since: datetime.datetime) -> dict:
     runs = [r for r in gh.runs_since(project.repo, since)
-            if (_time(r.get("createdAt")) or since) >= since]
+            if (_time(r.get("createdAt")) or since) >= since and checks.counts_for_main(r)]
     counted = [r for r in runs if r.get("status") == "completed"
                and (r.get("conclusion") == "success" or r.get("conclusion") in checks.BAD_CONCLUSIONS)]
     created = sorted(r["createdAt"] for r in runs if _time(r.get("createdAt")))
@@ -835,7 +835,7 @@ class _Run:
             failed_fetches = runner.fetch_sources(a.repo for a in actions)
             runner.run(actions, extra_private=[
                 os.path.join(self.work, "report"), os.path.join(self.work, "guard-report.json")])
-        # Nothing retries a weekly suggestion, so its failed create says so.
+        # A failed create is not retried by itself; a later weekly report may suggest it again.
         codes.update({k: "create-failed" if v in ("create-retry", "create-stuck") else v
                       for k, v in out.states.items()})
         items = []

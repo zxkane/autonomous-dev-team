@@ -3,6 +3,7 @@ import dataclasses
 import json
 import os
 import re
+import zoneinfo
 from typing import Any, Dict, List
 
 from .model import Limits, Project
@@ -96,7 +97,7 @@ class Config:
         missing: List[str] = []
 
         def need(name: str, value: Any) -> None:
-            if not value:
+            if not value or (isinstance(value, str) and not value.strip()):
                 missing.append(name)
 
         need("slack.channel", self.slack.channel)
@@ -125,6 +126,16 @@ class Config:
                 need("osv_binary", self.osv_binary)
         if missing:
             raise ConfigError("%s needs: %s" % (job, ", ".join(missing)))
+        if job != "watchdog":
+            # The review panel runs `bash <llm_team> --config <team_config>`
+            # from a session's work directory: a relative path would not
+            # find its file, and a missing one fails every review.
+            for name, value in (("review.llm_team", self.review.llm_team),
+                                ("review.team_config", self.review.team_config)):
+                if not os.path.isabs(value):
+                    raise ConfigError("%s must be an absolute path after ~ expansion" % name)
+                if not os.path.isfile(value):
+                    raise ConfigError("%s must name an existing regular file: %s" % (name, value))
 
 
 def _path(value: Any, name: str) -> str:
@@ -243,8 +254,13 @@ def load_config(path: str) -> Config:
     # An empty one is left to require(), which names it as missing.
     if state_dir and not os.path.isabs(state_dir):
         raise ConfigError("state_dir must be an absolute path after ~ expansion")
+    timezone = text("timezone", "UTC")
+    try:
+        zoneinfo.ZoneInfo(timezone)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError):
+        raise ConfigError("timezone %r is not a known time zone name" % timezone)
     return Config(
-        timezone=text("timezone", "UTC"),
+        timezone=timezone,
         state_dir=state_dir,
         osv_binary=_path(data.get("osv_binary", ""), "osv_binary"),
         slack=_fields(Slack, _obj(data, "slack"), "slack"),

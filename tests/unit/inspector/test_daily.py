@@ -8,10 +8,11 @@ import os
 import unittest
 from unittest import mock
 
-from inspector import cli, daily, jobs, messages, proposal_flow, proposals, session, slack
+from inspector import cli, daily, jobs, messages, proposal_flow, proposals, review, session, slack
 from inspector.model import Finding, Limits
 from inspector.runner import Deps, Result
 from inspector.state import Record, State, StateStore
+from fakes import with_review_files
 from world import (ALPHA, BETA, BOT, DRAFT_TITLE, GH_TOKEN, HERE, HOST, NOW, PASS2, PIPELINE,
                    PRIVATE_PATTERNS, SLACK_TOKEN, JobCase, bot_comment, ci_run, drafts_issue,
                    owner_comment, stalled_issue, status)
@@ -1040,6 +1041,42 @@ class ProposalTests(DailyCase):
         self.assertNotIn(secret, sent)
         self.assertNotIn(shape, sent)
         self.assertIn("\n• [m1] Step 2 prints *** and ***", self.texts()[-1])
+
+    def test_a_panel_without_answers_after_a_failed_llm_team_says_its_exit_status(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(answered=0, exit_status=1)
+        with self.assertLogs("inspector.proposal_flow", level="WARNING") as logs:
+            out = self.run_outcome()
+        self.assertEqual(out.thread_notes,
+                         [(None, "「%s」没建：评审面板只有 0 个成员回复（至少要 3 个），"
+                                 "llm-team 退出码 1" % DRAFT_TITLE)])
+        self.assertTrue(any("0 of 3 answers needed (llm-team exited 1)" in line
+                            for line in logs.output), logs.output)
+        self.assertEqual(self.state().attempts, {CI_KEY: 1})
+
+    def test_a_clean_llm_team_exit_adds_nothing_to_an_unavailable_note(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue(answered=2, exit_status=0)
+        with self.assertLogs("inspector.proposal_flow", level="WARNING") as logs:
+            out = self.run_outcome()
+        self.assertEqual(out.thread_notes,
+                         [(None, "「%s」没建：评审面板只有 2 个成员回复（至少要 3 个）" % DRAFT_TITLE)])
+        self.assertFalse(any("llm-team exited" in line for line in logs.output))
+
+    def test_a_refused_draft_logs_its_reason_masked_and_cut_to_200_characters(self):
+        self.world.runs[ALPHA] = [ci_run(ALPHA)]
+        self.world.on_session = drafts_issue()
+        # the token starts at index 195, before the cut: a cut before masking would leave its head
+        text = "x" * 194 + " " + GH_TOKEN + " and more words after it"
+        verdict = review.Verdict("invalid", "draft", None, (), text)
+        with mock.patch.object(proposal_flow.review, "verify", return_value=verdict), \
+                self.assertLogs("inspector.proposal_flow", level="WARNING") as logs:
+            self.run_outcome()
+        line = next(l for l in logs.output if "the review files are not usable" in l)
+        self.assertNotIn("ghs_", line)
+        self.assertIn("(draft: " + "x" * 194 + " ***", line)
+        shown = line.split("(draft: ", 1)[1].rsplit("); nothing written", 1)[0]
+        self.assertLessEqual(len(shown), 200)
 
     def test_unavailable_panel_retries_then_stuck(self):
         self.world.runs[ALPHA] = [ci_run(ALPHA)]
@@ -2322,7 +2359,7 @@ class HelperTests(DailyCase):
         path = os.path.join(self.tmp, "cfg.json")
         with open(os.path.join(os.path.dirname(os.path.abspath(cli.__file__)),
                                "inspector.example.json"), encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = with_review_files(json.load(fh), self.tmp)
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
         with mock.patch.object(daily, "configure_logging") as logs, \
