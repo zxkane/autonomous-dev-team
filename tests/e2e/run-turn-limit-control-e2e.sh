@@ -71,7 +71,7 @@ export TURN_CONTROL_FILE
 AGENT_TIMEOUT="$(scaled 1)"
 _AGENT_WATCHDOG_GRACE_SECS="$(scaled 1)"
 _TURN_CONTROL_SETSID_READY_DELAY_SECONDS="$(scaled 0.2)"
-_run_with_timeout /bin/bash -c 'trap "exit 0" TERM; /bin/sleep 5' \
+_run_with_timeout /bin/bash -c 'trap "exit 0" TERM; /bin/sleep "$1"' _ "$(scaled 5)" \
   >"$WORK/pgid-ready.out" 2>"$WORK/pgid-ready.err"
 pgid_ready_rc=$?
 unset _TURN_CONTROL_SETSID_READY_DELAY_SECONDS
@@ -365,8 +365,8 @@ turn_control_init 507 dev E2E-TERM-RACE inv-v1-babababababababababababa dev \
 export TURN_CONTROL_FILE
 turn_control_request_stop turn-cap
 term_seen="$WORK/term-race-signal"
-AGENT_TIMEOUT=10
-_AGENT_WATCHDOG_GRACE_SECS=1
+AGENT_TIMEOUT="$(scaled 10)"
+_AGENT_WATCHDOG_GRACE_SECS="$(scaled 1)"
 _TURN_CONTROL_WATCHDOG_TERM_DELAY_SECONDS="$(scaled 1)" \
   _run_with_timeout bash -c '
     trap "printf term >\"$2\"; exit 0" TERM
@@ -390,7 +390,8 @@ turn_control_init 507 dev E2E-TIMEOUT inv-v1-cccccccccccccccccccccccc dev \
 export TURN_CONTROL_FILE
 AGENT_TIMEOUT="$(scaled 1)"
 _AGENT_WATCHDOG_GRACE_SECS="$(scaled 3)"
-_run_with_timeout bash -c 'trap "exit 0" TERM; sleep 30' >"$WORK/timeout.out" 2>"$WORK/timeout.err"
+_run_with_timeout bash -c 'trap "exit 0" TERM; sleep "$1"' _ "$(scaled 30)" \
+  >"$WORK/timeout.out" 2>"$WORK/timeout.err"
 timeout_rc=$?
 assert_eq "TC-TURNLIMIT-044 timeout maps to rc 124" 124 "$timeout_rc"
 assert_eq "TC-TURNLIMIT-063 first durable winner is timeout" timeout \
@@ -502,7 +503,7 @@ terminating_signal="$WORK/terminating-failure.signal"
   export TURN_CONTROL_FILE
   turn_control_request_stop turn-cap
   turn_control_mark_terminating() { return 1; }
-  AGENT_TIMEOUT=10
+  AGENT_TIMEOUT="$(scaled 10)"
   _AGENT_WATCHDOG_GRACE_SECS="$(scaled 1)"
   _run_with_timeout bash -c \
     'trap "touch \"$1\"; exit 0" TERM; sleep "$2"; exit 0' _ "$terminating_signal" "$(scaled 1)" \

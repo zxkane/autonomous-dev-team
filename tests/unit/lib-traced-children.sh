@@ -1,13 +1,17 @@
 #!/bin/bash
-# Sourced helper (not a test): run one traced child suite on its own and report
-# it by name. Bash 3.2 compatible.
+# Sourced helper (not a test): run traced child suites one at a time and
+# report each by name. Bash 3.2 compatible.
 #
 #   traced_child_run <outdir> <name> <command> [args...]
+#   traced_children_status
 #
-# Output and status of the child go to <outdir>/<name>.out. Prints one pass
-# line, or for a failure its name, status, FAIL lines and a short tail. The
-# return value is the child's status, so a caller can run every child and
-# fail afterwards (`traced_child_run ... || rc=1`).
+# traced_child_run sends the child's output and status to <outdir>/<name>.out
+# and prints one pass line, or for a failure its name, status, FAIL lines and a
+# short tail; it returns the child's status and records the failure. A caller
+# runs every child, then ends with traced_children_status, which returns 1 when
+# any child run in this shell failed and 0 otherwise.
+
+TRACED_CHILDREN_FAILED=0
 
 traced_child_run() {
   local outdir="$1" name="$2"
@@ -19,9 +23,14 @@ traced_child_run() {
     printf 'PASS: traced child %s\n' "$name"
     return 0
   fi
+  TRACED_CHILDREN_FAILED=$((TRACED_CHILDREN_FAILED + 1))
   printf 'FAIL: traced child %s (status %s)\n' "$name" "$rc"
   grep -a 'FAIL' "$out" | head -20
   printf -- '--- tail of %s ---\n' "$name"
   tail -15 "$out"
   return "$rc"
+}
+
+traced_children_status() {
+  [[ "$TRACED_CHILDREN_FAILED" -eq 0 ]]
 }

@@ -30,24 +30,26 @@ make_stub() {
     printf '#!/bin/bash\n'
     printf 'echo "PASS: %s ran"\n' "$name"
     if [[ -n "$fail_line" ]]; then printf "printf '%%b\\\\n' '%s'\n" "$fail_line"; fi
+    # more lines than the helper's tail, so only its FAIL scan can show the line
+    printf 'i=0; while [ "$i" -lt 20 ]; do i=$((i + 1)); echo "more output $i"; done\n'
     printf 'echo "ran" >>"%s/ran"\n' "$WORK"
     printf 'exit %s\n' "$rc"
   } >"$WORK/$name.sh"
   chmod +x "$WORK/$name.sh"
 }
 
-# run_three <rc1> <rc2> <rc3>: run the stubs in one helper call sequence
+# run_three <rc1> <rc2> <rc3>: run the stubs the way test-lib-turn-limit.sh
+# runs its children: one call each, then traced_children_status
 run_three() {
   : >"$WORK/ran"
   make_stub alpha "$1" '  \033[0;31mFAIL\033[0m: alpha broke'
   make_stub beta "$2" 'FAIL: beta broke'
   make_stub gamma "$3"
   (
-    rc=0
-    traced_child_run "$WORK/out" alpha "$WORK/alpha.sh" || rc=1
-    traced_child_run "$WORK/out" beta "$WORK/beta.sh" || rc=1
-    traced_child_run "$WORK/out" gamma "$WORK/gamma.sh" || rc=1
-    exit "$rc"
+    traced_child_run "$WORK/out" alpha "$WORK/alpha.sh"
+    traced_child_run "$WORK/out" beta "$WORK/beta.sh"
+    traced_child_run "$WORK/out" gamma "$WORK/gamma.sh"
+    traced_children_status
   ) 2>&1
 }
 

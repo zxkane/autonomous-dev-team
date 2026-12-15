@@ -89,11 +89,14 @@ run_hook_bounded() {
 }
 
 # TC-BP-44 only: with HOOK_LATENCY_ASSERT=0 (the bash 3.2 lane, where suites
-# share loaded CPUs) the five-second budget becomes a 60 s hang guard. Like
-# every budget here it is multiplied by HOOK_BUDGET_SCALE (3 in that lane).
+# share loaded CPUs) the five-second budget becomes a hang guard of at most
+# 60 s in all, after BUDGET_SCALE: Claude Code's default hook timeout
+# (INV-154), so a hook a client would kill still fails here.
 run_hook_large() {
   if [[ "${HOOK_LATENCY_ASSERT:-1}" == "0" ]]; then
-    run_hook_bounded "$1" 60
+    local guard=$((60 / BUDGET_SCALE))
+    (( guard >= 1 )) || guard=1
+    run_hook_bounded "$1" "$guard"
   else
     run_hook_bounded "$1"
   fi
