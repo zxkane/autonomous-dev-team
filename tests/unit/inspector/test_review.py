@@ -379,19 +379,25 @@ class RunPanelTests(WorkCase):
                 with self.assertRaises(ValueError):
                     review.read_panel(path)
 
-    def test_summary_text_names_a_failed_llm_team_when_nobody_answered(self):
+    def test_summary_text_names_a_failed_llm_team_when_the_panel_is_unavailable(self):
         none = review.Panel(1, "s", 3, {}, (), 1)
         self.assertEqual(review.summary_text(none).split("\n")[0],
                          "PANEL: unavailable (0 of 0 answered, 3 needed; llm-team exited 1)")
         gone = review.Panel(1, "s", 3, {}, ("a", "b"), 2)
         self.assertEqual(review.summary_text(gone).split("\n")[0],
                          "PANEL: unavailable (0 of 2 answered, 3 needed; llm-team exited 2)")
-        for panel in (review.Panel(1, "s", 3, {}, (), 0), review.Panel(1, "s", 3, {}, ()),
-                      review.Panel(1, "s", 3, {"a": ans("pass")}, (), 1)):
+        short = review.Panel(1, "s", 3, {"a": ans("pass")}, ("b",), 1)
+        self.assertEqual(review.summary_text(short).split("\n")[0],
+                         "PANEL: unavailable (1 of 2 answered, 3 needed; llm-team exited 1)")
+        for panel in (review.Panel(1, "s", 3, {}, (), 0), review.Panel(1, "s", 3, {}, ())):
             with self.subTest(panel=panel):
                 line = review.summary_text(panel).split("\n")[0]
                 self.assertTrue(line.startswith("PANEL: unavailable ("))
                 self.assertNotIn("llm-team exited", line)
+        # one member failed, but the quorum answered: the panel stands as it is
+        enough = review.Panel(1, "s", 1, {"a": ans("pass")}, ("b",), 1)
+        self.assertEqual(review.summary_text(enough).split("\n")[0],
+                         "PANEL: available (1 of 2 answered, 1 needed)")
 
     def test_verify_keeps_the_draft_error_text(self):
         self.draft(title="")

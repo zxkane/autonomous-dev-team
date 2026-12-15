@@ -381,7 +381,7 @@ def summary_text(panel: Panel) -> str:
     total = panel.responded + len(panel.missing)
     # the prompt tells the session to stop at "PANEL: unavailable"
     exited = ""
-    if not panel.responded and panel.exit_status not in (None, 0):
+    if not panel.available and panel.exit_status not in (None, 0):
         exited = "; llm-team exited %d" % panel.exit_status
     lines = ["PANEL: %s (%d of %d answered, %d needed%s)" % (
         "available" if panel.available else "unavailable", panel.responded, total,
