@@ -103,7 +103,7 @@ wrapper invocation. Fill in these required values:
 | `GITLAB_HOST`, `GITLAB_TOKEN`, `GITLAB_PROJECT` | GitLab lane | See [gitlab-setup.md](gitlab-setup.md) | Required when either seam is `gitlab`. |
 | `MAX_CONCURRENT` | No (default `5`) | Number | Cap on parallel agent processes. |
 | `MAX_RETRIES` | No (default `3`) | Number | Dev-agent retry budget before the issue is marked `stalled`. |
-| `REVIEW_BOTS` | No (default `q`) | Space-separated short names | External bot reviewers that MUST run on every PR before approval (GitHub lane; built-in: `q` / `codex` / `claude`). Empty string disables bot enforcement. |
+| `REVIEW_BOTS` | No (default empty) | Space-separated short names | External bot reviewers that MUST run on every PR before approval (GitHub lane; built-in: `q` / `codex` / `claude`). Empty string disables bot enforcement. `q` (the Amazon Q Developer GitHub App) takes no new installs and ends support on 2027-01-30. |
 | `E2E_ENABLED` | No (default `false`) | `true` / `false` | Enable Chrome DevTools MCP E2E verification in the review step. |
 | `REAL_GH` | No (default empty) | Absolute path to the real `gh` binary | Set when `gh` is outside the minimal POSIX PATH AND the dispatcher runs from a non-interactive shell (cron, systemd, SSM, nohup). |
 
@@ -112,7 +112,7 @@ wrapper invocation. Fill in these required values:
 ```bash
 bash -n scripts/autonomous.conf            # syntax check
 ( source scripts/autonomous.conf && \
-  echo "REPO=$REPO PROJECT_DIR=$PROJECT_DIR AGENT_CMD=${AGENT_CMD:-claude} REVIEW_BOTS='${REVIEW_BOTS:-q}'" )
+  echo "REPO=$REPO PROJECT_DIR=$PROJECT_DIR AGENT_CMD=${AGENT_CMD:-claude} REVIEW_BOTS='${REVIEW_BOTS:-}'" )
 ```
 
 ## Step 5 — Create the pipeline labels
@@ -169,7 +169,7 @@ Do these steps in order. After each step, verify the outcome before moving on.
    ASK ME for the values of: `PROJECT_ID`, `REPO`, `PROJECT_DIR`, `AGENT_CMD`
    (default `claude`), `ISSUE_PROVIDER`/`CODE_HOST` (default `github`;
    `gitlab` needs the GITLAB_* keys — see docs/gitlab-setup.md),
-   `REVIEW_BOTS` (default `q`), `GH_AUTH_MODE` (default `token`). Edit the
+   `REVIEW_BOTS` (default empty), `GH_AUTH_MODE` (default `token`). Edit the
    file in place; do not commit secrets. After editing, run
    `bash -n scripts/autonomous.conf` and source it to confirm the values
    echo back correctly.
