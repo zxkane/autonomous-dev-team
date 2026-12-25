@@ -15,6 +15,13 @@ FAIL=0
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 WRAPPER="$PROJECT_ROOT/skills/autonomous-dispatcher/scripts/autonomous-review.sh"
+
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609). The runner scrubs these vars; this makes a bare `bash <file>` clean.
+_TSTATE_DIR="$(mktemp -d)"
+trap 'rm -rf "$_TSTATE_DIR"' EXIT
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$_TSTATE_DIR"
 # INV-46 (#182) moved the E2E EXECUTION out of build_review_prompt into a
 # dedicated wrapper lane: command-mode is now a SHELL lane in lib-review-e2e.sh
 # (_run_command_e2e_lane), browser-mode is one LLM lane (build_browser_e2e_prompt

@@ -127,6 +127,11 @@ echo "=== TC-ADAPTER-EXTRACT-010/011/020..025: dispatch + golden argv parity ===
 # pinned by the pre/after golden capture documented in the PR body).
 TMPG=$(mktemp -d)
 trap 'rm -rf "$TMPG"' EXIT
+
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609).
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$TMPG"
 mkdir -p "$TMPG/bin"
 for b in claude codex gemini kiro-cli opencode agy frobnik; do
   { printf '#!/bin/bash\n'; printf 'SELFBIN=%q\n' "$b"; cat <<'BODY'

@@ -70,6 +70,11 @@ source "$LIB"
 echo "=== TC-CONFORMANCE-00x: lib-conformance pure helpers ==="
 # ---------------------------------------------------------------------------
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609).
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$TMP"
 cat > "$TMP/m.json" <<'JSON'
 {
   "schema_version": 1,

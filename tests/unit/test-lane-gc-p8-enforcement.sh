@@ -55,6 +55,12 @@ trap '
   rm -rf "$TMPROOT"
 ' EXIT
 
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609). adt-gc.sh appends metrics.jsonl per scanned project; without this
+# those land in $HOME/.local/state/autonomous-*.
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$TMPROOT"
+
 echo "=== Lane-GC P8 mode selection ==="
 
 ST1="$TMPROOT/default"

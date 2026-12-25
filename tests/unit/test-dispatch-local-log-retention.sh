@@ -86,6 +86,11 @@ assert_file_missing() {
 TMPROOT=$(mktemp -d)
 trap 'rm -rf "$TMPROOT"; rm -f "/tmp/agent-${PROJECT_ID:-_unset}-"*"-${ISSUE:-_unset}.log"* 2>/dev/null' EXIT
 
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609).
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$TMPROOT"
+
 # Unique PROJECT_ID so the /tmp/agent-${PROJECT_ID}-* logs never collide with a
 # live wrapper on the shared dev box. ISSUE is fixed; the PID is the entropy.
 PROJECT_ID="logret-test-$$"

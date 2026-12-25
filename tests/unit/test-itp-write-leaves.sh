@@ -42,6 +42,13 @@ E2E_LIB="$SCRIPTS/lib-review-e2e.sh"
 CHP_LIB="$SCRIPTS/lib-code-host.sh"
 FAKE_PROVIDER="$SCRIPT_DIR/fixtures/provider-degraded"
 
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609).
+_TSTATE_DIR="$(mktemp -d)"
+trap 'rm -rf "$_TSTATE_DIR"' EXIT
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$_TSTATE_DIR"
+
 RED='\033[0;31m'; GREEN='\033[0;32m'; NC='\033[0m'
 
 assert_eq() {

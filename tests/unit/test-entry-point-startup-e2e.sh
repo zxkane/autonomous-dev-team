@@ -33,6 +33,11 @@ NC='\033[0m'
 TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"' EXIT
 
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609).
+# shellcheck source=lib-state-isolation.sh
+source "$TEST_DIR/lib-state-isolation.sh" "$TMPDIR"
+
 # A "shared install" skill tree holding the REAL production scripts.
 SKILL="$TMPDIR/skill/autonomous-dispatcher/scripts"
 mkdir -p "$SKILL"

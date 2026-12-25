@@ -12,6 +12,12 @@
 # concurrently with anything; they run one at a time, after the parallel
 # wave, with the same output protocol.
 #
+# State isolation (#609): every test file runs with its own empty HOME below
+# RUN_DIR and with the seven pipeline state-dir variables unset. A test that
+# leaves an `autonomous-*` directory under its HOME's `.local/state` is
+# reported FAIL even when it exited 0 — tests must keep pipeline state below
+# their own temporary directory (see tests/unit/README.md).
+#
 # Env overrides:
 #   UNIT_TEST_DIR  — test directory (default: tests/unit). Lets this
 #                    runner's own meta-test point it at a fixture dir.
@@ -68,6 +74,16 @@ RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/run-unit-tests.XXXXXX")"
 trap 'rm -rf "$RUN_DIR"' EXIT
 : > "$RUN_DIR/.out.lock"
 
+# The caller's Python user base. CI installs jsonschema with `pip` as a normal
+# user; with a per-test empty HOME, Python would otherwise look in the empty
+# HOME and test-adapter-spec-schemas.sh would silently fall back to its weaker
+# schema check. Preserve the caller's base via PYTHONUSERBASE instead.
+_CALLER_USER_BASE=""
+if command -v python3 >/dev/null 2>&1; then
+  _CALLER_USER_BASE="$(python3 -m site --user-base 2>/dev/null || true)"
+fi
+export _CALLER_USER_BASE
+
 WALL_START=$(date +%s)
 
 # ---------------------------------------------------------------------------
@@ -91,8 +107,30 @@ _run_one() {
       echo "--- cannot read test file: $test_path ---"
     } > "$msg_file"
   else
+    local test_home="$RUN_DIR/home/$name"
+    local state_home="$test_home/.local/state"
+    mkdir -p "$test_home"
+
     start=$(date +%s)
-    if bash "$test_path" >"$log_file" 2>&1; then
+    # Scrub every pipeline state-dir variable so the test starts from the
+    # same blank slate regardless of the caller's environment. HOME is a
+    # fresh empty directory per test; PYTHONUSERBASE keeps the caller's
+    # pip user site importable (see the header).
+    local -a test_env=(
+      env
+      -u ADT_STATE_ROOT
+      -u AUTONOMOUS_PID_DIR
+      -u AUTONOMOUS_METRICS_DIR
+      -u AUTONOMOUS_RUN_DIR_BASE
+      -u AUTONOMOUS_ACCOUNTING_DIR
+      -u XDG_STATE_HOME
+      -u XDG_RUNTIME_DIR
+      HOME="$test_home"
+    )
+    if [[ -n "$_CALLER_USER_BASE" ]]; then
+      test_env+=(PYTHONUSERBASE="$_CALLER_USER_BASE")
+    fi
+    if "${test_env[@]}" bash "$test_path" >"$log_file" 2>&1; then
       rc=0
     else
       rc=$?
@@ -100,12 +138,27 @@ _run_one() {
     end=$(date +%s)
     elapsed=$((end - start))
 
-    if [[ "$rc" -eq 0 ]]; then
+    # State-leak check: any autonomous-* entry left below the test's own
+    # HOME/.local/state is a failure even when the test itself passed.
+    local leaked=()
+    local d rel
+    while IFS= read -r d; do
+      rel="${d#"$state_home"/}"
+      leaked+=("$rel")
+    done < <(find "$state_home" -mindepth 1 -name 'autonomous-*' 2>/dev/null | sort)
+
+    if [[ "$rc" -eq 0 && "${#leaked[@]}" -eq 0 ]]; then
       echo "PASS $name (${elapsed}s)" > "$msg_file"
     else
       {
         echo "FAIL $name (${elapsed}s)"
-        cat "$log_file"
+        if [[ "$rc" -ne 0 ]]; then
+          cat "$log_file"
+        fi
+        if [[ "${#leaked[@]}" -gt 0 ]]; then
+          echo "--- leaked autonomous-* entries under \$HOME/.local/state ---"
+          printf '%s\n' "${leaked[@]}"
+        fi
       } > "$msg_file"
     fi
   fi
