@@ -33,3 +33,4 @@ Implementation: `tests/unit/test-install-kiro-hooks.sh`, `tests/unit/test-sessio
 | TC-KINST-013 | `test_installers_register_the_stop_gate` reads the Kiro agent | It finds `check-session-knowledge.sh` in the list entries whose trigger is `stop`. |
 | TC-KINST-014 | `kiro-cli agent validate --path` on four dev-host fixtures | Exit 0 for new with `CLAUDE.md`, new without it, updated from the old format, and updated from the new format. Tested with Kiro CLI 3.14.0. |
 | TC-KINST-015 | Run the new-format cases with the installer from `main` | They fail, proving the suite covers the regression rather than only the new fixture shape. |
+| TC-KINST-017 | `kiro-cli chat --no-interactive` with stub hooks that record calls | All 16 distinct hook commands run, including the three `post-git-action-clear.sh` argument variants, and Kiro leaves the agent file unchanged. Tested with Kiro CLI 3.14.0. |
