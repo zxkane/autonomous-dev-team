@@ -65,6 +65,11 @@ TMPROOT=$(mktemp -d)
 # test-lane-gc-p5-guardian.sh).
 trap 'pkill -9 -f "$TMPROOT" 2>/dev/null; rm -rf "$TMPROOT"' EXIT
 
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609).
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$TMPROOT"
+
 # ===========================================================================
 # Fixture project scaffold — mirrors test-dispatch-local-log-retention.sh's
 # sandbox: a project dir with symlinked dispatch-local.sh + libs, a conf,

@@ -128,6 +128,12 @@ log() { :; }
 
 TMPDIR_T=$(mktemp -d)
 trap 'rm -rf "$TMPDIR_T"' EXIT
+
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609).
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$TMPDIR_T"
+
 _TRACE_FILE="$TMPDIR_T/trace"; : > "$_TRACE_FILE"
 export _TRACE_FILE US _MOCK_VERDICT _MOCK_CAUSE _MOCK_FLIP_COUNT _MOCK_CURRENT_HEAD \
        _MOCK_LAST_HEAD _MOCK_BOT_UNFIXABLE _MOCK_NOTICE_PRESENT _MOCK_ATTEMPT_PRESENT _MOCK_SID

@@ -33,6 +33,13 @@ CONF_EXAMPLE="$SCRIPTS_DIR/autonomous.conf.example"
 INVARIANTS="$PROJECT_ROOT/docs/pipeline/invariants.md"
 FLOW="$PROJECT_ROOT/docs/pipeline/review-agent-flow.md"
 
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609).
+_TSTATE_DIR="$(mktemp -d)"
+trap 'rm -rf "$_TSTATE_DIR"' EXIT
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$_TSTATE_DIR"
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 NC='\033[0m'
@@ -210,7 +217,7 @@ CONF
 }
 
 # TC-RTO-RES-01: AGENT_REVIEW_TIMEOUT=2h → review cap 2h
-SB=$(mktemp -d); trap 'rm -rf "$SB"' EXIT
+SB=$(mktemp -d); trap 'rm -rf "$SB" "$_TSTATE_DIR"' EXIT
 build_review_sandbox "$SB" 'AGENT_REVIEW_TIMEOUT="2h"'
 out=$(simulate_review_timeout "$SB")
 got=$(echo "$out" | grep '^RESOLVED_AGENT_TIMEOUT=' | cut -d= -f2)

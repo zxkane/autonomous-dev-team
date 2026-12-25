@@ -14,6 +14,13 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 E2E="$PROJECT_ROOT/tests/e2e/run-lane-gc-p5-guardian-e2e.sh"
 
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609).
+_TSTATE_DIR="$(mktemp -d)"
+trap 'rm -rf "$_TSTATE_DIR"' EXIT
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$_TSTATE_DIR"
+
 out="$(bash "$E2E" 2>&1)"; rc=$?
 echo "$out"
 

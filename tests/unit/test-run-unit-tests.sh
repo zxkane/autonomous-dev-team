@@ -310,6 +310,152 @@ else
   FAIL=$((FAIL + 1))
 fi
 
+# ===========================================================================
+# TC-TSTATE-001..005: per-test HOME isolation + state-leak check (#609)
+#
+# TC-TSTATE-001 is the regression pin: it FAILS against the pre-#609 runner,
+# which reports PASS for a test that exits 0 after leaving
+# $HOME/.local/state/autonomous-x behind.
+# ===========================================================================
+echo ""
+echo "=== TC-TSTATE-001: a test that leaves autonomous-* state is a FAIL ==="
+echo ""
+
+FIX_T1="$TMPROOT/fix-tstate1"
+mkdir -p "$FIX_T1"
+cat > "$FIX_T1/test-leaky.sh" <<'EOF'
+#!/bin/bash
+mkdir -p "$HOME/.local/state/autonomous-x"
+exit 0
+EOF
+chmod +x "$FIX_T1/test-leaky.sh"
+
+OUT_T1=$(UNIT_TEST_DIR="$FIX_T1" bash "$RUNNER" 2>&1); RC_T1=$?
+assert_contains "TC-TSTATE-001a FAIL line for leaking test" "FAIL test-leaky.sh" "$OUT_T1"
+assert_contains "TC-TSTATE-001b leaked directory name printed" "autonomous-x" "$OUT_T1"
+assert_contains "TC-TSTATE-001c summary counts the leak as a failure" \
+  "UNIT-SUMMARY total=1 pass=0 fail=1" "$OUT_T1"
+assert_ne "TC-TSTATE-001d runner exits non-zero on a leak" "0" "$RC_T1"
+
+echo ""
+echo "=== TC-TSTATE-002: a clean test is PASS ==="
+echo ""
+
+FIX_T2="$TMPROOT/fix-tstate2"
+mkdir -p "$FIX_T2"
+cat > "$FIX_T2/test-clean.sh" <<'EOF'
+#!/bin/bash
+mkdir -p "$HOME/.local/state/not-autonomous"
+exit 0
+EOF
+chmod +x "$FIX_T2/test-clean.sh"
+
+OUT_T2=$(UNIT_TEST_DIR="$FIX_T2" bash "$RUNNER" 2>&1); RC_T2=$?
+assert_contains "TC-TSTATE-002a PASS line for clean test" "PASS test-clean.sh" "$OUT_T2"
+assert_contains "TC-TSTATE-002b summary pass=1 fail=0" \
+  "UNIT-SUMMARY total=1 pass=1 fail=0 skipped=0" "$OUT_T2"
+assert_rc "TC-TSTATE-002c exit 0" "0" "$RC_T2"
+
+echo ""
+echo "=== TC-TSTATE-003: two parallel tests get different HOME values ==="
+echo ""
+
+FIX_T3="$TMPROOT/fix-tstate3"
+mkdir -p "$FIX_T3"
+for side in a b; do
+  cat > "$FIX_T3/test-home-$side.sh" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$HOME" >> "$HOME_CAPTURE_FILE"
+sleep 0.2
+exit 0
+EOF
+  chmod +x "$FIX_T3/test-home-$side.sh"
+done
+HOME_CAP="$TMPROOT/home-capture.txt"
+: > "$HOME_CAP"
+OUT_T3=$(HOME_CAPTURE_FILE="$HOME_CAP" UNIT_TEST_DIR="$FIX_T3" UNIT_TEST_JOBS=2 \
+  bash "$RUNNER" 2>&1); RC_T3=$?
+assert_contains "TC-TSTATE-003a both tests pass" \
+  "UNIT-SUMMARY total=2 pass=2 fail=0 skipped=0" "$OUT_T3"
+assert_rc "TC-TSTATE-003b exit 0" "0" "$RC_T3"
+HOME_A=$(sed -n '1p' "$HOME_CAP")
+HOME_B=$(sed -n '2p' "$HOME_CAP")
+assert_ne "TC-TSTATE-003c the two tests saw different HOMEs" "$HOME_A" "$HOME_B"
+assert_ne "TC-TSTATE-003d test A did not use the caller's HOME" "$HOME" "$HOME_A"
+assert_ne "TC-TSTATE-003e test B did not use the caller's HOME" "$HOME" "$HOME_B"
+
+echo ""
+echo "=== TC-TSTATE-004: the caller's HOME is unchanged afterwards ==="
+echo ""
+
+HOME_BEFORE_T4="$HOME"
+UNIT_TEST_DIR="$FIX_T2" bash "$RUNNER" >/dev/null 2>&1 || true
+assert_eq "TC-TSTATE-004 caller HOME unchanged" "$HOME_BEFORE_T4" "$HOME"
+
+echo ""
+echo "=== TC-TSTATE-005: python user base is identical inside and outside a test ==="
+echo ""
+
+if command -v python3 >/dev/null 2>&1; then
+  FIX_T5="$TMPROOT/fix-tstate5"
+  mkdir -p "$FIX_T5"
+  cat > "$FIX_T5/test-user-base.sh" <<'EOF'
+#!/bin/bash
+python3 -m site --user-base > "$USER_BASE_CAPTURE_FILE"
+EOF
+  chmod +x "$FIX_T5/test-user-base.sh"
+  USER_BASE_OUT="$TMPROOT/user-base.txt"
+  : > "$USER_BASE_OUT"
+  USER_BASE_OUTSIDE="$(python3 -m site --user-base)"
+  OUT_T5=$(USER_BASE_CAPTURE_FILE="$USER_BASE_OUT" UNIT_TEST_DIR="$FIX_T5" \
+    bash "$RUNNER" 2>&1); RC_T5=$?
+  assert_rc "TC-TSTATE-005a runner exits 0" "0" "$RC_T5"
+  assert_eq "TC-TSTATE-005b user base inside test matches the caller's" \
+    "$USER_BASE_OUTSIDE" "$(cat "$USER_BASE_OUT")"
+  assert_contains "TC-TSTATE-005c summary pass=1" \
+    "UNIT-SUMMARY total=1 pass=1 fail=0 skipped=0" "$OUT_T5"
+else
+  echo "  SKIP: python3 not available"
+fi
+
+echo ""
+echo "=== TC-TSTATE-006: the seven pipeline state vars are scrubbed ==="
+echo ""
+
+FIX_T6="$TMPROOT/fix-tstate6"
+mkdir -p "$FIX_T6"
+cat > "$FIX_T6/test-env-scrub.sh" <<'EOF'
+#!/bin/bash
+for v in ADT_STATE_ROOT AUTONOMOUS_PID_DIR AUTONOMOUS_METRICS_DIR \
+         AUTONOMOUS_RUN_DIR_BASE AUTONOMOUS_ACCOUNTING_DIR \
+         XDG_STATE_HOME XDG_RUNTIME_DIR; do
+  if [[ -n "${!v+x}" ]]; then
+    printf '%s=set\n' "$v"
+  else
+    printf '%s=unset\n' "$v"
+  fi
+done > "$ENV_CAPTURE_FILE"
+EOF
+chmod +x "$FIX_T6/test-env-scrub.sh"
+ENV_CAP="$TMPROOT/env-capture.txt"
+: > "$ENV_CAP"
+OUT_T6=$(ENV_CAPTURE_FILE="$ENV_CAP" \
+  ADT_STATE_ROOT=/tmp/should-not-leak \
+  AUTONOMOUS_PID_DIR=/tmp/should-not-leak \
+  AUTONOMOUS_METRICS_DIR=/tmp/should-not-leak \
+  AUTONOMOUS_RUN_DIR_BASE=/tmp/should-not-leak \
+  AUTONOMOUS_ACCOUNTING_DIR=/tmp/should-not-leak \
+  XDG_STATE_HOME=/tmp/should-not-leak \
+  XDG_RUNTIME_DIR=/tmp/should-not-leak \
+  UNIT_TEST_DIR="$FIX_T6" bash "$RUNNER" 2>&1); RC_T6=$?
+assert_rc "TC-TSTATE-006a runner exits 0" "0" "$RC_T6"
+ENV_CAP_CONTENT="$(cat "$ENV_CAP")"
+for v in ADT_STATE_ROOT AUTONOMOUS_PID_DIR AUTONOMOUS_METRICS_DIR \
+         AUTONOMOUS_RUN_DIR_BASE AUTONOMOUS_ACCOUNTING_DIR \
+         XDG_STATE_HOME XDG_RUNTIME_DIR; do
+  assert_contains "TC-TSTATE-006b $v is unset inside the test" "$v=unset" "$ENV_CAP_CONTENT"
+done
+
 echo ""
 echo "============================================"
 echo -e "  Passed: ${GREEN}${PASS}${NC}   Failed: ${RED}${FAIL}${NC}"

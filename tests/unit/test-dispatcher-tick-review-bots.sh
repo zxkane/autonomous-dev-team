@@ -69,6 +69,11 @@ assert_not_contains() {
 TMPROOT=$(mktemp -d)
 trap 'rm -rf "$TMPROOT"' EXIT
 
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609).
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$TMPROOT"
+
 # Stub PROJECT_DIR with a scripts/ subdir (some helpers want it).
 PROJECT_DIR_FAKE="$TMPROOT/proj"
 mkdir -p "$PROJECT_DIR_FAKE/scripts"

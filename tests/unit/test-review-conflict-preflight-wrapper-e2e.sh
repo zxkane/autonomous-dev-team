@@ -49,6 +49,12 @@ assert_not_contains() {
 TMP=$(mktemp -d)
 trap 'pkill -9 -f "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609). The per-case ADT_STATE_ROOT/AUTONOMOUS_PID_DIR assignments in the
+# generated wrapper conf are too late for the wrapper's source-time lane mint.
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$TMP"
+
 WRAPPER_ROOT="$TMP/wrappers"
 WRAPPER_SCRIPTS="$WRAPPER_ROOT/scripts"
 PROVIDERS="$WRAPPER_ROOT/providers"

@@ -42,6 +42,11 @@ assert_contains() {
 TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"' EXIT
 
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609).
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$TMPDIR"
+
 # PID-scoped issue number for the INV-14 dispatch-chain fixtures below — a
 # fixed "1" would let a concurrently-running sibling test's dispatch-local.sh
 # invocation collide on the shared /tmp/agent-*-issue-1.log glob.
