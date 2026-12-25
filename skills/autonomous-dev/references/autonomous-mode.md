@@ -24,7 +24,7 @@ In autonomous mode there are **two** wrappers, and they are not interchangeable.
 
 | Comment purpose | Wrapper to use | Resulting identity |
 |---|---|---|
-| Status / summary / progress / error / Step-12 completion comment | `bash scripts/gh issue comment …` (or `bash scripts/gh pr comment …`) | App mode → bot; token mode → host user. Both are intentional per `GH_AUTH_MODE`. |
+| Status / summary / progress / error / Step-12 completion comment | `bash scripts/gh issue comment …` | App mode → bot; token mode → host user. Both are intentional per `GH_AUTH_MODE`. |
 | Review-bot trigger (`/q review`, `/codex review`, `@claude review`) | `bash scripts/gh-as-user.sh pr comment …` | Always host user (Q / Codex / Claude bots reject GitHub-App-attributed triggers). |
 
 > **Never use bare `gh issue comment` or bare `gh pr comment`.** The wrapper injects `gh-with-token-refresh.sh` onto `PATH`, but the agent's embedded Bash tool does not reliably honor that injection for `gh` resolution — bare calls fall through to the system `/usr/bin/gh` and post under the host operator's `gh auth login` user instead of the configured pipeline identity. The explicit `bash scripts/gh …` form forces resolution through the project-vendored wrapper symlink.

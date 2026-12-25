@@ -7,7 +7,8 @@
 # verifiable yet still stall forever if its verification surface (e.g. "in
 # the PR body") is writable only by a maintainer/wrapper, not by the dev
 # agent's scoped token (#234's two-token split). The scan flags that
-# phrasing and suggests a scoped-token-writable rewrite ("as a PR comment").
+# phrasing and suggests a scoped-token-writable rewrite ("as a comment on
+# this issue").
 #
 # Static-grep test (mirrors the #273 harness: extract_section /
 # assert_contains). Verifies anchors in two places — the SKILL.md Step 4
@@ -69,6 +70,21 @@ assert_contains_ci() {
   fi
 }
 
+assert_not_contains_ci() {
+  local desc="$1" haystack="$2" needle="$3"
+  local h n
+  h=$(printf '%s' "$haystack" | tr '[:upper:]' '[:lower:]')
+  n=$(printf '%s' "$needle"   | tr '[:upper:]' '[:lower:]')
+  if [[ "$h" != *"$n"* ]]; then
+    echo -e "  ${GREEN}PASS${NC}: $desc"
+    PASS=$((PASS + 1))
+  else
+    echo -e "  ${RED}FAIL${NC}: $desc"
+    echo "      unexpected needle (ci): $needle"
+    FAIL=$((FAIL + 1))
+  fi
+}
+
 assert_file_exists() {
   local desc="$1" file="$2"
   if [[ -f "$file" ]]; then
@@ -99,18 +115,19 @@ assert_contains_ci "TC-AC-SURFACE-001 Step 4 lists 'in (the )?PR (body|descripti
 assert_contains "TC-AC-SURFACE-002 Step 4 lists 'PR metadata' phrasing" \
   "$step4_block" "PR metadata"
 
-# TC-AC-SURFACE-003/004/005/012 assert wording ('advisory', 'as a PR comment',
-# 'scoped token', the ac-verification.md cross-ref) that the pre-existing #273
-# paragraph in the SAME Step 4 block ALSO carries — a codex review finding on
-# this PR noted that scoping to step4_block alone would let these pass even if
-# the NEW "Advisory agent-unwritable-surface self-scan" paragraph regressed.
+# TC-AC-SURFACE-003/004/005/012 assert wording ('advisory', 'as a comment on
+# this issue', 'scoped token', the ac-verification.md cross-ref) that the
+# pre-existing #273 paragraph in the SAME Step 4 block ALSO carries — a codex
+# review finding on this PR noted that scoping to step4_block alone would let
+# these pass even if the NEW "Advisory agent-unwritable-surface self-scan"
+# paragraph regressed.
 # Scope explicitly to that paragraph (from its own heading up to the next
 # paragraph boundary) so a regression there is caught.
 new_para_block=$(printf '%s\n' "$step4_block" \
   | awk '/^\*\*Advisory agent-unwritable-surface self-scan\*\*/{f=1} f{print; if (/Do not hard-fail the draft on a match\.$/) exit}')
 
-assert_contains_ci "TC-AC-SURFACE-003 new paragraph suggests rewording to 'as a PR comment'" \
-  "$new_para_block" "as a PR comment"
+assert_contains_ci "TC-AC-SURFACE-003 new paragraph suggests rewording to 'as a comment on this issue'" \
+  "$new_para_block" "as a comment on this issue"
 
 assert_contains_ci "TC-AC-SURFACE-004 new paragraph explains WHY: scoped token cannot edit PR metadata" \
   "$new_para_block" "scoped token"
@@ -134,29 +151,46 @@ acv_all=$(cat "$ACV_MD" 2>/dev/null)
 assert_contains_ci "TC-AC-SURFACE-007b doc names the 'agent-writable' surface concept" \
   "$acv_all" "agent-writable"
 
-assert_contains_ci "TC-AC-SURFACE-008a PR comment named as agent-writable" \
-  "$acv_all" "PR comment"
+# Join wrapped lines before matching: on main the agent-writable list is
+# wrapped as "**PR\ncomment**", which only reads as "PR comment" after the
+# join. Then split the two lists so a PR comment in the agent-writable list
+# fails the test.
+acv_flat=$(tr '\n' ' ' < "$ACV_MD" | tr -s ' ')
+agent_writable_list=$(printf '%s' "$acv_flat" \
+  | sed 's/^.*\*\*Agent-writable\*\*//' \
+  | sed 's/\*\*Maintainer-or-wrapper only\*\*.*$//')
+maintainer_list=$(printf '%s' "$acv_flat" \
+  | sed 's/^.*\*\*Maintainer-or-wrapper only\*\*//' \
+  | sed 's/\*\*The fix is almost always.*$//')
+example_block=$(printf '%s' "$acv_flat" \
+  | sed 's/^.*\*\*The fix is almost always a one-word rewrite\*\*//' \
+  | sed 's/When drafting or reviewing an AC.*$//')
+
+assert_not_contains_ci "TC-AC-SURFACE-008a PR comment NOT in the agent-writable list" \
+  "$agent_writable_list" "PR comment"
 assert_contains_ci "TC-AC-SURFACE-008b issue comment named as agent-writable" \
-  "$acv_all" "issue comment"
+  "$agent_writable_list" "issue comment"
 assert_contains_ci "TC-AC-SURFACE-008c committed file named as agent-writable" \
-  "$acv_all" "committed file"
+  "$agent_writable_list" "committed file"
+assert_contains_ci "TC-AC-SURFACE-008d PR comment named as maintainer-or-wrapper only" \
+  "$maintainer_list" "PR comment"
 
 assert_contains_ci "TC-AC-SURFACE-009a PR body named as maintainer-or-wrapper only" \
-  "$acv_all" "PR body"
+  "$maintainer_list" "PR body"
 assert_contains_ci "TC-AC-SURFACE-009b PR title named as maintainer-or-wrapper only" \
-  "$acv_all" "PR title"
+  "$maintainer_list" "PR title"
 assert_contains_ci "TC-AC-SURFACE-009c labels named as maintainer-or-wrapper only" \
-  "$acv_all" "labels"
+  "$maintainer_list" "labels"
 assert_contains_ci "TC-AC-SURFACE-009d milestone named as maintainer-or-wrapper only" \
-  "$acv_all" "milestone"
+  "$maintainer_list" "milestone"
 
 assert_contains_ci "TC-AC-SURFACE-010 doc references the scoped-token reasoning (#234 two-token split)" \
   "$acv_all" "scoped token"
 
-assert_contains_ci "TC-AC-SURFACE-011a canonical rewrite example names 'in PR body'" \
-  "$acv_all" "in PR body"
-assert_contains_ci "TC-AC-SURFACE-011b canonical rewrite example names 'as a PR comment'" \
-  "$acv_all" "as a PR comment"
+assert_contains_ci "TC-AC-SURFACE-011a canonical rewrite example rejects 'as a PR comment'" \
+  "$example_block" "as a PR comment"
+assert_contains_ci "TC-AC-SURFACE-011b canonical rewrite example names 'as a comment on this issue'" \
+  "$example_block" "as a comment on this issue"
 
 assert_contains "TC-AC-SURFACE-012 new paragraph cross-references the new §5 section" \
   "$new_para_block" "references/ac-verification.md"
