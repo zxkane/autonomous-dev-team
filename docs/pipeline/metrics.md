@@ -48,6 +48,9 @@ Every line carries this common envelope plus event-specific fields:
 - `issue` — integer when known; omitted otherwise. Numeric keys (`issue`, `pr`,
   `rc`, `duration_s`, `input_tokens`, `output_tokens`, `total_tokens`,
   `retry_count`) are emitted as JSON numbers; all other values are strings.
+  `credits` (Kiro's `credit_usage`) is the one decimal-capable numeric key: a
+  value matching `^-?[0-9]+(\.[0-9]+)?$` is a JSON number, anything else stays
+  a string.
 - `run_id` — the per-run correlation key
   (`<project>-<issue>-<dev|review>-<ts>`, [INV-81](invariants.md#inv-81-every-wrapper-run-mints-a-run-id-and-a-durable-per-run-artifact-dir-the-run-id-threads-through-logs-metrics-and-every-wrapper-posted-comment-footer-statussh-answers-pipeline-state-from-the-dispatchers-real-predicates-observe-only--never-changes-wrapper-rc-or-labels)).
   Carried by every wrapper-emitted event so a metrics line can be joined to its
@@ -61,6 +64,7 @@ Every line carries this common envelope plus event-specific fields:
 | `wrapper_start` | dev + review wrappers | `side` (dev\|review), `mode` (dev only: new\|resume), `agent` | a wrapper began its run |
 | `wrapper_end` | dev + review cleanup trap | `side`, `rc`, `duration_s`, `agent` | a wrapper finished (FINAL rc, post SIGTERM-rewrite); duration in seconds |
 | `token_usage` | dev wrapper (cleanup) **and** review wrapper (per fan-out member that ran) | `side` (dev\|review), `issue`, `agent`, `pr`? (review side), `input_tokens`?, `output_tokens`?, `total_tokens`? | tokens the CLI reported (claude JSON `usage` / codex `tokens used`); absent fields omitted. Keyed by `issue` — the join key for cost-per-merged-PR, which sums BOTH dev-side and review-side token_usage per issue (review cost was previously uncounted, undercounting fleet cost). Dev side is parsed from ONLY the current run's appended bytes (the wrapper records the shared per-issue log's byte-size at start as a parse offset) so a later run with no token line cannot re-emit a prior run's record; review side parses each fan-out member's generic per-agent log |
+| `credit_usage` | dev wrapper (cleanup, `agent=kiro` only) | `side` (dev), `issue`, `agent` (kiro), `run_id`, `credits` (JSON number) | Kiro's run cost, parsed by `metrics_parse_credits` from the final `▸ Credits: <number> • Time: …` stderr trailer. Scans ONLY the current run's appended bytes; no trailer (or an unreadable tail) means no event, never a zero. Credits are a separate unit from tokens: this event is never added to `token_usage` sums and is never read by `lib-token-budget.sh` / `lib-accounting.sh`, so Kiro remains `usage-unknown` / `no-usage-in-log` for token budgets |
 | `pr_opened` | dev wrapper (cleanup, PR present) | `side`, `pr_opened_at`? (the real PR `createdAt` from GitHub) | a PR exists for the issue — TTHW first-PR endpoint (earliest per issue wins). The event `ts` is the wrapper-cleanup instant, which OVERSTATES TTHW when the PR was opened earlier in the run (before tests finished) or on a prior run; the aggregator prefers `pr_opened_at` (best-effort fetched) when present so the endpoint is the real PR-creation time |
 | `verdict` | review wrapper (post-aggregation) | `side`, `verdict` (pass\|fail\|all-unavailable), `pr` | the aggregated INV-40 review verdict |
 | `review_agent_run` | review wrapper (per fan-out member) | `side`, `agent_name`, `state` (pass\|fail\|unavailable\|timed-out), `phase`? (`smoke` when dropped pre-fan-out), `pr` | one fan-out member ran — the **per-CLI denominator** for quota-failure rate. Emitted for EVERY member, so multi-agent fan-out (`AGENT_REVIEW_AGENTS`) counts non-default CLIs that `wrapper_end side=review` (default `AGENT_CMD` only) would miss. A member dropped at the pre-fan-out smoke (INV-64, `REVIEW_SMOKE_ENABLED=true`) is recorded here with `phase=smoke` BEFORE it leaves the fan-out set, so pre-fan-out drops still reach metrics |
@@ -117,6 +121,11 @@ Prints four blocks (the redesign's baseline numbers):
    p50 / p90 over issues **with** numeric token data. Issues without token data are
    **excluded** (never counted as 0) and the "merged PRs: N; with token data: M"
    line surfaces the gap.
+   Kiro credits are reported on their own lines under the token lines:
+   `merged PRs: N; with credit data: M` and
+   `avg=X credits  p50=Y  p90=Z` (two decimals). The credit sum joins
+   `credit_usage.credits` on the same `issue` key; issues without numeric credit
+   data are excluded, and credits are **never** added to the token sums.
 3. **Quota-failure rate per CLI** — `agent_drop(agent-unavailable:quota)` count ÷
    **`review_agent_run` runs per `agent_name`** (NOT `wrapper_end side=review`,
    which carries only the wrapper's default `AGENT_CMD` and so under-counts
