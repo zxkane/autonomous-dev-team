@@ -98,7 +98,7 @@ Claude Code only. The installer prompts for these; if installing manually, add t
   - `install-qoder-hooks.sh` — Qoder installer (writes `.qoder/settings.json` — same schema as Claude Code)
   - `install-antigravity-hooks.sh` — Antigravity installer (writes `.antigravity/hooks.json` — hooks-only file; contract is community-observed, undocumented by Google)
   - `install-cursor-hooks.sh` — Cursor installer (writes `.cursor/hooks.json` — `version: 1` envelope, camelCase events, `Shell` matcher)
-  - `install-kiro-hooks.sh` — Kiro CLI / Amazon Q installer (writes `.kiro/agents/<name>.json` — agent definition with camelCase events, `execute_bash`/`fs_write` matchers, `timeout_ms` in milliseconds)
+  - `install-kiro-hooks.sh` — Kiro CLI / Amazon Q installer (writes `.kiro/agents/<name>.json` in the universal format tested with Kiro CLI 3.14.0: a `hooks` list of `{name, trigger, matcher?, action, timeout}` entries with `execute_bash`/`write` matchers, timeout in seconds, and project-relative `hooks/<name>.sh` commands; warns when the project's hook scripts are missing)
   - `install-gemini-hooks.sh` — Gemini CLI installer (writes `.gemini/settings.json` — `BeforeTool`/`AfterTool` events, `run_shell_command`/`write_file`/`replace` matchers)
   - `install-codex-hooks.sh` — Codex CLI installer (requires Python 3.11+ `tomllib`, renders worktree-root-resolvable `.codex/hooks.json`, sets canonical `[features] hooks = true`, and safely migrates the deprecated `codex_hooks` alias)
   - `install-windsurf-hooks.sh` — Windsurf installer (writes `.windsurf/hooks.json` — snake_case events that fold matcher info; no per-tool matcher field)

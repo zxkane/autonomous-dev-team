@@ -17,7 +17,7 @@
 #
 #   translate_tool_matcher <claude-matcher>
 #     Echo the per-agent tool-name matcher. Override AGENT_TOOL_MAP before
-#     calling. Example: AGENT_TOOL_MAP="Bash:execute_bash Write:fs_write Edit:fs_write"
+#     calling. Example: AGENT_TOOL_MAP="Bash:execute_bash Write:write Edit:write"
 #     Empty value means drop the matcher (event-only). "REGEX:..." prefix
 #     emits a regex literal (Gemini-style).
 #
@@ -117,7 +117,7 @@ translate_template_hooks() {
   #   2. map: rename matcher values (or drop if mapped to "").
   #   3. group_by(.matcher) + reduce: merge entries with the same
   #      matcher value (concat their `hooks` arrays). Many-to-one tool
-  #      mappings (e.g. Kiro's Write→fs_write + Edit→fs_write) would
+  #      mappings (e.g. Kiro's Write→write + Edit→write) would
   #      otherwise produce duplicate matcher entries that fire the same
   #      check twice (PR-11b code review C2).
   jq --argjson event_map "$event_remap" --argjson tool_map "$tool_remap" '
@@ -168,8 +168,9 @@ translate_template_hooks() {
 }
 
 # Convert all `timeout` field values from seconds to milliseconds
-# in-place inside a JSON blob. Used by Kiro (whose schema names the
-# field `timeout_ms` and expects ms).
+# in-place inside a JSON blob, renaming the field to `timeout_ms`. Older
+# Kiro agent files used that field; Kiro CLI 3.14.0's universal format uses
+# `timeout` in seconds, so install-kiro-hooks.sh no longer calls this.
 #
 # Reads from stdin, writes to stdout.
 convert_timeouts_to_ms() {

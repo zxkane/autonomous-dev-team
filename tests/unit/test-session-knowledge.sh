@@ -540,7 +540,12 @@ done
                                     cwd=self.repo, env=self.env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             settings = json.loads((self.repo / destination).read_text())
-            self.assertIn("check-session-knowledge.sh", json.dumps(settings["hooks"][event]))
+            if agent == "kiro":
+                registered = [entry for entry in settings["hooks"]
+                              if entry.get("trigger") == "stop"]
+            else:
+                registered = settings["hooks"][event]
+            self.assertIn("check-session-knowledge.sh", json.dumps(registered))
 
 
 unittest.main(verbosity=2)
