@@ -60,7 +60,7 @@ Codex's hooks-config parser is strict: top-level keys are limited to `descriptio
 |---|---|---|
 | TC-CDCR-020 | Claude `Write` payload | Emits `add<TAB>path`; compatibility API emits the path |
 | TC-CDCR-021 | Claude `Edit` path contains spaces | Emits `edit<TAB>path` without word splitting and does not trigger file-creation policy |
-| TC-CDCR-021A | Kiro `fs_write`/`write`/`fsWrite` uses `path` + `command`; Gemini/Kimi use `file_path`; Windsurf uses `tool_info.file_path` | Provider-native payloads retain add/edit semantics; Kiro `create` and Windsurf writes trigger policy |
+| TC-CDCR-021A | Kiro V2 `fs_write`/`write`/`fsWrite` uses `path` + `command`; Kiro V3 uses `path` + `text` with no `command`; Gemini/Kimi use `file_path`; Windsurf uses `tool_info.file_path` | Provider-native payloads retain add/edit semantics; Kiro `create`, Kiro V3 writes, and Windsurf writes trigger policy |
 | TC-CDCR-022 | Codex patch adds, updates, moves, and deletes files | Emits all `add`/`edit`/`move`/`delete` records and compatibility paths in patch order |
 | TC-CDCR-022A | Real Codex 0.144.3 `PreToolUse` payload captured from an `apply_patch` invocation | Full runtime payload parses the bare patch body from `tool_input.command` |
 | TC-CDCR-023 | Codex multi-file patch has docs first and new `src/` file second | `check-test-plan.sh` emits the reminder; pure move does not |

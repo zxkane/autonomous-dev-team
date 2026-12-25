@@ -78,6 +78,50 @@ parse_json_string_field() {
     ' 2>/dev/null
 }
 
+# Test whether a JSON field is a string, including an empty string.
+# Usage: _json_field_is_string "tool_input.text" "$json_input"
+_json_field_is_string() {
+  local field_path="$1"
+  local json_input="$2"
+
+  if ! command -v jq &> /dev/null; then
+    return 1
+  fi
+  if [[ ! "$field_path" =~ ^[]a-zA-Z0-9._[\"]+$ ]]; then
+    return 1
+  fi
+
+  printf '%s' "$json_input" |
+    jq -e --arg path "$field_path" '
+      getpath($path | split("."))
+      | type == "string"
+    ' >/dev/null 2>&1
+}
+
+# Test whether a JSON object field has a key, even when its value is not a
+# string. parse_json_string_field cannot distinguish a missing key from a
+# present null/non-string value, which matters for Kiro V3 write payloads.
+# Usage: _json_object_has_key "tool_input" "command" "$json_input"
+_json_object_has_key() {
+  local object_path="$1"
+  local key="$2"
+  local json_input="$3"
+
+  if ! command -v jq &> /dev/null; then
+    return 1
+  fi
+  if [[ ! "$object_path" =~ ^[]a-zA-Z0-9._[\"]+$ || ! "$key" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    return 1
+  fi
+
+  printf '%s' "$json_input" |
+    jq -e --arg path "$object_path" --arg key "$key" '
+      getpath($path | split("."))
+      | objects
+      | has($key)
+    ' >/dev/null 2>&1
+}
+
 # Parse tool input command from hook JSON
 # Usage: parse_command "$json_input"
 parse_command() {
@@ -99,8 +143,27 @@ parse_exit_code() {
   exit_code=$(
     printf '%s' "$json_input" |
       jq -r '
-        if (.tool_response | type) == "object" then
-          .tool_response.exitCode // .tool_response.exit_code // "1"
+        # Kiro V3: structured details precede any output text.
+        if (.tool_response_details? | type) == "object"
+           and (.tool_response_details.result? | type) == "object"
+           and (.tool_response_details.result.exit_code? | type) == "number" then
+          .tool_response_details.result.exit_code
+        # Kiro V2: the item JSON carries "exit status: N". Prefer it
+        # over the object exitCode fields when both are present.
+        elif (.tool_response | type) == "object" then
+          (
+            first(
+              .tool_response.items | arrays | .[]?
+              | .Json? // empty
+              | objects
+              | .exit_status?
+              | strings
+              | capture("^exit status: (?<code>[0-9]+)$")?
+              | .code
+            ) // .tool_response.exitCode
+              // .tool_response.exit_code
+              // "1"
+          )
         elif (.tool_response | type) == "string" then
           (
             .tool_response
@@ -173,22 +236,30 @@ parse_edit_file_operations() {
         echo "Error: $tool_name hook payload is missing a string ${input_prefix}.path" >&2
         return 1
       fi
-      if ! command=$(parse_json_string_field "${input_prefix}.command" "$json_input"); then
-        echo "Error: $tool_name hook payload is missing a string ${input_prefix}.command" >&2
-        return 1
-      fi
       if [[ "$file_path" == *$'\t'* || "$file_path" == *$'\n'* ]]; then
         echo "Error: $tool_name hook path contains an unsupported tab or newline" >&2
         return 1
       fi
-      case "$command" in
-        create) printf 'add\t%s\n' "$file_path" ;;
-        str_replace|insert|append) printf 'edit\t%s\n' "$file_path" ;;
-        *)
-          echo "Error: $tool_name hook payload has unsupported command: $command" >&2
+      if _json_object_has_key "$input_prefix" "command" "$json_input"; then
+        if ! command=$(parse_json_string_field "${input_prefix}.command" "$json_input"); then
+          echo "Error: $tool_name hook payload is missing a string ${input_prefix}.command" >&2
           return 1
-          ;;
-      esac
+        fi
+        case "$command" in
+          create) printf 'add\t%s\n' "$file_path" ;;
+          str_replace|strReplace|insert|append) printf 'edit\t%s\n' "$file_path" ;;
+          *)
+            echo "Error: $tool_name hook payload has unsupported command: $command" >&2
+            return 1
+            ;;
+        esac
+      elif _json_field_is_string "${input_prefix}.text" "$json_input"; then
+        # Kiro V3 writes {path, text} and omits command.
+        printf 'add\t%s\n' "$file_path"
+      else
+        echo "Error: $tool_name hook payload is missing a string ${input_prefix}.text" >&2
+        return 1
+      fi
       ;;
     apply_patch)
       if ! command=$(parse_json_string_field "${input_prefix}.command" "$json_input"); then

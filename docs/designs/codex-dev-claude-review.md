@@ -120,10 +120,11 @@ The primary API emits `operation<TAB>path` records in source order with
 duplicates removed:
 
 - Claude/Cursor `Write`: `add`; Claude/Cursor `Edit`: `edit`
-- Existing installer translations remain supported. Kiro
+- Existing installer translations remain supported. Kiro V2
   `fs_write`/`write`/`fsWrite` uses `tool_input.path` plus `command`: `create`
-  maps to `add`, while
-  `str_replace`/`insert`/`append` map to `edit`. Gemini
+  maps to `add`, while `str_replace`/`strReplace`/`insert`/`append` map to
+  `edit`. Kiro V3 sends `path` plus `text` with no `command` key, which also
+  maps to `add`. Gemini
   `write_file`/`replace` and Kimi `WriteFile`/`StrReplaceFile` use
   `tool_input.file_path`; Windsurf `pre_write_code` uses
   `tool_info.file_path`.
