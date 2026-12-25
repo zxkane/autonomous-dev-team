@@ -1189,6 +1189,20 @@ cleanup() {
       # shellcheck disable=SC2086  # intentional word-split of the k=v fields
       metrics_emit token_usage side=dev "issue=${ISSUE_NUMBER:-}" "agent=${AGENT_CMD:-claude}" "run_id=${RUN_ID:-}" $_tok || true
     fi
+    # Kiro credits (issue #607). Kiro prints one `▸ Credits: N • Time: …`
+    # trailer on stderr; the parser reads ONLY this run's appended bytes, so a
+    # resume with no trailer emits nothing rather than re-emitting a prior
+    # run's cost. Never mirrored into token_usage — credits are not tokens, and
+    # the token-budget/accounting lane must keep treating Kiro as
+    # no-usage-in-log. No line means no event, never a zero.
+    if [[ "${AGENT_CMD:-claude}" == "kiro" ]]; then
+      local _credits
+      _credits="$(metrics_parse_credits "${LOG_FILE:-}" "${METRICS_LOG_OFFSET:-0}" 2>/dev/null)" || true
+      if [[ "$_credits" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        metrics_emit credit_usage side=dev "issue=${ISSUE_NUMBER:-}" \
+          "agent=${AGENT_CMD:-claude}" "run_id=${RUN_ID:-}" "credits=${_credits}" || true
+      fi
+    fi
     # [INV-70] Retention is built INTO the collector: prune the metrics log once
     # per wrapper run (here, at wrapper_end — not per emit, which would rewrite
     # the file on every line). Default METRICS_RETENTION_DAYS (90). Best-effort:

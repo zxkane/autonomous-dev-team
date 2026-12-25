@@ -7,7 +7,7 @@
 # checkpoints consume:
 #
 #   1. Pipeline incidents/month, by failure class.
-#   2. Cost-per-merged-PR (avg / p50 / p90, where token data exists).
+#   2. Cost-per-merged-PR (avg / p50 / p90, where token or Kiro-credit data exists).
 #   3. Quota-failure rate per agent CLI.
 #   4. TTHW — issue labeled → first PR, and issue labeled → merged
 #      (avg / p50 / p90).
@@ -137,8 +137,8 @@ fi
 # percentiles <p50|p90> — read whitespace/newline-separated numbers on stdin,
 # echo the requested percentile (nearest-rank). Echoes nothing on empty input.
 _percentile() {
-  local p="$1"
-  awk -v p="$p" '
+  local p="$1" fmt="${2:-%d}"
+  awk -v p="$p" -v fmt="$fmt" '
     { a[n++] = $1 }
     END {
       if (n == 0) { exit }
@@ -147,12 +147,17 @@ _percentile() {
       rank = int((p/100.0) * n + 0.999999)   # nearest-rank, ceil
       if (rank < 1) rank = 1
       if (rank > n) rank = n
-      printf "%d", a[rank-1]
+      printf fmt, a[rank-1]
     }'
 }
 
 _avg() {
-  awk '{ s += $1; n++ } END { if (n == 0) { exit } printf "%d", (s/n) + 0.5 }'
+  local fmt="${1:-%d}"
+  awk -v fmt="$fmt" '{ s += $1; n++ } END {
+    if (n == 0) { exit }
+    if (fmt == "%d") { printf "%d", (s/n) + 0.5 }
+    else { printf fmt, s/n }
+  }'
 }
 
 # Render a duration in seconds as a compact human string (e.g. 2h3m, 45s).
@@ -213,6 +218,10 @@ echo
 # merged issue, sum every token_usage.total_tokens for that issue. Issues whose
 # token_usage events carry NO numeric total_tokens are EXCLUDED (never counted
 # as 0). Report avg / p50 / p90 over the included issues.
+#
+# Kiro's `credit_usage` events are a separate unit and are aggregated below on
+# their own lines (same issue join, same exclusion rule), never added to the
+# token sums.
 echo "== 2. Cost-per-merged-PR (total tokens) =="
 MERGED_ISSUES="$(printf '%s\n' "$EVENTS" | jq -r '
     select(.event == "merge" and .result == "success" and ((.issue // "") | tostring) != "") | (.issue | tostring)' | sort -u)"
@@ -242,6 +251,34 @@ else
   _p90_c="$(printf '%s' "$PR_COSTS" | _percentile 90)"
   echo "  merged PRs: ${_n_merged}; with token data: ${_n_costed}"
   echo "  avg=${_avg_c} tokens  p50=${_p50_c}  p90=${_p90_c}"
+fi
+
+# Kiro credits are a SEPARATE unit from tokens (issue #607): only
+# `credit_usage` events feed this block, and they are never added to the token
+# sums above. Same join/exclusion contract as token_usage: sum every numeric
+# `credits` value for the merged issue; an issue with no credit event (or only
+# non-numeric credit values) is excluded, never counted as a synthetic 0.
+PR_CREDITS=""
+if [[ -n "$MERGED_ISSUES" ]]; then
+  while IFS= read -r _iss; do
+    [[ -n "$_iss" ]] || continue
+    _credit="$(printf '%s\n' "$EVENTS" | jq -r --arg iss "$_iss" '
+        select(.event == "credit_usage" and ((.issue // "") | tostring) == $iss)
+        | .credits | select(type == "number")' \
+        | awk '{ s += $1; n++ } END { if (n>0) printf "%.10f", s }')"
+    [[ -n "$_credit" ]] && PR_CREDITS+="${_credit}"$'\n'
+  done <<< "$MERGED_ISSUES"
+fi
+
+_n_credited="$(printf '%s\n' "$PR_CREDITS" | grep -c .)"
+if [[ "$_n_credited" -eq 0 ]]; then
+  echo "  merged PRs: ${_n_merged}; with credit data: 0 → n/a"
+else
+  _avg_cr="$(printf '%s' "$PR_CREDITS" | _avg "%.2f")"
+  _p50_cr="$(printf '%s' "$PR_CREDITS" | _percentile 50 "%.2f")"
+  _p90_cr="$(printf '%s' "$PR_CREDITS" | _percentile 90 "%.2f")"
+  echo "  merged PRs: ${_n_merged}; with credit data: ${_n_credited}"
+  echo "  avg=${_avg_cr} credits  p50=${_p50_cr}  p90=${_p90_cr}"
 fi
 echo
 

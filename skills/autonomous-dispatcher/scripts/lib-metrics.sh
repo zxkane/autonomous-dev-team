@@ -26,6 +26,7 @@
 # Public API:
 #   metrics_dir                       — echoes the per-project metrics dir path
 #   metrics_emit <event> [k=v ...]    — append one JSON event line (best-effort)
+#   metrics_parse_credits <log> [off] — Kiro's final credits line (post-offset)
 #   metrics_prune [days] [file]       — drop lines older than N days (default 90)
 #
 # Schema: every line carries a `schema_version` (currently 1) so later redesign
@@ -95,7 +96,9 @@ metrics_dir() {
 # ALWAYS returns 0, swallows every internal error (INV-70). Values are passed to
 # jq via --arg (string) so any character is safe; keys named `issue`,
 # `retry_count`, `rc`, `duration_s`, `input_tokens`, `output_tokens`,
-# `total_tokens` that look like integers are coerced to JSON numbers.
+# `total_tokens` that look like integers are coerced to JSON numbers. `credits`
+# is the one decimal-capable numeric key (Kiro prints e.g. 12.65); malformed
+# values of either form stay strings.
 #
 # The envelope fields schema_version / ts / event / project are filled
 # automatically (event = arg 1, project = PROJECT_ID). Everything else —
@@ -115,8 +118,10 @@ metrics_emit() {
   file="${dir}/metrics.jsonl"
 
   # Numeric keys are coerced to JSON numbers; everything else stays a string.
-  # Space-padded so a substring test matches whole tokens only.
+  # Space-padded so a substring test matches whole tokens only. `credits` is
+  # held separately because it alone accepts a decimal point.
   local num_keys=" issue retry_count rc duration_s input_tokens output_tokens total_tokens changed_files changed_lines files_cap lines_cap "
+  local decimal_keys=" credits "
 
   # Build the jq --arg / --argjson argument list and the object body.
   local -a jq_args=(-nc
@@ -139,6 +144,8 @@ metrics_emit() {
     jqkey="k${i}"; i=$((i + 1))
 
     if [[ "$num_keys" == *" $key "* && "$val" =~ ^-?[0-9]+$ ]]; then
+      jq_args+=(--argjson "$jqkey" "$val")
+    elif [[ "$decimal_keys" == *" $key "* && "$val" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
       jq_args+=(--argjson "$jqkey" "$val")
     else
       jq_args+=(--arg "$jqkey" "$val")
@@ -315,6 +322,61 @@ metrics_parse_tokens() {
   [[ "$total" =~ ^[0-9]+$ ]]  && out+="total_tokens=${total}"
   out="${out% }"
   [[ -n "$out" ]] && printf '%s\n' "$out"
+  return 0
+}
+
+# metrics_parse_credits <log-file> [byte-offset]
+#
+# Kiro (`kiro-cli chat --no-interactive`) ends each run with a stderr line
+# shaped like:
+#
+#   ▸ Credits: 12.65 • Time: 19m 30s
+#
+# Echoes just the number from the LAST such line, or nothing when the log has
+# no matching line. Only a line that starts (after optional spaces) with the
+# `▸ Credits:` marker AND carries the `• Time:` suffix counts — prose such as
+# `Credits: 5 were used` is not a Kiro trailer. ALWAYS returns 0 (observe-only).
+#
+# Optional arg 2 <byte-offset>: scan ONLY the bytes appended after this offset.
+# Like metrics_parse_tokens, the dev wrapper passes the shared per-issue log's
+# start-of-run byte size so a resumed run never re-reads an earlier run's
+# trailer. UNLIKE metrics_parse_tokens, a read failure or an offset past EOF
+# prints nothing rather than falling back to the whole file: an old trailer is
+# not this run's cost, and re-emitting it would double-count a merged PR.
+metrics_parse_credits() {
+  local log="${1:-}"
+  local offset="${2:-0}"
+  [[ -n "$log" && -r "$log" ]] || return 0
+  if [[ "$offset" =~ ^[0-9]+$ ]]; then
+    # Force base 10: a zero-padded offset must not be parsed as octal. An
+    # over-long value is past any real file's EOF, so print nothing rather
+    # than risk an arithmetic wrap being read as offset 0 (whole file).
+    while [[ "$offset" == 0* && ${#offset} -gt 1 ]]; do offset="${offset#0}"; done
+    [[ ${#offset} -le 18 ]] || return 0
+    offset=$((10#$offset))
+  else
+    offset=0
+  fi
+
+  # Slice exactly the post-offset bytes into a temp. Any read failure prints
+  # nothing (no whole-file fallback — see contract above).
+  local _tmp
+  _tmp="$(mktemp 2>/dev/null)" || return 0
+  if [[ "$offset" -gt 0 ]]; then
+    tail -c "+$((offset + 1))" "$log" > "$_tmp" 2>/dev/null || {
+      rm -f "$_tmp" 2>/dev/null; return 0; }
+  else
+    cat "$log" > "$_tmp" 2>/dev/null || {
+      rm -f "$_tmp" 2>/dev/null; return 0; }
+  fi
+
+  local _line _credits
+  _line="$(grep -aE '^[[:space:]]*▸ Credits: [0-9]+(\.[0-9]+)? • Time: ' "$_tmp" 2>/dev/null | tail -n 1)"
+  rm -f "$_tmp" 2>/dev/null
+  [[ -n "$_line" ]] || return 0
+
+  _credits="$(printf '%s\n' "$_line" | sed -E 's/^[[:space:]]*▸ Credits: ([0-9]+(\.[0-9]+)?) • Time: .*/\1/')"
+  [[ -n "$_credits" ]] && printf '%s\n' "$_credits"
   return 0
 }
 

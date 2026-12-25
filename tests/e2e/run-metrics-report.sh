@@ -1,6 +1,6 @@
 #!/bin/bash
 # run-metrics-report.sh — E2E for the baseline metrics collector (issue #228,
-# INV-70). Test ID: TC-METRICS-080.
+# INV-70). Test ID: TC-METRICS-080; Kiro-credit coverage: TC-KCREDIT-050 (#607).
 #
 # Synthesizes a deterministic THREE-MONTH metrics.jsonl event log (the kind
 # lib-metrics.sh writes across a fleet of dev→review→merge cycles), runs the
@@ -34,7 +34,9 @@ emit() {
   out=$(printf '{"schema_version":1,"ts":"%s","project":"fleet"' "$ts")
   for kv in "$@"; do
     k="${kv%%=*}"; v="${kv#*=}"
-    if [[ "$v" =~ ^-?[0-9]+$ && "$k" =~ ^(issue|pr|total_tokens|input_tokens|output_tokens|rc|duration_s|retry_count)$ ]]; then
+    if [[ "$v" =~ ^-?[0-9]+(\.[0-9]+)?$ && "$k" == "credits" ]]; then
+      out+=$(printf ',"%s":%s' "$k" "$v")
+    elif [[ "$v" =~ ^-?[0-9]+$ && "$k" =~ ^(issue|pr|total_tokens|input_tokens|output_tokens|rc|duration_s|retry_count)$ ]]; then
       out+=$(printf ',"%s":%s' "$k" "$v")
     else
       out+=$(printf ',"%s":"%s"' "$k" "$v")
@@ -117,6 +119,45 @@ expect "headline-4 first-PR n=9 avg/p50/p90" "labeled→first-PR: n=9 avg=1h40m 
 #   avg = (5*7200 + 3*10800)/8 = (36000+32400)/8 = 68400/8 = 8550 → 2h22m
 #   p50 rank=ceil(.5*8)=4 → 7200 = 2h0m;  p90 rank=ceil(.9*8)=8 → 10800 = 3h0m
 expect "headline-4 merged n=8 (issue8 excluded) avg/p50/p90" "labeled→merged: n=8 avg=2h22m p50=2h0m p90=3h0m" "$NORM"
+
+# --- Kiro credits (issue #607): separate fixture, separate assertions. -----
+# The ten checks above stay the CI contract (pass=10 fail=0). This case does
+# NOT increment PASS/FAIL: it proves credits are reported per merged PR, never
+# mixed into the token sums, and exits non-zero if either line differs.
+CREDIT_FAIL=0
+credit_expect() {  # credit_expect <desc> <needle> <haystack>
+  if [[ "$3" == *"$2"* ]]; then
+    echo -e "  ${GREEN}PASS${NC}: $1"
+  else
+    echo -e "  ${RED}FAIL${NC}: $1"
+    echo "      needle='$2'"
+    CREDIT_FAIL=1
+  fi
+}
+
+CFIX="$(mktemp -d)/metrics.jsonl"; mkdir -p "$(dirname "$CFIX")"; : > "$CFIX"
+# 4 merged issues; Kiro dev credits on 1..3, Claude review tokens on all 4.
+# credits sorted [12.10, 12.65, 20.00] → avg=14.92, p50=12.65, p90=20.00.
+# tokens [1000,2000,3000,4000] → avg=2500, p50=2000, p90=4000.
+for n in 1 2 3 4; do
+  day=$(printf '%02d' "$n")
+  emit "$CFIX" "2026-06-${day}T00:00:00Z" event=merge result=success "issue=${n}" "pr=$((200 + n))"
+  emit "$CFIX" "2026-06-${day}T00:00:00Z" event=token_usage side=review agent=claude "issue=${n}" "total_tokens=$((n * 1000))"
+done
+emit "$CFIX" "2026-06-01T00:00:00Z" event=credit_usage side=dev agent=kiro issue=1 run_id=r1 credits=12.65
+emit "$CFIX" "2026-06-02T00:00:00Z" event=credit_usage side=dev agent=kiro issue=2 run_id=r2 credits=12.10
+emit "$CFIX" "2026-06-03T00:00:00Z" event=credit_usage side=dev agent=kiro issue=3 run_id=r3 credits=20.00
+COUT="$(bash "$REPORT" --file "$CFIX" 2>&1)"
+CNORM="$(printf '%s\n' "$COUT" | sed -E 's/[[:space:]]+/ /g')"
+echo "== TC-KCREDIT-050: Kiro credits per merged PR =="
+credit_expect "credit data: 3 of 4 merged PRs" "merged PRs: 4; with credit data: 3" "$COUT"
+credit_expect "credits avg/p50/p90 with two decimals" "avg=14.92 credits p50=12.65 p90=20.00" "$CNORM"
+credit_expect "token line unchanged by credits" "avg=2500 tokens p50=2000 p90=4000" "$CNORM"
+if [[ "$CREDIT_FAIL" -ne 0 ]]; then
+  echo "---- credits report output ----"
+  printf '%s\n' "$COUT"
+  exit 1
+fi
 
 echo ""
 echo "TC-METRICS-080 Results: ${PASS} passed, ${FAIL} failed"
