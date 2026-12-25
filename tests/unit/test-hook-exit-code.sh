@@ -60,11 +60,20 @@ codex_success='{"tool_response":"Chunk ID: test\nProcess exited with code 0\nFin
 codex_failure='{"tool_response":"Chunk ID: test\nProcess exited with code 7\nFinal output:\n"}'
 codex_unknown='{"tool_response":"Chunk ID: test\nFinal output:\nno status"}'
 codex_embedded='{"tool_response":"prefix Process exited with code 0 suffix"}'
+kiro_v3_success='{"tool_name":"execute_bash","tool_input":{"command":"echo fine"},"tool_response":"Output:\nfine\n\n\nExit Code: 0","tool_response_details":{"success":true,"result":{"exit_code":0}}}'
+kiro_v3_failure='{"tool_name":"execute_bash","tool_input":{"command":"echo fine"},"tool_response":"Output:\nfine\n\n\nExit Code: 3","tool_response_details":{"success":false,"result":{"exit_code":3}}}'
+kiro_v3_text_mismatch='{"tool_name":"execute_bash","tool_input":{"command":"echo fine"},"tool_response":"Output:\nfine\n\n\nExit Code: 0","tool_response_details":{"success":false,"result":{"exit_code":3}}}'
+kiro_v2_success='{"tool_name":"shell","tool_input":{"command":"echo fine"},"tool_response":{"items":[{"Json":{"exit_status":"exit status: 0","stdout":"fine\n","stderr":""}}]}}'
+kiro_v2_failure='{"tool_name":"shell","tool_input":{"command":"echo fine"},"tool_response":{"items":[{"Json":{"exit_status":"exit status: 3","stdout":"","stderr":"boom\n"}}]}}'
 invalid_json=$'{"tool_response":"line one\nline two"}'
 
 echo "=== TC-CDCR-028: object response compatibility ==="
 assert_parse "camel-case object exit code remains supported" "0" "$object_camel"
 assert_parse "snake-case object exit code remains supported" "7" "$object_snake"
+assert_parse "empty items does not shadow object exitCode" "7" \
+  '{"tool_response":{"items":[],"exitCode":7}}'
+assert_parse "non-array items does not shadow object exit_code" "7" \
+  '{"tool_response":{"items":{},"exit_code":7}}'
 
 echo "=== TC-CDCR-029: Codex string response normalization ==="
 assert_parse "Codex success trailer returns zero" "0" "$codex_success"
@@ -77,6 +86,25 @@ assert_parse "numeric response fails closed" "1" '{"tool_response":42}'
 assert_parse "array response fails closed" "1" '{"tool_response":[]}'
 assert_parse "null response fails closed" "1" '{"tool_response":null}'
 assert_parse "invalid JSON fails closed without leaking a jq error" "1" "$invalid_json"
+
+echo "=== TC-KPAY-001: Kiro V3 tool_response_details exit_code ==="
+assert_parse "V3 success uses tool_response_details.result.exit_code" "0" "$kiro_v3_success"
+assert_parse "V3 failure preserves tool_response_details.result.exit_code" "3" "$kiro_v3_failure"
+assert_parse "V3 structured exit_code wins over output text" "3" "$kiro_v3_text_mismatch"
+assert_parse "V3 string exit_code is not recognized" "1" \
+  '{"tool_response":"Output:\nExit Code: 0","tool_response_details":{"result":{"exit_code":"0"}}}'
+assert_parse "V3 missing exit_code fails closed" "1" \
+  '{"tool_response":"Output:\nno trailer","tool_response_details":{"success":true,"result":{}}}'
+
+echo "=== TC-KPAY-002: Kiro V2 items[].Json exit_status ==="
+assert_parse "V2 success parses item exit_status" "0" "$kiro_v2_success"
+assert_parse "V2 failure preserves item exit_status" "3" "$kiro_v2_failure"
+assert_parse "V2 non-matching exit_status fails closed" "1" \
+  '{"tool_response":{"items":[{"Json":{"exit_status":"signal: 9"}}]}}'
+assert_parse "V2 missing exit_status fails closed" "1" \
+  '{"tool_response":{"items":[{"Json":{"stdout":"ok"}}]}}'
+assert_parse "V2 empty items fail closed" "1" \
+  '{"tool_response":{"items":[]}}'
 
 set_e_output=$(
   HOOK_LIB="$HOOK_LIB" PAYLOAD="$invalid_json" bash -c '
@@ -162,6 +190,59 @@ if [[ "$push_rc" -eq 0 && -z "$push_output" ]]; then
 else
   bad "failed Codex push response skips the verification reminder (rc=$push_rc)"
 fi
+
+echo "=== TC-KPAY-003: Kiro PostToolUse consumers ==="
+design_state_file="$repo/.agents/state/design-canvas.json"
+for engine in v3 v2; do
+  case "$engine" in
+    v3)
+      base_success="$kiro_v3_success"
+      base_failure="$kiro_v3_failure"
+      ;;
+    v2)
+      base_success="$kiro_v2_success"
+      base_failure="$kiro_v2_failure"
+      ;;
+  esac
+
+  push_success=$(jq -c '.tool_input.command = "git push origin HEAD"' <<<"$base_success")
+  push_failure=$(jq -c '.tool_input.command = "git push origin HEAD"' <<<"$base_failure")
+  push_output=$(run_hook "$repo" "$PUSH_HOOK" "$push_success" 2>"$TMPDIR/kiro-$engine-push-success.err")
+  push_rc=$?
+  if [[ "$push_rc" -eq 0 && "$push_output" == *"Post-Push Verification Required"* ]]; then
+    ok "successful Kiro $engine push response emits the verification reminder"
+  else
+    bad "successful Kiro $engine push response emits the verification reminder (rc=$push_rc)"
+  fi
+  push_output=$(run_hook "$repo" "$PUSH_HOOK" "$push_failure" 2>"$TMPDIR/kiro-$engine-push-failure.err")
+  push_rc=$?
+  if [[ "$push_rc" -eq 0 && -z "$push_output" ]]; then
+    ok "failed Kiro $engine push response does not emit the verification reminder"
+  else
+    bad "failed Kiro $engine push response skips the verification reminder (rc=$push_rc)"
+  fi
+
+  commit_success=$(jq -c '.tool_input.command = "git commit -m test"' <<<"$base_success")
+  commit_failure=$(jq -c '.tool_input.command = "git commit -m test"' <<<"$base_failure")
+  printf '{}\n' > "$design_state_file"
+  run_hook "$repo" "$ACTION_HOOK" "$commit_success" commit design-canvas \
+    >"$TMPDIR/kiro-$engine-commit-success.out" 2>"$TMPDIR/kiro-$engine-commit-success.err"
+  commit_rc=$?
+  if [[ "$commit_rc" -eq 0 && ! -e "$design_state_file" ]]; then
+    ok "successful Kiro $engine commit response clears workflow state"
+  else
+    bad "successful Kiro $engine commit response clears workflow state (rc=$commit_rc)"
+  fi
+  printf '{}\n' > "$design_state_file"
+  run_hook "$repo" "$ACTION_HOOK" "$commit_failure" commit design-canvas \
+    >"$TMPDIR/kiro-$engine-commit-failure.out" 2>"$TMPDIR/kiro-$engine-commit-failure.err"
+  commit_rc=$?
+  if [[ "$commit_rc" -eq 0 && -e "$design_state_file" ]]; then
+    ok "failed Kiro $engine commit response keeps workflow state"
+  else
+    bad "failed Kiro $engine commit response keeps workflow state (rc=$commit_rc)"
+  fi
+done
 
 echo "=== Summary ==="
 echo "PASS: $PASS"

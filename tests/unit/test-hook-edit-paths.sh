@@ -81,6 +81,32 @@ for kiro_command in str_replace insert append; do
     $'edit\tsrc/kiro-old.ts' "$out" \
     || bad "Kiro $kiro_command emits an edit operation (rc=$rc)"
 done
+
+echo "=== TC-KPAY-004: Kiro V3 path+text writes ==="
+kiro_v3_write_payload='{"tool_name":"fs_write","tool_input":{"path":"src/new.ts","text":"const a = 1;"}}'
+for tool_name in fs_write write fsWrite; do
+  kiro_v3_tool_payload=$(jq -nc --arg tool "$tool_name" \
+    '{tool_name:$tool,tool_input:{path:"src/new.ts",text:"const a = 1;"}}')
+  out=$(parse_edit_file_operations "$kiro_v3_tool_payload" 2>/dev/null); rc=$?
+  [[ "$rc" -eq 0 ]] && assert_eq "Kiro $tool_name V3 write emits an add candidate" \
+    $'add\tsrc/new.ts' "$out" \
+    || bad "Kiro $tool_name V3 write emits an add candidate (rc=$rc)"
+done
+out=$(parse_edit_file_operations \
+  '{"tool_name":"fs_write","tool_input":{"path":"src/empty.ts","text":""}}' 2>/dev/null); rc=$?
+[[ "$rc" -eq 0 ]] && assert_eq "V3 empty text is still a string and emits an add" \
+  $'add\tsrc/empty.ts' "$out" \
+  || bad "V3 empty text is still a string and emits an add (rc=$rc)"
+
+echo "=== TC-KPAY-005: Kiro V2 strReplace edits ==="
+for tool_name in fs_write write fsWrite; do
+  kiro_strreplace_payload=$(jq -nc --arg tool "$tool_name" \
+    '{tool_name:$tool,tool_input:{command:"strReplace",path:"src/kiro-old.ts"}}')
+  out=$(parse_edit_file_operations "$kiro_strreplace_payload" 2>/dev/null); rc=$?
+  [[ "$rc" -eq 0 ]] && assert_eq "Kiro $tool_name strReplace emits an edit operation" \
+    $'edit\tsrc/kiro-old.ts' "$out" \
+    || bad "Kiro $tool_name strReplace emits an edit operation (rc=$rc)"
+done
 windsurf_payload='{"agent_action_name":"pre_write_code","tool_info":{"file_path":"src/windsurf.ts"}}'
 out=$(parse_edit_file_operations "$windsurf_payload" 2>/dev/null); rc=$?
 [[ "$rc" -eq 0 ]] && assert_eq "native Windsurf payload emits an add candidate" \
@@ -153,7 +179,10 @@ done
 for malformed_kiro_payload in \
   '{"tool_name":"fs_write","tool_input":{"command":"create","path":42}}' \
   '{"tool_name":"fs_write","tool_input":{"command":42,"path":"src/new.ts"}}' \
-  '{"tool_name":"fs_write","tool_input":{"command":"unknown","path":"src/new.ts"}}'; do
+  '{"tool_name":"fs_write","tool_input":{"command":"unknown","path":"src/new.ts"}}' \
+  '{"tool_name":"fs_write","tool_input":{"path":"src/new.ts"}}' \
+  '{"tool_name":"fs_write","tool_input":{"path":"src/new.ts","text":42}}' \
+  '{"tool_name":"fs_write","tool_input":{"path":"src/new.ts","text":"x","command":null}}'; do
   if parse_edit_file_operations "$malformed_kiro_payload" >/dev/null 2>&1; then
     bad "malformed Kiro fs_write payload must fail"
   else
@@ -204,6 +233,22 @@ if [[ "$rc" -eq 0 && "$policy_out" == *"Reminder: Test Plan First"* ]]; then
 else
   bad "native Kiro create still triggers file-creation policy (rc=$rc)"
 fi
+policy_out=$(cd "$repo" && CLAUDE_PROJECT_DIR="$repo" bash "$CHECK_TEST_PLAN" \
+  <<<"$kiro_v3_write_payload" 2>&1); rc=$?
+if [[ "$rc" -eq 0 && "$policy_out" == *"Reminder: Test Plan First"* ]]; then
+  ok "Kiro V3 new implementation file triggers file-creation policy"
+else
+  bad "Kiro V3 new implementation file triggers file-creation policy (rc=$rc)"
+fi
+printf 'export const value = 0;\n' > "$repo/src/new.ts"
+policy_out=$(cd "$repo" && CLAUDE_PROJECT_DIR="$repo" bash "$CHECK_TEST_PLAN" \
+  <<<"$kiro_v3_write_payload" 2>&1); rc=$?
+if [[ "$rc" -eq 0 && "$policy_out" != *"Reminder: Test Plan First"* ]]; then
+  ok "Kiro V3 overwrite of an existing file does not trigger file-creation policy"
+else
+  bad "Kiro V3 overwrite of an existing file does not trigger file-creation policy (rc=$rc)"
+fi
+rm -f "$repo/src/new.ts"
 policy_out=$(cd "$repo" && CLAUDE_PROJECT_DIR="$repo" bash "$CHECK_TEST_PLAN" \
   <<<"$windsurf_payload" 2>&1); rc=$?
 if [[ "$rc" -eq 0 && "$policy_out" == *"Reminder: Test Plan First"* ]]; then
