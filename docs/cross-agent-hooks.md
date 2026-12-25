@@ -20,7 +20,7 @@ What differs between agents is **how to declare which script runs when** — i.e
 | **Qoder** | `.qoder/settings.json` | Identical to Claude Code | `Bash`, `Write`, `Edit` | `2` | `install-qoder-hooks.sh` (PR-11a) |
 | **Antigravity** | `.antigravity/hooks.json` | Identical to Claude Code (undocumented) | `Bash` | `2` | `install-antigravity-hooks.sh` (PR-11a) |
 | **Cursor** | `.cursor/hooks.json` | Claude-style, camelCase events, `version: 1` envelope | `Shell` (or pipe regex on cmd) | `2` | `install-cursor-hooks.sh` (PR-11b) |
-| **Kiro CLI / Amazon Q** | `.kiro/agents/<name>.json` | Agent definition; camelCase events; `timeout_ms` (ms not seconds). Newer versions use another format, see [Caveats](#caveats) | `execute_bash`, `fs_write` (Write+Edit unified) | `2` | `install-kiro-hooks.sh` (PR-11b) |
+| **Kiro CLI / Amazon Q** | `.kiro/agents/<name>.json` | Agent definition; `hooks` is a list of `{name, trigger, matcher?, action, timeout}` entries, timeout in seconds. Tested with Kiro CLI 3.14.0 | `execute_bash`, `write` (Write+Edit unified) | `2` | `install-kiro-hooks.sh` (PR-11b) |
 | **Gemini CLI** ⚠️ retired | `.gemini/settings.json` | `BeforeTool`/`AfterTool` events; provides `$CLAUDE_PROJECT_DIR` env compat alias | `run_shell_command`, `write_file`, `replace` | `2` | `install-gemini-hooks.sh` (PR-11b) — kept for historical installs; Gemini CLI has been discontinued upstream, use Antigravity CLI (`agy`) instead |
 | **Codex CLI** | `.codex/hooks.json` + `[features] hooks = true` in `config.toml` | Official Claude-compatible event schema | `Bash`, `apply_patch` (`Write`/`Edit` aliases are also supported) | `2` | `install-codex-hooks.sh` |
 | **Windsurf** | `.windsurf/hooks.json` | snake_case events that fold matcher info; **no matcher field** on entries | event encodes the kind: `pre_run_command` (Bash) / `pre_write_code` (Write+Edit merged) / etc. | `2` | `install-windsurf-hooks.sh` (PR-11c) |
@@ -65,16 +65,22 @@ Each installer is idempotent and preserves any other top-level keys you have in 
 ## Caveats
 
 - **Antigravity**: Google has not documented hook support. Community evidence shows the Claude Code schema works in practice, but it could change without notice. Treat as best-effort.
-- **Kiro CLI**: current versions (seen with 3.14.0) rewrite an older agent file
-  when a V3 session loads it, and save the original as `<name>.json.bak`. In
-  the new format `hooks` is a list, and each entry has a `trigger`, an
-  `action` and a `timeout` in seconds. Both the V2 and the V3 engine read it.
-  This repository's own `.kiro/agents/default.json` is in the new format.
-  If your repository tracks the agent file, commit the rewritten version
-  (not the `.bak` file); otherwise every checkout that starts a V3 session
-  shows it as modified. First check that its `hooks` list is not empty:
-  `install-kiro-hooks.sh` still writes nested entries that Kiro 3.14.0 rejects
-  as invalid, and the upgrade turns those into an empty list.
+- **Kiro CLI**: `install-kiro-hooks.sh` writes the universal format that Kiro
+  CLI 3.14.0 loads on both the V2 and V3 engines (tested with 3.14.0).
+  `hooks` is a list; each entry has a `name`, a `trigger`, a `matcher`
+  (omitted for `stop`), an `action: {type: "command", command}` and a
+  `timeout` in seconds. Kiro does not set `$CLAUDE_PROJECT_DIR` and starts
+  hooks in the project directory, so commands are `hooks/<name>.sh` plus
+  their arguments; the installer warns when `hooks/block-push-to-main.sh` is
+  missing. A new agent gets the `tools`, `allowedTools` and `permissions`
+  fields Kiro 3.14.0 writes, so Kiro does not rewrite it on the first run,
+  and gets `prompt` only when the project has a `CLAUDE.md`. On an existing
+  agent the installer replaces only `hooks`, `_managed_by` and
+  `_managed_note`; other keys such as `permissions` and `kiroUpgrade` stay.
+  Older agent files in the nested or `timeout_ms` format are rewritten by a
+  V3 session, which saves the original as `<name>.json.bak`; if your
+  repository tracks the agent file, commit the rewritten version (not the
+  `.bak` file) after checking that its `hooks` list is not empty.
 - **Codex CLI**: hooks are stable and enabled by default in current releases;
   the installer records canonical `[features] hooks = true`.
   `codex_hooks` remains a deprecated alias and is migrated only when doing so
