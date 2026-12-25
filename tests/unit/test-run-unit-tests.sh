@@ -388,9 +388,16 @@ echo ""
 echo "=== TC-TSTATE-004: the caller's HOME is unchanged afterwards ==="
 echo ""
 
-HOME_BEFORE_T4="$HOME"
-UNIT_TEST_DIR="$FIX_T2" bash "$RUNNER" >/dev/null 2>&1 || true
-assert_eq "TC-TSTATE-004 caller HOME unchanged" "$HOME_BEFORE_T4" "$HOME"
+# A child process cannot change its parent's HOME, so comparing the shell
+# variable would prove nothing. Run the runner with a temporary HOME and
+# assert that directory is still empty: the clean fixture writes
+# $HOME/.local/state/not-autonomous, so this fails whenever the runner or a
+# test ignores the per-test HOME.
+CALLER_HOME_T4="$TMPROOT/caller-home-t4"
+mkdir -p "$CALLER_HOME_T4"
+HOME="$CALLER_HOME_T4" UNIT_TEST_DIR="$FIX_T2" bash "$RUNNER" >/dev/null 2>&1 || true
+LEFTOVER_T4="$(find "$CALLER_HOME_T4" -mindepth 1 2>/dev/null | head -5)"
+assert_eq "TC-TSTATE-004 caller HOME still empty" "" "$LEFTOVER_T4"
 
 echo ""
 echo "=== TC-TSTATE-005: python user base is identical inside and outside a test ==="

@@ -79,6 +79,13 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Keep pipeline state below this test's own temp dir, also when run directly
+# (#609). adt-gc.sh appends an adt_gc_summary line to metrics.jsonl for every
+# scanned project; without this those land in
+# $HOME/.local/state/autonomous-<project> and the lane GC scans them.
+# shellcheck source=lib-state-isolation.sh
+source "$SCRIPT_DIR/lib-state-isolation.sh" "$TMPROOT"
+
 # ===========================================================================
 echo ""
 echo "=== TC-LGC4-110..114: new lib-lane.sh portability primitives ==="

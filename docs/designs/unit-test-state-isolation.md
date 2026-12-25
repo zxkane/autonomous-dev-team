@@ -24,8 +24,10 @@ printed, even when the test exited 0.
 `tests/unit/lib-state-isolation.sh` with a `mktemp -d` directory. The helper
 redirects the state-dir variables below that directory and unsets
 `XDG_RUNTIME_DIR`; the test's existing EXIT trap removes the directory.
-`test-agent-wrapper-scope-e2e.sh` passes `--keep-xdg-runtime` because its
-wrapped e2e needs the real user manager.
+`test-agent-wrapper-scope-e2e.sh` sources the helper the same way: its wrapped
+e2e then falls back to the normal `XDG_RUNTIME_DIR` default
+(`/run/user/<uid>`), so the real-user-manager scope cases run exactly as they
+do under the runner.
 
 **No production change.** No script under `skills/` changes its default state
 directory. The lane GC, the enforcement switch (#384), and the cleanup of
